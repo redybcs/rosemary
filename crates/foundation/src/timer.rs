@@ -78,7 +78,7 @@ pub fn interval_since_1970(object: Id) -> Option<f64> {
         .then(|| date_of(object) + UNIX_TO_REFERENCE)
 }
 
-fn date_of(receiver: Id) -> f64 {
+pub fn date_of(receiver: Id) -> f64 {
     // SAFETY: a date of this module's.
     unsafe { (*(receiver as *const Date)).interval }
 }

@@ -2642,6 +2642,11 @@ pub mod video {
             // `-terminate:`. With SDL's default the compositor's close button
             // sent both, and the quit tore the program down mid-close.
             set_hint(c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0");
+            // X11's OpenGL through EGL, as Wayland's: a context made to share
+            // another's objects is made with EGL, which a GLX context cannot.
+            if get_hint(c"SDL_VIDEO_FORCE_EGL").is_none() {
+                set_hint(c"SDL_VIDEO_FORCE_EGL", c"1");
+            }
             *up = super::init(super::init::VIDEO).is_ok();
             if *up {
                 // This thread now owns the event queue: see [`super::pump`].

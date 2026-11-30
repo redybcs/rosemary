@@ -30,6 +30,19 @@ mod result {
     pub const FATAL: u32 = 6;
 }
 
+/// `errSecNotTrusted`, the error of a chain with no path to a trusted anchor.
+const NOT_TRUSTED: OSStatus = -67843;
+/// `errSecCertificateExpired`.
+const CERTIFICATE_EXPIRED: OSStatus = -67818;
+/// `errSecHostNameMismatch`.
+const HOST_NAME_MISMATCH: OSStatus = -67602;
+/// `errSecDecode`: a certificate that is not DER X.509.
+const DECODE: OSStatus = -26275;
+/// The domain of the `CFError` [`SecTrustEvaluateWithError`] makes.
+const OSSTATUS_ERROR_DOMAIN: &str = "NSOSStatusErrorDomain";
+/// `kCFAbsoluteTimeIntervalSince1970`: CoreFoundation's epoch, 2001, in Unix time.
+const ABSOLUTE_TIME_SINCE_1970: f64 = 978_307_200.0;
+
 /// `errSecNoTrustSettings`: the domain holds no trust settings.
 const NO_TRUST_SETTINGS: OSStatus = -25263;
 /// `errSecItemNotFound`.
@@ -42,12 +55,14 @@ const DOMAIN_SYSTEM: u32 = 2;
 const POLICY_OID: &str = "SecPolicyOid";
 /// `kSecPolicyAppleX509Basic`, the OID of [`SecPolicyCreateBasicX509`].
 const POLICY_APPLE_X509_BASIC: &str = "1.2.840.113635.100.1.2";
+/// `kSecPolicyAppleSSL`, the OID of [`SecPolicyCreateSSL`].
+const POLICY_APPLE_SSL: &str = "1.2.840.113635.100.1.3";
 
 /// The policy key globals, as (Mach-O name, value).
 pub const KEYS: &[(&str, &str)] = &[
     ("_kSecPolicyOid", POLICY_OID),
     ("_kSecPolicyAppleX509Basic", POLICY_APPLE_X509_BASIC),
-    ("_kSecPolicyAppleSSL", "1.2.840.113635.100.1.3"),
+    ("_kSecPolicyAppleSSL", POLICY_APPLE_SSL),
     ("_kSecPolicyClient", "SecPolicyClient"),
 ];
 
@@ -56,15 +71,32 @@ const ALLOW_EXPIRED: u32 = 0x1;
 /// `kSecTrustOptionAllowExpiredRoot`.
 const ALLOW_EXPIRED_ROOT: u32 = 0x8;
 
-enum Payload {
-    Certificate(Vec<u8>),
+#[derive(Clone)]
+enum Policy {
     /// `SecPolicyCreateBasicX509`: a chain to a trusted root, no name and no
     /// extended key usage required.
     BasicX509,
-    Trust {
-        chain: Vec<Vec<u8>>,
-        options: u32,
-    },
+    /// `SecPolicyCreateSSL`: the chain also has to be for a TLS server (or a
+    /// client), and for `host` when one is named.
+    Ssl { server: bool, host: Option<String> },
+}
+
+struct Trust {
+    chain: Vec<Vec<u8>>,
+    options: u32,
+    policy: Policy,
+    /// `SecTrustSetAnchorCertificates`: anchors beside, or instead of, the
+    /// built-in roots.
+    anchors: Option<Vec<Vec<u8>>>,
+    anchors_only: bool,
+    /// `SecTrustSetVerifyDate`, as CoreFoundation absolute time.
+    verify_date: Option<f64>,
+}
+
+enum Payload {
+    Certificate(Vec<u8>),
+    Policy(Policy),
+    Trust(Trust),
 }
 
 #[repr(C)]
@@ -262,19 +294,20 @@ pub unsafe extern "C" fn SecTrustSettingsCopyTrustSettings(
     SUCCESS
 }
 
-/// `CFDictionaryRef SecPolicyCopyProperties(SecPolicyRef)`: the policy's OID,
-/// for the one policy there is.
+/// `CFDictionaryRef SecPolicyCopyProperties(SecPolicyRef)`: the policy's OID.
 ///
 /// # Safety
 ///
 /// `policy` is null or an object.
 pub unsafe extern "C" fn SecPolicyCopyProperties(policy: CFTypeRef) -> CFTypeRef {
     // SAFETY: as the caller states.
-    if !matches!(unsafe { payload(policy) }, Some(Payload::BasicX509)) {
-        return std::ptr::null();
-    }
+    let oid = match unsafe { payload(policy) } {
+        Some(Payload::Policy(Policy::BasicX509)) => POLICY_APPLE_X509_BASIC,
+        Some(Payload::Policy(Policy::Ssl { .. })) => POLICY_APPLE_SSL,
+        _ => return std::ptr::null(),
+    };
     let key = foundation::notification::name_object(POLICY_OID) as CFTypeRef;
-    let oid = foundation::notification::name_object(POLICY_APPLE_X509_BASIC) as CFTypeRef;
+    let oid = foundation::notification::name_object(oid) as CFTypeRef;
     corefoundation::collections::new_dictionary(
         &[(key, oid)],
         corefoundation::callbacks::Policy::from_key_callbacks(),
@@ -340,15 +373,32 @@ pub unsafe extern "C" fn SecCertificateGetData(
 ///
 /// None beyond being called as the C function it is.
 pub unsafe extern "C" fn SecPolicyCreateBasicX509() -> CFTypeRef {
-    new(Payload::BasicX509)
+    new(Payload::Policy(Policy::BasicX509))
+}
+
+/// `SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname)`.
+///
+/// # Safety
+///
+/// `hostname` is null or a live string.
+pub unsafe extern "C" fn SecPolicyCreateSSL(server: u8, hostname: CFTypeRef) -> CFTypeRef {
+    let host = (!hostname.is_null())
+        // SAFETY: a live string, per the caller.
+        .then(|| String::from_utf8_lossy(&unsafe { foundation::string::bytes(hostname as Id) }).into_owned())
+        .filter(|host| !host.is_empty());
+    new(Payload::Policy(Policy::Ssl {
+        server: server != 0,
+        host,
+    }))
 }
 
 /// `OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates, CFTypeRef
 /// policies, SecTrustRef *trust)`.
 ///
-/// `certificates` is one certificate or an array, the leaf first. Only the
-/// basic X.509 policy is known; any other is refused rather than evaluated as
-/// if it were that one.
+/// `certificates` is one certificate or an array, the leaf first. The basic
+/// X.509 and SSL policies are known; any other is refused rather than
+/// evaluated as if it were one of them. With both, the SSL one is the stricter
+/// and is the one applied.
 ///
 /// # Safety
 ///
@@ -370,21 +420,34 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
             _ => return PARAM,
         }
     }
+    let mut chosen = Policy::BasicX509;
     // SAFETY: the caller's guarantee.
     for policy in unsafe { one_or_many(policies) } {
         // SAFETY: as above.
-        if !matches!(unsafe { payload(policy) }, Some(Payload::BasicX509)) {
-            eprintln!(
-                "rosemary: security: SecTrustCreateWithCertificates: only the basic X.509 policy is supported"
-            );
-            return PARAM;
+        match unsafe { payload(policy) } {
+            Some(Payload::Policy(ssl @ Policy::Ssl { .. })) => chosen = ssl.clone(),
+            Some(Payload::Policy(Policy::BasicX509)) => {}
+            _ => {
+                eprintln!(
+                    "rosemary: security: SecTrustCreateWithCertificates: only the basic X.509 and SSL policies are supported"
+                );
+                return PARAM;
+            }
         }
     }
     if chain.is_empty() {
         return PARAM;
     }
+    let made = Trust {
+        chain,
+        options: 0,
+        policy: chosen,
+        anchors: None,
+        anchors_only: false,
+        verify_date: None,
+    };
     // SAFETY: writable, checked above.
-    unsafe { trust.write(new(Payload::Trust { chain, options: 0 })) };
+    unsafe { trust.write(new(Payload::Trust(made))) };
     SUCCESS
 }
 
@@ -395,12 +458,105 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
 /// `trust` is null or a live object.
 pub unsafe extern "C" fn SecTrustSetOptions(trust: CFTypeRef, flags: u32) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    match unsafe { payload(trust) } {
-        Some(Payload::Trust { options, .. }) => {
-            *options = flags;
+    match unsafe { trust_of(trust) } {
+        Some(trust) => {
+            trust.options = flags;
             SUCCESS
         }
-        _ => PARAM,
+        None => PARAM,
+    }
+}
+
+/// The trust object behind a handle, or `None` for anything else.
+///
+/// # Safety
+///
+/// As [`payload`].
+unsafe fn trust_of<'a>(trust: CFTypeRef) -> Option<&'a mut Trust> {
+    // SAFETY: the caller's guarantee.
+    match unsafe { payload(trust) } {
+        Some(Payload::Trust(trust)) => Some(trust),
+        _ => None,
+    }
+}
+
+/// `OSStatus SecTrustSetAnchorCertificates(SecTrustRef, CFArrayRef)`. Setting
+/// anchors trusts them alone, until `SecTrustSetAnchorCertificatesOnly` says
+/// otherwise; null goes back to the built-in roots.
+///
+/// # Safety
+///
+/// `trust` and `anchors` are null or live objects.
+pub unsafe extern "C" fn SecTrustSetAnchorCertificates(trust: CFTypeRef, anchors: CFTypeRef) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    let Some(trust) = (unsafe { trust_of(trust) }) else {
+        return PARAM;
+    };
+    if anchors.is_null() {
+        trust.anchors = None;
+        trust.anchors_only = false;
+        return SUCCESS;
+    }
+    let mut ders = Vec::new();
+    // SAFETY: the caller's guarantee.
+    for anchor in unsafe { one_or_many(anchors) } {
+        // SAFETY: an element of a live array.
+        match unsafe { der_of(anchor) } {
+            Some(der) => ders.push(der.to_vec()),
+            None => return PARAM,
+        }
+    }
+    trust.anchors = Some(ders);
+    trust.anchors_only = true;
+    SUCCESS
+}
+
+/// `OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef, Boolean)`.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(trust: CFTypeRef, only: u8) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    match unsafe { trust_of(trust) } {
+        Some(trust) => {
+            trust.anchors_only = only != 0;
+            SUCCESS
+        }
+        None => PARAM,
+    }
+}
+
+/// `OSStatus SecTrustSetVerifyDate(SecTrustRef, CFDateRef)`.
+///
+/// # Safety
+///
+/// `trust` and `date` are null or live objects.
+pub unsafe extern "C" fn SecTrustSetVerifyDate(trust: CFTypeRef, date: CFTypeRef) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    let Some(trust) = (unsafe { trust_of(trust) }) else {
+        return PARAM;
+    };
+    if date.is_null() {
+        return PARAM;
+    }
+    trust.verify_date = Some(foundation::timer::date_of(date as Id));
+    SUCCESS
+}
+
+/// `OSStatus SecTrustSetOCSPResponse(SecTrustRef, CFTypeRef)`.
+///
+/// FIXME (ACCURACY): a stapled response is accepted and not read; evaluation
+/// checks no revocation, as [`SecTrustEvaluate`] never has.
+///
+/// # Safety
+///
+/// `trust` is null or a live object.
+pub unsafe extern "C" fn SecTrustSetOCSPResponse(trust: CFTypeRef, _response: CFTypeRef) -> OSStatus {
+    // SAFETY: the caller's guarantee.
+    match unsafe { trust_of(trust) } {
+        Some(_) => SUCCESS,
+        None => PARAM,
     }
 }
 
@@ -414,48 +570,137 @@ impl webpki::ExtendedKeyUsageValidator for AnyUsage {
     }
 }
 
-/// Evaluate `chain` (leaf first) against the built-in roots under `options`.
+/// Why a chain is not trusted.
+#[derive(Debug, PartialEq)]
+enum Failure {
+    /// A certificate could not be used at all.
+    Undecodable,
+    Expired,
+    HostName,
+    Untrusted,
+}
+
+impl Failure {
+    fn result(&self) -> u32 {
+        match self {
+            Failure::Undecodable => result::FATAL,
+            _ => result::RECOVERABLE,
+        }
+    }
+
+    fn status(&self) -> OSStatus {
+        match self {
+            Failure::Undecodable => DECODE,
+            Failure::Expired => CERTIFICATE_EXPIRED,
+            Failure::HostName => HOST_NAME_MISMATCH,
+            Failure::Untrusted => NOT_TRUSTED,
+        }
+    }
+}
+
+/// Evaluate a trust's chain (leaf first) under its policy, anchors and date.
 ///
-/// FIXME (ACCURACY): the anchors are Mozilla's root program (`webpki-roots`),
-/// not the keychain's. The two sets largely agree for public servers; a root
-/// only Apple ships is untrusted here.
-fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
-    let Some((leaf, rest)) = chain.split_first() else {
-        return result::FATAL;
+/// FIXME (ACCURACY): the built-in anchors are Mozilla's root program
+/// (`webpki-roots`), not the keychain's. The two sets largely agree for public
+/// servers; a root only Apple ships is untrusted here.
+fn evaluate(trust: &Trust) -> Result<(), Failure> {
+    let Some((leaf, rest)) = trust.chain.split_first() else {
+        return Err(Failure::Undecodable);
     };
     let leaf = CertificateDer::from(leaf.as_slice());
     let Ok(end_entity) = webpki::EndEntityCert::try_from(&leaf) else {
-        return result::FATAL;
+        return Err(Failure::Undecodable);
     };
     let intermediates: Vec<_> = rest
         .iter()
         .map(|der| CertificateDer::from(der.as_slice()))
         .collect();
-    let mut time = UnixTime::now();
+    let anchor_ders: Vec<_> = trust
+        .anchors
+        .iter()
+        .flatten()
+        .map(|der| CertificateDer::from(der.as_slice()))
+        .collect();
+    let mut roots: Vec<_> = anchor_ders
+        .iter()
+        .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
+        .collect();
+    if trust.anchors.is_none() || !trust.anchors_only {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let mut time = match trust.verify_date {
+        Some(absolute) => UnixTime::since_unix_epoch(std::time::Duration::from_secs_f64(
+            (absolute + ABSOLUTE_TIME_SINCE_1970).max(0.0),
+        )),
+        None => UnixTime::now(),
+    };
     // An allowed expiry is honoured by asking again at the moment the expired
     // certificate was last valid - a few times, since each step back can land
     // before another certificate's start.
+    let mut verified = Err(Failure::Untrusted);
     for _ in 0..4 {
-        let verified = end_entity.verify_for_usage(
-            webpki::ALL_VERIFICATION_ALGS,
-            webpki_roots::TLS_SERVER_ROOTS,
-            &intermediates,
-            time,
-            AnyUsage,
-            None,
-            None,
-        );
-        match verified {
-            Ok(_) => return result::UNSPECIFIED,
+        let attempt = match &trust.policy {
+            Policy::BasicX509 => verify(&end_entity, &roots, &intermediates, time, AnyUsage),
+            Policy::Ssl { server: true, .. } => verify(
+                &end_entity,
+                &roots,
+                &intermediates,
+                time,
+                webpki::KeyUsage::server_auth(),
+            ),
+            Policy::Ssl { server: false, .. } => verify(
+                &end_entity,
+                &roots,
+                &intermediates,
+                time,
+                webpki::KeyUsage::client_auth(),
+            ),
+        };
+        match attempt {
+            Ok(()) => {
+                verified = Ok(());
+                break;
+            }
             Err(webpki::Error::CertExpired { not_after, .. })
-                if options & (ALLOW_EXPIRED | ALLOW_EXPIRED_ROOT) != 0 =>
+                if trust.options & (ALLOW_EXPIRED | ALLOW_EXPIRED_ROOT) != 0 =>
             {
                 time = not_after;
             }
-            Err(_) => return result::RECOVERABLE,
+            Err(webpki::Error::CertExpired { .. } | webpki::Error::CertNotValidYet { .. }) => {
+                return Err(Failure::Expired);
+            }
+            Err(_) => return Err(Failure::Untrusted),
         }
     }
-    result::RECOVERABLE
+    verified?;
+    if let Policy::Ssl { host: Some(host), .. } = &trust.policy {
+        let name = rustls_pki_types::ServerName::try_from(host.as_str())
+            .map_err(|_| Failure::HostName)?;
+        end_entity
+            .verify_is_valid_for_subject_name(&name)
+            .map_err(|_| Failure::HostName)?;
+    }
+    Ok(())
+}
+
+fn verify(
+    end_entity: &webpki::EndEntityCert<'_>,
+    roots: &[rustls_pki_types::TrustAnchor<'_>],
+    intermediates: &[CertificateDer<'_>],
+    time: UnixTime,
+    usage: impl webpki::ExtendedKeyUsageValidator,
+) -> Result<(), webpki::Error> {
+    end_entity
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            roots,
+            intermediates,
+            time,
+            usage,
+            None,
+            None,
+        )
+        .map(|_| ())
 }
 
 /// `OSStatus SecTrustEvaluate(SecTrustRef, SecTrustResultType *)`.
@@ -465,15 +710,125 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
 /// `trust` is null or a live object, and `out` is null or writable.
 pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OSStatus {
     // SAFETY: the caller's guarantee.
-    let Some(Payload::Trust { chain, options }) = (unsafe { payload(trust) }) else {
+    let Some(trust) = (unsafe { trust_of(trust) }) else {
         return PARAM;
     };
-    let verdict = evaluate(chain, *options);
+    let verdict = match evaluate(trust) {
+        Ok(()) => result::UNSPECIFIED,
+        Err(failure) => failure.result(),
+    };
     if !out.is_null() {
         // SAFETY: writable, per the caller.
         unsafe { out.write(verdict) };
     }
     SUCCESS
+}
+
+/// `bool SecTrustEvaluateWithError(SecTrustRef, CFErrorRef *error)`: trusted,
+/// or not with the reason as an `NSOSStatusErrorDomain` error.
+///
+/// # Safety
+///
+/// `trust` is null or a live object, and `error` is null or writable.
+pub unsafe extern "C" fn SecTrustEvaluateWithError(trust: CFTypeRef, error: *mut CFTypeRef) -> u8 {
+    // SAFETY: the caller's guarantee.
+    let failure = match unsafe { trust_of(trust) } {
+        Some(trust) => evaluate(trust).err(),
+        None => Some(Failure::Untrusted),
+    };
+    let made = failure.as_ref().map(|failure| {
+        foundation::error::create(
+            OSSTATUS_ERROR_DOMAIN,
+            i64::from(failure.status()),
+            &format!("The certificate chain is not trusted ({failure:?})"),
+            &[],
+        ) as CFTypeRef
+    });
+    match (error.is_null(), made) {
+        // SAFETY: writable, per the caller; the error is the caller's at +1.
+        (false, made) => unsafe { error.write(made.unwrap_or(std::ptr::null())) },
+        (true, Some(made)) => objc::arc::release(made as Id),
+        (true, None) => {}
+    }
+    u8::from(failure.is_none())
+}
+
+/// `CFStringRef SecCertificateCopySubjectSummary(SecCertificateRef)`: the
+/// subject's common name, or its first attribute when it has none.
+///
+/// # Safety
+///
+/// `certificate` is null or a live object.
+pub unsafe extern "C" fn SecCertificateCopySubjectSummary(certificate: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    let Some(der) = (unsafe { der_of(certificate) }) else {
+        return std::ptr::null();
+    };
+    match subject_summary(der) {
+        Some(summary) => foundation::string::from_str(&summary) as CFTypeRef,
+        None => std::ptr::null(),
+    }
+}
+
+/// DER tags read by [`subject_summary`].
+mod der {
+    pub const SEQUENCE: u8 = 0x30;
+    pub const SET: u8 = 0x31;
+    pub const OID: u8 = 0x06;
+    pub const EXPLICIT_VERSION: u8 = 0xa0;
+    /// `id-at-commonName`, 2.5.4.3, as DER content.
+    pub const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+}
+
+/// One DER element: its tag, its contents, and what follows it.
+fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = match first {
+        short if short & 0x80 == 0 => (usize::from(short), rest),
+        long => {
+            let count = usize::from(long & 0x7f);
+            let (bytes, rest) = (rest.get(..count)?, rest.get(count..)?);
+            (bytes.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b)), rest)
+        }
+    };
+    Some((tag, rest.get(..length)?, rest.get(length..)?))
+}
+
+/// The subject name's common name (or first attribute) of a DER certificate.
+fn subject_summary(der: &[u8]) -> Option<String> {
+    let (_, certificate, _) = element(der).filter(|(tag, ..)| *tag == der::SEQUENCE)?;
+    let (_, mut tbs, _) = element(certificate).filter(|(tag, ..)| *tag == der::SEQUENCE)?;
+    if tbs.first() == Some(&der::EXPLICIT_VERSION) {
+        tbs = element(tbs)?.2;
+    }
+    // Serial number, signature algorithm, issuer and validity come first.
+    for _ in 0..4 {
+        tbs = element(tbs)?.2;
+    }
+    let (_, mut names, _) = element(tbs).filter(|(tag, ..)| *tag == der::SEQUENCE)?;
+    let mut first = None;
+    while let Some((tag, set, rest)) = element(names) {
+        names = rest;
+        if tag != der::SET {
+            continue;
+        }
+        let Some((_, attribute, _)) = element(set) else {
+            continue;
+        };
+        let Some((der::OID, oid, value)) = element(attribute) else {
+            continue;
+        };
+        let Some((_, text, _)) = element(value) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(text).into_owned();
+        if oid == der::COMMON_NAME {
+            return Some(text);
+        }
+        first.get_or_insert(text);
+    }
+    first
 }
 
 /// `int SecRandomCopyBytes(SecRandomRef, size_t, void *)`. The generator
@@ -504,6 +859,13 @@ exports::exports! {
         "SecTrustCreateWithCertificates" => SecTrustCreateWithCertificates,
         "SecTrustSetOptions" => SecTrustSetOptions,
         "SecTrustEvaluate" => SecTrustEvaluate,
+        "SecTrustEvaluateWithError" => SecTrustEvaluateWithError,
+        "SecPolicyCreateSSL" => SecPolicyCreateSSL,
+        "SecTrustSetAnchorCertificates" => SecTrustSetAnchorCertificates,
+        "SecTrustSetAnchorCertificatesOnly" => SecTrustSetAnchorCertificatesOnly,
+        "SecTrustSetVerifyDate" => SecTrustSetVerifyDate,
+        "SecTrustSetOCSPResponse" => SecTrustSetOCSPResponse,
+        "SecCertificateCopySubjectSummary" => SecCertificateCopySubjectSummary,
         "SecRandomCopyBytes" => SecRandomCopyBytes,
         "SecTrustCopyAnchorCertificates" => SecTrustCopyAnchorCertificates,
         "SecTrustSettingsCopyCertificates" => SecTrustSettingsCopyCertificates,
@@ -594,6 +956,45 @@ mod tests {
     /// from its making so the test does not expire.
     fn self_signed() -> Vec<u8> {
         include_bytes!("testdata/self_signed.der").to_vec()
+    }
+
+    const TEST_CA: &[u8] = include_bytes!("testdata/test_ca.der");
+    const TEST_LEAF: &[u8] = include_bytes!("testdata/test_leaf.der");
+
+    fn ssl_trust(host: &str, anchors: Option<Vec<Vec<u8>>>) -> Trust {
+        Trust {
+            chain: vec![TEST_LEAF.to_vec()],
+            options: 0,
+            policy: Policy::Ssl {
+                server: true,
+                host: Some(host.to_string()),
+            },
+            anchors_only: anchors.is_some(),
+            anchors,
+            verify_date: None,
+        }
+    }
+
+    #[test]
+    fn a_server_chain_to_a_set_anchor_is_trusted_for_its_name_only() {
+        let anchors = Some(vec![TEST_CA.to_vec()]);
+        assert_eq!(evaluate(&ssl_trust("studio.test", anchors.clone())), Ok(()));
+        assert_eq!(evaluate(&ssl_trust("other.test", anchors)), Err(Failure::HostName));
+        assert_eq!(evaluate(&ssl_trust("studio.test", None)), Err(Failure::Untrusted), "not a built-in root");
+    }
+
+    #[test]
+    fn a_verify_date_before_the_certificate_is_not_trusted() {
+        let mut trust = ssl_trust("studio.test", Some(vec![TEST_CA.to_vec()]));
+        trust.verify_date = Some(0.0);
+        assert_eq!(evaluate(&trust), Err(Failure::Expired));
+    }
+
+    #[test]
+    fn the_subject_summary_is_the_common_name() {
+        assert_eq!(subject_summary(TEST_LEAF).as_deref(), Some("studio.test"));
+        assert_eq!(subject_summary(TEST_CA).as_deref(), Some("Rosemary Test CA"));
+        assert_eq!(subject_summary(b"not der"), None);
     }
 
     fn data(bytes: &[u8]) -> CFTypeRef {

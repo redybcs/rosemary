@@ -588,6 +588,23 @@ pub unsafe extern "C" fn SCDynamicStoreCreate(
     store as CFTypeRef
 }
 
+/// `SCDynamicStoreRef SCDynamicStoreCreateWithOptions(CFAllocatorRef, CFStringRef,
+/// CFDictionaryRef, SCDynamicStoreCallBack, SCDynamicStoreContext *)`
+///
+/// The one option, `kSCDynamicStoreUseSessionKeys`, picks the session's keys
+/// over the system's; this host's store has the one set, so it is
+/// [`SCDynamicStoreCreate`]'s store.
+pub unsafe extern "C" fn SCDynamicStoreCreateWithOptions(
+    allocator: CFTypeRef,
+    name: CFTypeRef,
+    _options: CFTypeRef,
+    callout: *const c_void,
+    context: *mut c_void,
+) -> CFTypeRef {
+    // SAFETY: the caller's arguments, which SCDynamicStoreCreate takes as they are.
+    unsafe { SCDynamicStoreCreate(allocator, name, callout, context) }
+}
+
 /// `CFStringRef SCDynamicStoreCopyComputerName(SCDynamicStoreRef, CFStringEncoding *)`
 ///
 /// The host's name without its domain, which is the closest thing it has to
@@ -819,6 +836,7 @@ const PRIMARY_INTERFACE: &str = "PrimaryInterface";
 const KEY_STRINGS: &[(&str, &str)] = &[
     ("_kSCDynamicStoreDomainState", "State:"),
     ("_kSCDynamicStoreDomainSetup", "Setup:"),
+    ("_kSCDynamicStoreUseSessionKeys", "UseSessionKeys"),
     ("_kSCDynamicStorePropNetPrimaryInterface", PRIMARY_INTERFACE),
     ("_kSCDynamicStorePropNetPrimaryService", "PrimaryService"),
     ("_kSCEntNetIPv4", "IPv4"),
@@ -891,6 +909,7 @@ exports::exports! {
         "SCNetworkReachabilityUnscheduleFromRunLoop" => SCNetworkReachabilityUnscheduleFromRunLoop,
         "SCDynamicStoreCopyProxies" => SCDynamicStoreCopyProxies,
         "SCDynamicStoreCreate" => SCDynamicStoreCreate,
+        "SCDynamicStoreCreateWithOptions" => SCDynamicStoreCreateWithOptions,
         "SCDynamicStoreCopyComputerName" => SCDynamicStoreCopyComputerName,
         "SCDynamicStoreCopyConsoleUser" => SCDynamicStoreCopyConsoleUser,
         "SCDynamicStoreKeyCreateNetworkGlobalEntity" => SCDynamicStoreKeyCreateNetworkGlobalEntity,
