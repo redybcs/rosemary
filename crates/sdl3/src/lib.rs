@@ -5499,8 +5499,26 @@ pub mod video {
         // Mutter 50 shows no cursor surface past roughly 48 logical pixels on
         // a fractionally scaled output; programs often pad small cursors far
         // beyond that, so the padding goes and the visible cursor stays.
-        let (width, height, mut pixels, (hot_x, hot_y)) =
-            crop_cursor(width as usize, height as usize, pixels, (hot_x, hot_y));
+        // The crop works in bitmap pixels; `shown` and the point are in the
+        // window system's, so the crop keeps the scale between them.
+        let scale = match shown {
+            (w, h) if w > 0 && h > 0 => (f64::from(w) / f64::from(width), f64::from(h) / f64::from(height)),
+            _ => (1.0, 1.0),
+        };
+        let bitmap_hot = (
+            (f64::from(hot_x) / scale.0) as i32,
+            (f64::from(hot_y) / scale.1) as i32,
+        );
+        let (width, height, mut pixels, cropped_hot) =
+            crop_cursor(width as usize, height as usize, pixels, bitmap_hot);
+        let shown = (
+            ((f64::from(width) * scale.0).round() as i32).max(1),
+            ((f64::from(height) * scale.1).round() as i32).max(1),
+        );
+        let (hot_x, hot_y) = (
+            (f64::from(cropped_hot.0) * scale.0) as i32,
+            (f64::from(cropped_hot.1) * scale.1) as i32,
+        );
         // SAFETY: the buffer is `width * height * 4` bytes, which is what the
         // format and pitch describe, and it outlives the surface.
         let surface = unsafe {
@@ -5534,7 +5552,7 @@ pub mod video {
         if cursor.is_null() {
             return None;
         }
-        crate::desktop::colour_cursor_made(cursor, (width, height), &pixels, (hot_x, hot_y));
+        crate::desktop::colour_cursor_made(cursor, (width, height), &pixels, cropped_hot);
         Some(cursor)
     }
 

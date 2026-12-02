@@ -2254,6 +2254,8 @@ mod chrome_blit {
         PixelStorei: unsafe extern "C" fn(u32, i32),
         BindBuffer: unsafe extern "C" fn(u32, u32),
         GenFramebuffers: unsafe extern "C" fn(i32, *mut u32),
+        DeleteFramebuffers: unsafe extern "C" fn(i32, *const u32),
+        DeleteTextures: unsafe extern "C" fn(i32, *const u32),
         BindFramebuffer: unsafe extern "C" fn(u32, u32),
         FramebufferTexture2D: unsafe extern "C" fn(u32, u32, u32, u32, i32),
         CheckFramebufferStatus: unsafe extern "C" fn(u32) -> u32,
@@ -2287,6 +2289,8 @@ mod chrome_blit {
                 PixelStorei: get(c"glPixelStorei")?,
                 BindBuffer: get(c"glBindBuffer")?,
                 GenFramebuffers: get(c"glGenFramebuffers")?,
+                DeleteFramebuffers: get(c"glDeleteFramebuffers")?,
+                DeleteTextures: get(c"glDeleteTextures")?,
                 BindFramebuffer: get(c"glBindFramebuffer")?,
                 FramebufferTexture2D: get(c"glFramebufferTexture2D")?,
                 CheckFramebufferStatus: get(c"glCheckFramebufferStatus")?,
@@ -2306,6 +2310,8 @@ mod chrome_blit {
     /// between contexts, so each thread's context has its own.
     struct Cached {
         context: usize,
+        /// [`CHROME`] or an overlay's view.
+        key: usize,
         texture: u32,
         framebuffer: u32,
         size: (u32, u32),
@@ -2314,6 +2320,23 @@ mod chrome_blit {
 
     thread_local! {
         static CACHED: RefCell<Vec<Cached>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The cache key of the window chrome, which no view's address is.
+    const CHROME: usize = 0;
+
+    /// Pixels to copy onto the frame, and where, in window pixels.
+    struct Image<'a> {
+        key: usize,
+        width: u32,
+        height: u32,
+        /// Premultiplied B, G, R, A, top row first.
+        pixels: &'a [u8],
+        generation: u64,
+        left: i32,
+        top: i32,
+        dest_width: i32,
+        dest_height: i32,
     }
 
     const VIEWPORT: u32 = 0x0BA2;
@@ -2589,6 +2612,7 @@ mod chrome_blit {
 
     /// Draw `window`'s chrome into the current context's default framebuffer.
     pub(super) fn draw(window: sdl3::Window) {
+        draw_overlays(window);
         let transparent = sdl3::video::window_flags(window) & sdl3::video::flags::TRANSPARENT != 0;
         let chrome =
             crate::decor::pixels(window).filter(|chrome| chrome.width != 0 && chrome.height != 0);
@@ -2614,9 +2638,79 @@ mod chrome_blit {
                 seal(gl, width, height, top, radius);
             }
             if let Some(chrome) = &chrome {
-                blit(gl, context as usize, chrome, height);
+                let image = Image {
+                    key: CHROME,
+                    width: chrome.width,
+                    height: chrome.height,
+                    pixels: &chrome.pixels,
+                    generation: chrome.generation,
+                    left: 0,
+                    top: 0,
+                    dest_width: chrome.width as i32,
+                    dest_height: chrome.height as i32,
+                };
+                blit(gl, context as usize, &image, height);
             }
         }
+    }
+
+    /// The window's pixel overlays - a web view's page - which the presenter
+    /// draws for every other window and which a swap of GL buffers would leave
+    /// out.
+    ///
+    /// FIXME (ACCURACY): an overlay is copied over the frame, not blended, so
+    /// its transparent pixels cover the content under it.
+    fn draw_overlays(window: sdl3::Window) {
+        let context = sdl3::video::gl_current_context();
+        if context.is_null() {
+            return;
+        }
+        let Some((_, height)) = sdl3::video::window_size_in_pixels(window) else {
+            return;
+        };
+        static GL: std::sync::OnceLock<Option<Gl>> = std::sync::OnceLock::new();
+        let Some(gl) = GL.get_or_init(Gl::load) else {
+            return;
+        };
+        let mut drawn = Vec::new();
+        crate::backing::for_each_pixel_overlay(window, |overlay| {
+            if overlay.width == 0 || overlay.height == 0 {
+                return;
+            }
+            let image = Image {
+                key: overlay.view,
+                width: overlay.width,
+                height: overlay.height,
+                pixels: overlay.pixels,
+                generation: overlay.revision,
+                left: overlay.rect.x as i32,
+                top: overlay.rect.y as i32,
+                dest_width: overlay.rect.width as i32,
+                dest_height: overlay.rect.height as i32,
+            };
+            // SAFETY: a current context, and entry points of its GL.
+            unsafe { blit(gl, context as usize, &image, height) };
+            drawn.push(overlay.view);
+        });
+        forget_gone_overlays(gl, context as usize, &drawn);
+    }
+
+    /// Delete this context's textures of overlays that are no longer shown.
+    fn forget_gone_overlays(gl: &Gl, context: usize, shown: &[usize]) {
+        CACHED.with(|cached| {
+            cached.borrow_mut().retain(|entry| {
+                let keep =
+                    entry.context != context || entry.key == CHROME || shown.contains(&entry.key);
+                if !keep {
+                    // SAFETY: objects of the current context.
+                    unsafe {
+                        (gl.DeleteFramebuffers)(1, &entry.framebuffer);
+                        (gl.DeleteTextures)(1, &entry.texture);
+                    }
+                }
+                keep
+            })
+        });
     }
 
     /// Give the content below the chrome's `top` rows full alpha, and clear
@@ -2684,7 +2778,7 @@ mod chrome_blit {
         }
     }
 
-    unsafe fn blit(gl: &Gl, context: usize, chrome: &crate::decor::Pixels, window_height: i32) {
+    unsafe fn blit(gl: &Gl, context: usize, image: &Image<'_>, window_height: i32) {
         let get = |name| {
             let mut value = 0;
             // SAFETY: a single-valued query into a local.
@@ -2707,7 +2801,10 @@ mod chrome_blit {
 
         let ready = CACHED.with(|cached| {
             let mut cached = cached.borrow_mut();
-            let at = match cached.iter().position(|c| c.context == context) {
+            let at = match cached
+                .iter()
+                .position(|c| c.context == context && c.key == image.key)
+            {
                 Some(at) => at,
                 None => {
                     let (mut texture, mut framebuffer) = (0, 0);
@@ -2718,6 +2815,7 @@ mod chrome_blit {
                     }
                     cached.push(Cached {
                         context,
+                        key: image.key,
                         texture,
                         framebuffer,
                         size: (0, 0),
@@ -2732,7 +2830,7 @@ mod chrome_blit {
             unsafe {
                 (gl.BindTexture)(TEXTURE_2D, entry.texture);
                 (gl.BindFramebuffer)(READ_FRAMEBUFFER, entry.framebuffer);
-                if entry.generation != chrome.generation {
+                if entry.generation != image.generation || entry.size != (image.width, image.height) {
                     (gl.BindBuffer)(PIXEL_UNPACK_BUFFER, 0);
                     (gl.PixelStorei)(UNPACK_ALIGNMENT, 4);
                     (gl.PixelStorei)(UNPACK_ROW_LENGTH, 0);
@@ -2744,14 +2842,14 @@ mod chrome_blit {
                         TEXTURE_2D,
                         0,
                         RGBA8,
-                        chrome.width as i32,
-                        chrome.height as i32,
+                        image.width as i32,
+                        image.height as i32,
                         0,
                         BGRA,
                         UNSIGNED_BYTE,
-                        chrome.pixels.as_ptr().cast(),
+                        image.pixels.as_ptr().cast(),
                     );
-                    if entry.size != (chrome.width, chrome.height) {
+                    if entry.size != (image.width, image.height) {
                         (gl.FramebufferTexture2D)(
                             READ_FRAMEBUFFER,
                             COLOR_ATTACHMENT0,
@@ -2759,9 +2857,9 @@ mod chrome_blit {
                             entry.texture,
                             0,
                         );
-                        entry.size = (chrome.width, chrome.height);
+                        entry.size = (image.width, image.height);
                     }
-                    entry.generation = chrome.generation;
+                    entry.generation = image.generation;
                 }
                 (gl.CheckFramebufferStatus)(READ_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE
             }
@@ -2773,18 +2871,17 @@ mod chrome_blit {
                 (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, 0);
                 (gl.Disable)(SCISSOR_TEST);
                 (gl.Disable)(FRAMEBUFFER_SRGB);
-                let (width, height) = (chrome.width as i32, chrome.height as i32);
                 // The store's first row is the top; GL's is the bottom, so the
                 // destination runs downwards to flip it.
                 (gl.BlitFramebuffer)(
                     0,
                     0,
-                    width,
-                    height,
-                    0,
-                    window_height,
-                    width,
-                    window_height - height,
+                    image.width as i32,
+                    image.height as i32,
+                    image.left,
+                    window_height - image.top,
+                    image.left + image.dest_width,
+                    window_height - image.top - image.dest_height,
                     COLOR_BUFFER_BIT,
                     NEAREST as u32,
                 );

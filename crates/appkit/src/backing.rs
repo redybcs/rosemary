@@ -4316,6 +4316,56 @@ fn mark_window_of(view: Id) {
     );
 }
 
+/// A pixel overlay of a window and the rectangle, in window pixels, it covers.
+pub struct PlacedPixels<'a> {
+    /// The overlay's view, which keys it across presents.
+    pub view: usize,
+    pub revision: u64,
+    pub rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied B, G, R, A, top row first.
+    pub pixels: &'a [u8],
+}
+
+/// Each visible pixel overlay of `window`, for a present that does not go
+/// through [`compose`]: an OpenGL window swaps its own buffers.
+pub fn for_each_pixel_overlay(window: sdl3::Window, mut draw: impl FnMut(PlacedPixels<'_>)) {
+    let overlays = OVERLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let revisions = OVERLAY_REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
+    for (view, overlay) in overlays.iter() {
+        let Picture::Pixels(pixels) = &overlay.picture else {
+            continue;
+        };
+        let id = *view as Id;
+        // SAFETY: an overlay is removed before its view is deallocated.
+        let shown = unsafe { crate::view::window_of(id) };
+        if !crate::window::is_shown(shown) || crate::view::is_hidden_or_has_hidden_ancestor(id) {
+            continue;
+        }
+        // SAFETY: as above.
+        let Some(frame) = (unsafe { crate::view::presentation_frame(id) }) else {
+            continue;
+        };
+        if frame.window != window {
+            continue;
+        }
+        draw(PlacedPixels {
+            view: *view,
+            revision: revisions.get(view).copied().unwrap_or_default(),
+            rect: Rect {
+                x: i64::from(frame.x),
+                y: i64::from(frame.y),
+                width: i64::from(frame.width),
+                height: i64::from(frame.height),
+            },
+            width: overlay.width,
+            height: overlay.height,
+            pixels,
+        });
+    }
+}
+
 /// The store with every visible pixel overlay of `window` drawn over it, or
 /// `None` when there is nothing to draw and the store can be presented as it
 /// is; and the dma-buf overlays, which only the presenter can draw.

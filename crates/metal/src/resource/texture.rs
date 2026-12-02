@@ -245,7 +245,7 @@ pub(crate) fn new_texture_in(
     placed: Option<(std::sync::Arc<gpu::Placement>, u64)>,
 ) -> Id {
     let Some(description) = image_description(&descriptor) else {
-        gpu::trace(format!(
+        gpu::report_once(format!(
             "newTextureWithDescriptor: has no Vulkan form for MTLPixelFormat {}",
             descriptor.pixel_format
         ));
@@ -254,7 +254,10 @@ pub(crate) fn new_texture_in(
     let image = match gpu.create_image_in(&description, placed) {
         Ok(image) => image,
         Err(reason) => {
-            gpu::trace(format!("newTextureWithDescriptor: failed: {reason}"));
+            gpu::report_once(format!(
+                "newTextureWithDescriptor: {}x{}x{} MTLPixelFormat {} failed: {reason}",
+                descriptor.width, descriptor.height, descriptor.depth, descriptor.pixel_format
+            ));
             return std::ptr::null_mut();
         }
     };
