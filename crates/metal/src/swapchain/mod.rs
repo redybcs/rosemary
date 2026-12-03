@@ -443,9 +443,10 @@ struct PreparedPresent {
     composite: Option<vk::Image>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AcquireRequest {
     handle: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
     semaphore: vk::Semaphore,
     fence: vk::Fence,
 }
@@ -4093,7 +4094,7 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
                 let start = crate::stats::timer();
                 let acquired =
                     crate::stats::timed(crate::stats::Counter::PresentAcquireMicros, || {
-                        acquire_compositor_image(gpu, prepared.request, wait)
+                        acquire_compositor_image(gpu, &prepared.request, wait)
                     });
                 crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
                 crate::stats::finish_timer(crate::stats::Counter::PresentAcquireWaitMicros, start);
@@ -4594,7 +4595,7 @@ impl Swapchain {
             return Ok(());
         }
         let ready = self.prepare_composite(window)?;
-        let acquired = acquire_image(self.gpu, ready.request, false);
+        let acquired = acquire_image(self.gpu, &ready.request, false);
         match self.complete_composite(ready, acquired)? {
             None => Ok(()),
             Some(error) => Err(format!("terminal queue presentation error: {error:?}")),
@@ -5505,6 +5506,7 @@ impl Swapchain {
             },
             AcquireRequest {
                 handle: self.handle,
+                images: self.images.clone(),
                 semaphore: acquired,
                 fence: acquire_done,
             },
@@ -5828,7 +5830,7 @@ impl Swapchain {
 /// the caller holds the window's presentation lock throughout.
 fn acquire_compositor_image(
     gpu: &'static Gpu,
-    request: AcquireRequest,
+    request: &AcquireRequest,
     wait: Duration,
 ) -> CompositorAcquire {
     let Some(api) = gpu.swapchain_api() else {
@@ -5837,9 +5839,15 @@ fn acquire_compositor_image(
     let timeout = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
     // SAFETY: the live window swapchain and its unused acquisition semaphore
     // remain owned by the worker while it holds the presentation mutex.
-    classify_compositor_acquire(unsafe {
+    let outcome = unsafe {
         api.acquire_next_image(request.handle, timeout, request.semaphore, request.fence)
-    })
+    };
+    if let Ok((index, _)) = outcome
+        && let Some(&image) = request.images.get(index as usize)
+    {
+        gpu.take_drawable(image);
+    }
+    classify_compositor_acquire(outcome)
 }
 
 /// Copy what `old` held into `new` unscaled, from the top-left corner as the
@@ -5925,7 +5933,7 @@ fn classify_compositor_acquire(outcome: Result<(u32, bool), vk::Result>) -> Comp
 #[cfg(test)]
 fn acquire_image(
     gpu: &'static Gpu,
-    request: AcquireRequest,
+    request: &AcquireRequest,
     nonblocking: bool,
 ) -> Result<Option<(u32, bool)>, vk::Result> {
     let api = gpu

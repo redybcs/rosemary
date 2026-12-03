@@ -2317,7 +2317,7 @@ dependencies = [
 [[package]]
 name = "microlift"
 version = "0.1.0"
-source = "git+https://github.com/microlift/microlift?rev=12dedc03ad32ee21c38e2a50266f62e7f365fb0f#12dedc03ad32ee21c38e2a50266f62e7f365fb0f"
+source = "git+https://github.com/microlift/microlift?rev=b06001867ad81407ad1d931dd45350b24baea588#b06001867ad81407ad1d931dd45350b24baea588"
 dependencies = [
  "capstone",
  "cranelift",
@@ -2499,6 +2499,17 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openal"
+version = "0.5.0"
+dependencies = [
+ "cc",
+ "darwin",
+ "exports",
+ "pkg-config",
+ "sdl3",
+]
 
 [[package]]
 name = "opencl"
@@ -2957,6 +2968,7 @@ dependencies = [
  "mimalloc",
  "network",
  "objc",
+ "openal",
  "opencl",
  "opengl",
  "prefix",

@@ -2495,7 +2495,7 @@ fn a_drawable_queued_during_the_wsi_wait_is_the_one_presented() {
     );
     let prepared = prepared.with_latest_direct(&state);
     assert_eq!(prepared.source.image, newer.image);
-    let acquired = acquire_image(gpu, prepared.request, false);
+    let acquired = acquire_image(gpu, &prepared.request, false);
     assert_eq!(state.complete_composite(prepared, acquired), Ok(None));
     assert!(!state.composite_dirty, "the newest frame reached WSI");
     assert!(
