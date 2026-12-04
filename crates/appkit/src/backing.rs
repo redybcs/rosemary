@@ -4555,10 +4555,9 @@ static DUMPED: Mutex<Vec<(usize, std::time::Instant, bool)>> = Mutex::new(Vec::n
 /// `ROSEMARY_STORE_OUT`, the directory stores are dumped to, read once: the
 /// pump asks every turn.
 fn store_out() -> Option<&'static std::ffi::OsString> {
-    static DIRECTORY: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    DIRECTORY
-        .get_or_init(|| std::env::var_os("ROSEMARY_STORE_OUT"))
-        .as_ref()
+    #[static_init::dynamic]
+    static DIRECTORY: Option<std::ffi::OsString> = std::env::var_os("ROSEMARY_STORE_OUT");
+    DIRECTORY.as_ref()
 }
 
 /// Whether a store should be presented again only so that its last frame is
