@@ -96,22 +96,24 @@ pub fn pump(app: Id) -> bool {
     crate::opengl::release_for_other_threads();
     // What the program sized during its turn, once, at its last size.
     window::apply_requested_sizes();
-    gamecontroller::pump();
-    debug_resize();
-    debug_key();
-    crate::script::run();
-    trace_views();
     let mut delivered = release_held_keys();
-    let mut pressed = Vec::new();
-    while let Some(event) = sdl3::video::poll() {
-        delivered = true;
-        if let Some(event) = hold_same_batch_release(event, &mut pressed) {
-            deliver(event);
+    if window_system_due() {
+        gamecontroller::pump();
+        debug_resize();
+        debug_key();
+        crate::script::run();
+        trace_views();
+        let mut pressed = Vec::new();
+        while let Some(event) = sdl3::video::poll() {
+            delivered = true;
+            if let Some(event) = hold_same_batch_release(event, &mut pressed) {
+                deliver(event);
+            }
         }
+        note_focus();
+        sdl3::pointer::service();
     }
-    note_focus();
     crate::application::terminate_if_requested();
-    sdl3::pointer::service();
     service_presentation();
     // General pump hooks may run guest code and are not modal-safe.
     let hooks = PUMP_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -124,6 +126,28 @@ pub fn pump(app: Id) -> bool {
     crate::application::check_last_window_closed();
     crate::backing::pump_if_due(delivered);
     delivered
+}
+
+/// The shortest time between two reads of the window system: a game not held
+/// to the display turns its loop thousands of times a second, and input and
+/// focus change far less often than that.
+const WINDOW_SYSTEM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether this turn reads the window system; see [`WINDOW_SYSTEM_INTERVAL`].
+fn window_system_due() -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    LAST.with(|last| {
+        let due = last
+            .get()
+            .is_none_or(|at| now.duration_since(at) >= WINDOW_SYSTEM_INTERVAL);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    })
 }
 
 /// Service SDL surface work and publication on the video thread. Both the
