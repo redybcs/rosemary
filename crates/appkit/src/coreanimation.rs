@@ -6565,7 +6565,13 @@ mod tests {
         send::<NSPoint, ()>(child, "setPosition:", NSPoint { x: 3.0, y: 2.0 });
 
         assert_eq!(red_columns(&render_sublayers(view, 10, 4)), [1, 2, 3, 4]);
-        let frame: NSRect = send(child, "frame", ());
+        // SAFETY: `-frame` returns an `NSRect`, which x86-64 returns through a
+        // caller buffer, so it goes through the struct-return entry.
+        let frame: NSRect = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+                std::mem::transmute(objc::msg::entry_stret());
+            f(child, objc::sel::get("frame"))
+        };
         assert_eq!((frame.origin.x, frame.size.width), (1.0, 4.0));
         objc::arc::pool_pop(pool);
     }
