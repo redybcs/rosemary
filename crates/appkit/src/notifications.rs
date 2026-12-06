@@ -338,6 +338,7 @@ impl Showing {
             facts.titled,
             facts.panel,
             facts.fullscreen,
+            facts.full_size,
         ) as f32;
         self.card = Some(Rect::new(
             x + origin.x,
