@@ -2580,6 +2580,11 @@ pub extern "C" fn _malloc_fork_child() {
         // SAFETY: as above.
         unsafe { zone_reinit_lock(*zones.add(i)) };
     }
+    // Lookups take no lock, so one in flight on another thread at the fork
+    // left its count behind; nothing in the child would ever drain it.
+    for counter in &FRZ {
+        counter.store(0, Ordering::SeqCst);
+    }
     LOCK.release();
 }
 
