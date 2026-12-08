@@ -1932,6 +1932,7 @@ pub mod video {
         pub const CONTEXT_MAJOR_VERSION: i32 = 17;
         pub const CONTEXT_MINOR_VERSION: i32 = 18;
         pub const CONTEXT_PROFILE_MASK: i32 = 20;
+        pub const SHARE_WITH_CURRENT_CONTEXT: i32 = 21;
     }
 
     /// `SDL_GLProfile`.
@@ -4500,6 +4501,22 @@ pub mod video {
         // SAFETY: a window created with `flags::OPENGL`.
         let context = unsafe { create(window) };
         (!context.is_null()).then_some(context)
+    }
+
+    /// A context for `window` sharing objects with `share`, made the way SDL does it on every
+    /// backend (GLX included, where there is no EGL display): `share` is made current, SDL is
+    /// told to share with the current context, and whatever was current is put back afterwards.
+    /// None when `share` cannot be made current here, e.g. while another thread holds it.
+    pub fn gl_create_context_sharing(window: Window, share: GlContext) -> Option<GlContext> {
+        let previous = (gl_current_window(), gl_current_context());
+        if !gl_make_current(window, share) {
+            return None;
+        }
+        gl_set_attribute(attr::SHARE_WITH_CURRENT_CONTEXT, 1);
+        let created = gl_create_context(window);
+        gl_set_attribute(attr::SHARE_WITH_CURRENT_CONTEXT, 0);
+        gl_make_current(previous.0, previous.1);
+        created
     }
 
     pub fn gl_destroy_context(context: GlContext) {

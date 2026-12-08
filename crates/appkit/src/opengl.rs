@@ -848,6 +848,10 @@ fn ensure(receiver: Id, sent: &str) -> sdl3::Window {
         let shared = (!context.share.is_null()).then(|| {
             let share = context_of(context.share).sdl;
             sdl3::video::egl::create_shared(share, version_for_sharing(context.share, core))
+                // Without EGL (an X11 session on GLX), SDL's own sharing: an unshared context
+                // here leaves objects the app made through one invisible through the other,
+                // which crashed Studio on OpenGL.
+                .or_else(|why| sdl3::video::gl_create_context_sharing(window, share).ok_or(why))
         });
         let created = match shared {
             Some(Ok(sdl)) => Some(sdl),
