@@ -1147,13 +1147,23 @@ pub(crate) fn content_inset(object: Id) -> CGFloat {
     inset_of(object, window.style_mask, fullscreen)
 }
 
+/// Whether a window is laid out as full-size content: its content view filling the frame,
+/// under the titlebar. Not a titled window under client decorations: Rosemary draws its
+/// titlebar as a row of its own, as for any other window (rounded, draggable, its buttons
+/// part of the window), and the content is below it. Its content layout rect is then the
+/// whole content view, so the guest reserves no titlebar of its own inside it.
+fn full_size(mask: usize) -> bool {
+    mask & style::FULL_SIZE_CONTENT != 0
+        && !(mask & style::TITLED != 0 && crate::decor::config().decorations == crate::decor::Decorations::Client)
+}
+
 fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
     crate::decor::inset_for(
         crate::decor::config(),
         style_mask & style::TITLED != 0,
         is_panel(object),
         fullscreen,
-        style_mask & style::FULL_SIZE_CONTENT != 0,
+        full_size(style_mask),
     )
 }
 
@@ -1161,7 +1171,7 @@ fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
 /// content window's content fills its frame, so its chrome (a menu strip)
 /// is rows of the SDL window above the frame, as a host's titlebar is.
 fn inset_in_frame(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
-    match style_mask & style::FULL_SIZE_CONTENT != 0 {
+    match full_size(style_mask) {
         true => 0.0,
         false => inset_of(object, style_mask, fullscreen),
     }
@@ -1169,7 +1179,7 @@ fn inset_in_frame(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
 
 /// The rows of the SDL window above the frame; see [`inset_in_frame`].
 fn inset_above_frame(object: Id) -> CGFloat {
-    match window_of(object).style_mask & style::FULL_SIZE_CONTENT != 0 {
+    match full_size(window_of(object).style_mask) {
         true => content_inset(object),
         false => 0.0,
     }
@@ -1598,7 +1608,7 @@ pub(crate) fn facts(object: Id) -> Option<crate::decor::Facts> {
             .to_string_lossy()
             .into_owned(),
         title_hidden: window.title_visibility == 1,
-        full_size: mask & style::FULL_SIZE_CONTENT != 0,
+        full_size: full_size(mask),
         // A transparent titlebar shows the window behind it.
         titlebar_color: (window.titlebar_transparent != 0).then(|| {
             let (r, g, b, a) = background_rgba(object);
@@ -2490,7 +2500,7 @@ unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
         size,
     };
     let mask = window_of(receiver).style_mask;
-    let covered = match mask & style::FULL_SIZE_CONTENT != 0 {
+    let covered = match full_size(mask) {
         true => crate::decor::overlaid_titlebar_height(
             crate::decor::config(),
             mask & style::TITLED != 0,
@@ -6277,7 +6287,7 @@ mod tests {
     /// is its content rectangle and any chrome of this runtime's (a menu
     /// strip) is rows of the SDL window above it.
     #[test]
-    fn a_full_size_content_window_is_its_frame() {
+    fn a_full_size_content_window_under_client_decorations_has_a_titlebar_row() {
         if !sdl3::isolated::run_here() {
             return;
         }
@@ -6305,12 +6315,9 @@ mod tests {
                 0,
             )
         };
-        let above = content_inset(object);
-        // SAFETY: a window this test made.
-        let sdl = unsafe { sdl_window(object) };
-        let (_, height) = sdl3::video::window_size(sdl).expect("a window");
-        assert_eq!(f64::from(height), 300.0 + above);
-        // SAFETY: `-frame` and the conversions are this crate's methods.
+        let titlebar = content_inset(object);
+        assert!(titlebar > 0.0, "the titlebar is a row of the window's own");
+
         let (frame, back, layout) = unsafe {
             let frame = frame(object, objc::sel::get("frame"));
             let back =
@@ -6318,16 +6325,9 @@ mod tests {
             let layout = content_layout_rect(object, objc::sel::get("contentLayoutRect"));
             (frame, back, layout)
         };
-        assert_eq!(frame.size, content.size);
-        assert_eq!(back, frame, "the content fills the frame");
-        let titlebar = crate::decor::overlaid_titlebar_height(crate::decor::config(), true, false);
-        assert_eq!(layout.size.height, 300.0 - titlebar);
-
-        let view =
-            objc::object::create_instance(objc::class::lookup(c"NSView").expect("NSView"), 0);
-        // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
-        unsafe { set_content_view(object, objc::sel::get("setContentView:"), view) };
-        assert_eq!(crate::view::frame_of(view).size.height, 300.0);
+        assert_eq!(frame.size.height, 300.0 + titlebar, "the frame holds the titlebar row");
+        assert_eq!(back.size, content.size, "the content is below it");
+        assert_eq!(layout.size, content.size, "nothing of the content is left for a second titlebar");
     }
 
     #[test]
