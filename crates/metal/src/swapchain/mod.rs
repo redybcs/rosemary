@@ -1897,10 +1897,22 @@ fn fast_direct_layer(
     regions: Option<&[Region]>,
     owned: bool,
 ) -> bool {
-    matches!(
-        mode,
-        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
-    ) && layers == 1
+    // Off unless asked for: on NVIDIA under Hyprland, presenting Roblox's
+    // drawable directly made camera motion slide at 75-110 fps, at an even
+    // frame rate, where the accumulator FIFO always uses did not.
+    // Suspected, not measured: a direct drawable stays held after it is presented, until the
+    // next frame replaces it, so Roblox has one of its three fewer and `nextDrawable` waits
+    // unevenly (ROSEMARY_METAL_STATS' drawable_pressure would show it). The accumulator costs
+    // one window-sized GPU copy.
+    static DIRECT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(test) || std::env::var("ROSEMARY_DIRECT_PRESENT").as_deref() == Ok("1")
+    });
+    *DIRECT
+        && matches!(
+            mode,
+            vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+        )
+        && layers == 1
         && frame.covers_window()
         && regions.is_none()
         && owned
