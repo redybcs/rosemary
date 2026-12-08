@@ -230,33 +230,109 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("get_end", U64),
     sig!("swap_fat_header", V, P, U32),
     sig!("swap_fat_arch", V, P, U32, U32),
-    // OpenAL 1.1. Its scalar typedefs are fixed-width even on Darwin.
+    // OpenAL 1.1, ALC and the extensions MojoAL answers. The scalar typedefs are
+    // fixed-width even on Darwin.
+    sig!("alBuffer3f", V, U32, I32, F32, F32, F32),
+    sig!("alBuffer3i", V, U32, I32, I32, I32, I32),
+    // FIXME (ACCURACY): `alGetBufferPtrSOFT` reads back the thunk rather than
+    // the guest's own pointer.
+    cbsig!([3], "alBufferCallbackSOFT", V, U32, I32, I32, P, P),
     sig!("alBufferData", V, U32, I32, P, I32, I32),
+    sig!("alBufferf", V, U32, I32, F32),
+    sig!("alBufferfv", V, U32, I32, P),
+    sig!("alBufferi", V, U32, I32, I32),
+    sig!("alBufferiv", V, U32, I32, P),
     sig!("alDeleteBuffers", V, I32, P),
     sig!("alDeleteSources", V, I32, P),
+    sig!("alDisable", V, I32),
     sig!("alDistanceModel", V, I32),
+    sig!("alDopplerFactor", V, F32),
+    sig!("alDopplerVelocity", V, F32),
+    sig!("alEnable", V, I32),
     sig!("alGenBuffers", V, I32, P),
     sig!("alGenSources", V, I32, P),
+    sig!("alGetBoolean", U8, I32),
+    sig!("alGetBooleanv", V, I32, P),
+    sig!("alGetBuffer3PtrSOFT", V, U32, I32, P, P, P),
+    sig!("alGetBuffer3f", V, U32, I32, P, P, P),
+    sig!("alGetBuffer3i", V, U32, I32, P, P, P),
+    sig!("alGetBufferPtrSOFT", V, U32, I32, P),
+    sig!("alGetBufferPtrvSOFT", V, U32, I32, P),
+    sig!("alGetBufferf", V, U32, I32, P),
+    sig!("alGetBufferfv", V, U32, I32, P),
+    sig!("alGetBufferi", V, U32, I32, P),
+    sig!("alGetBufferiv", V, U32, I32, P),
+    sig!("alGetDouble", F64, I32),
+    sig!("alGetDoublev", V, I32, P),
+    sig!("alGetEnumValue", I32, P),
     sig!("alGetError", I32),
     sig!("alGetFloat", F32, I32),
+    sig!("alGetFloatv", V, I32, P),
+    sig!("alGetInteger", I32, I32),
+    sig!("alGetIntegerv", V, I32, P),
+    sig!("alGetListener3f", V, I32, P, P, P),
+    sig!("alGetListener3i", V, I32, P, P, P),
+    sig!("alGetListenerf", V, I32, P),
+    sig!("alGetListenerfv", V, I32, P),
+    sig!("alGetListeneri", V, I32, P),
+    sig!("alGetListeneriv", V, I32, P),
+    sig!("alGetProcAddress", P, P),
+    sig!("alGetSource3f", V, U32, I32, P, P, P),
+    sig!("alGetSource3i", V, U32, I32, P, P, P),
+    sig!("alGetSourcef", V, U32, I32, P),
+    sig!("alGetSourcefv", V, U32, I32, P),
     sig!("alGetSourcei", V, U32, I32, P),
+    sig!("alGetSourceiv", V, U32, I32, P),
+    sig!("alGetString", P, I32),
+    sig!("alIsBuffer", U8, U32),
+    sig!("alIsEnabled", U8, I32),
     sig!("alIsExtensionPresent", U8, P),
+    sig!("alIsSource", U8, U32),
+    sig!("alListener3f", V, I32, F32, F32, F32),
+    sig!("alListener3i", V, I32, I32, I32, I32),
+    sig!("alListenerf", V, I32, F32),
     sig!("alListenerfv", V, I32, P),
+    sig!("alListeneri", V, I32, I32),
+    sig!("alListeneriv", V, I32, P),
+    sig!("alSource3f", V, U32, I32, F32, F32, F32),
+    sig!("alSource3i", V, U32, I32, I32, I32, I32),
+    sig!("alSourcePause", V, U32),
+    sig!("alSourcePausev", V, I32, P),
     sig!("alSourcePlay", V, U32),
+    sig!("alSourcePlayv", V, I32, P),
     sig!("alSourceQueueBuffers", V, U32, I32, P),
+    sig!("alSourceRewind", V, U32),
+    sig!("alSourceRewindv", V, I32, P),
     sig!("alSourceStop", V, U32),
+    sig!("alSourceStopv", V, I32, P),
+    sig!("alSourceUnqueueBuffers", V, U32, I32, P),
     sig!("alSourcef", V, U32, I32, F32),
     sig!("alSourcefv", V, U32, I32, P),
     sig!("alSourcei", V, U32, I32, I32),
+    sig!("alSourceiv", V, U32, I32, P),
+    sig!("alSpeedOfSound", V, F32),
+    sig!("alcCaptureCloseDevice", U8, P),
+    sig!("alcCaptureOpenDevice", P, P, U32, I32, I32),
+    sig!("alcCaptureSamples", V, P, P, I32),
+    sig!("alcCaptureStart", V, P),
+    sig!("alcCaptureStop", V, P),
     sig!("alcCloseDevice", U8, P),
     sig!("alcCreateContext", P, P, P),
     sig!("alcDestroyContext", V, P),
+    sig!("alcGetContextsDevice", P, P),
     sig!("alcGetCurrentContext", P),
     sig!("alcGetEnumValue", I32, P, P),
+    sig!("alcGetError", I32, P),
+    sig!("alcGetIntegerv", V, P, I32, I32, P),
     sig!("alcGetProcAddress", P, P, P),
+    sig!("alcGetString", P, P, I32),
+    sig!("alcGetThreadContext", P),
     sig!("alcIsExtensionPresent", U8, P, P),
     sig!("alcMakeContextCurrent", U8, P),
     sig!("alcOpenDevice", P, P),
+    sig!("alcProcessContext", V, P),
+    sig!("alcSetThreadContext", U8, P),
+    sig!("alcSuspendContext", V, P),
     sig!("AudioComponentFindNext", P, P, P),
     sig!("AudioComponentInstanceDispose", I32, P),
     sig!("AudioComponentInstanceNew", I32, P, P),
@@ -518,6 +594,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDictionaryGetValue", P, P, P),
     sig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
     sig!("CFDictionarySetValue", V, P, P, P),
+    sig!("CFDictionaryReplaceValue", V, P, P, P),
     sig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
@@ -583,6 +660,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFPreferencesCopyMultiple", P, P, P, P, P),
     sig!("CFPreferencesGetAppBooleanValue", U8, P, P, P),
     sig!("CFPreferencesGetAppIntegerValue", I64, P, P, P),
+    sig!("CFPreferencesAppValueIsForced", U8, P, P),
     sig!("CFReadStreamCopyError", P, P),
     sig!("CFReadStreamCopyProperty", P, P, P),
     sig!("CFReadStreamCreateForHTTPRequest", P, P, P),
@@ -622,6 +700,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFRunLoopTimerIsValid", U8, P),
     sig!("CFRunLoopStop", V, P),
     sig!("CFRunLoopWakeUp", V, P),
+    cbsig!([2], "CFMessagePortCreateLocal", P, P, P, P, P, P),
+    sig!("CFMessagePortCreateRemote", P, P, P),
+    sig!("CFMessagePortCreateRunLoopSource", P, P, P, I64),
+    sig!("CFMessagePortInvalidate", V, P),
+    sig!("CFMessagePortIsValid", U8, P),
+    sig!("CFMessagePortIsRemote", U8, P),
+    sig!("CFMessagePortGetName", P, P),
+    sig!("CFMessagePortSendRequest", I32, P, I32, P, F64, F64, P, P),
     cbsig!([3], "CFSocketCreateWithNative", P, P, I32, U64, P, P),
     sig!("CFSocketCreateRunLoopSource", P, P, P, I64),
     sig!("CFSocketGetNative", I32, P),
@@ -681,6 +767,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `Boolean CFStringFindWithOptions(CFStringRef, CFStringRef, CFRange,
     // CFStringCompareFlags, CFRange *)`, with the range flattened.
     sig!("CFStringFindWithOptions", BOOL, P, P, I64, I64, U64, P),
+    sig!("CFStringCreateArrayBySeparatingStrings", P, P, P, P),
+    // `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`, flattened.
+    sig!("CFArrayGetValues", V, P, I64, I64, P),
     sig!("CFStringConvertEncodingToIANACharSetName", P, U32),
     sig!("CFStringConvertEncodingToNSStringEncoding", U64, U32),
     sig!("CFPropertyListCreateDeepCopy", P, P, P, U64),
@@ -827,6 +916,21 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // the file's bytes produces a `CGImage`, a bitmap context is created over
     // a buffer the *guest* allocated, and the image is drawn into it.
     sig!("CGBitmapContextCreate", P, P, U64, U64, U64, U64, P, U32),
+    // The release callback, argument seven, runs once the context is freed.
+    cbsig!(
+        [7],
+        "CGBitmapContextCreateWithData",
+        P,
+        P,
+        U64,
+        U64,
+        U64,
+        U64,
+        P,
+        U32,
+        P,
+        P
+    ),
     sig!("CGBitmapContextGetData", P, P),
     sig!("CGBitmapContextCreateImage", P, P),
     //
@@ -842,6 +946,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGFloat` is `double` on both architectures, so the CTM translation is
     // two ordinary vector arguments.
     sig!("CGContextRelease", V, P),
+    sig!("sandbox_init", I32, P, U64, P),
+    sig!("sandbox_init_with_parameters", I32, P, U64, P, P),
+    sig!("sandbox_free_error", V, P),
+    sig!("CGContextBeginTransparencyLayer", V, P, P),
+    sig!("CGContextEndTransparencyLayer", V, P),
+    sig!("NSSetFocusRingStyle", V, U64),
     sig!("CGContextTranslateCTM", V, P, F64, F64),
     sig!("CGContextScaleCTM", V, P, F64, F64),
     sig!("CGContextSetTextDrawingMode", V, P, I32),
@@ -857,6 +967,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // than absolute: a game hiding the cursor for a level must show it again.
     sig!("CGDisplayHideCursor", I32, U32),
     sig!("CGDisplayIDToOpenGLDisplayMask", U32, U32),
+    sig!("CGDisplayUnitNumber", U32, U32),
+    sig!("CGOpenGLDisplayMaskToDisplayID", U32, U32),
+    sig!("CGDisplayGammaTableCapacity", U32, U32),
     sig!("CGDisplayIOServicePort", U32, U32),
     sig!("CGDisplayIsMain", I32, U32),
     sig!("CGDisplayIsBuiltin", I32, U32),
@@ -913,6 +1026,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGEventFlags` is a `uint64_t` of modifier bits; the source state id is
     // an enum.
     sig!("CGEventSourceFlagsState", U64, U32),
+    sig!("CGEventSourceCreate", P, I32),
+    sig!("CGEventSourceSetLocalEventsSuppressionInterval", V, P, F64),
     sig!("CGDisplayModelNumber", U32, U32),
     sig!("CGDisplayVendorNumber", U32, U32),
     sig!("CGDisplayRotation", F64, U32),
@@ -951,6 +1066,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGLSetCurrentContext", I32, P),
     sig!("CGLSetParameter", I32, P, U32, P),
     sig!("CGLSetVirtualScreen", I32, P, I32),
+    sig!(
+        "CGLTexImageIOSurface2D",
+        I32,
+        P,
+        U32,
+        U32,
+        I32,
+        I32,
+        U32,
+        U32,
+        P,
+        U32
+    ),
     sig!("CGLUnlockContext", I32, P),
     sig!("CGLUpdateContext", I32, P),
     //
@@ -1028,6 +1156,15 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SCDynamicStoreKeyCreateConsoleUser", P, P),
     sig!("SCDynamicStoreKeyCreateHostNames", P, P),
     sig!("SCDynamicStoreKeyCreateNetworkGlobalEntity", P, P, P, P),
+    sig!("SCDynamicStoreKeyCreateNetworkServiceEntity", P, P, P, P, P),
+    sig!(
+        "SCDynamicStoreKeyCreateNetworkInterfaceEntity",
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
     sig!("SCError", I32),
     sig!("SCErrorString", P, I32),
     sig!("SCCopyLastError", P),
@@ -1078,6 +1215,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVDisplayLinkCreateWithActiveCGDisplays", I32, P),
     sig!("CVDisplayLinkCreateWithCGDisplay", I32, U32, P),
     sig!("CVDisplayLinkGetActualOutputVideoRefreshPeriod", F64, P),
+    sig!("CVDisplayLinkGetCurrentCGDisplay", U32, P),
     // `CVTime` by value: sixteen bytes, both eightbytes integer, and the two
     // ABIs *agree* - `rax`/`rdx` on one side, `x0`/`x1` on the other.
     sig!("CVDisplayLinkGetNominalOutputVideoRefreshPeriod", V, P),
@@ -1099,6 +1237,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `uint32_t`; sizes are `size_t`; `IOReturn` is an `int`.
     sig!("IOSurfaceCreate", P, P),
     sig!("IOSurfaceLookup", P, U32),
+    sig!("IOSurfaceCreateMachPort", U32, P),
+    sig!("IOSurfaceLookupFromMachPort", P, U32),
     sig!("IOSurfaceGetID", U32, P),
     sig!("IOSurfaceGetTypeID", U64),
     sig!("IOSurfaceLock", I32, P, U32, P),
@@ -1109,6 +1249,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IOSurfaceGetHeight", U64, P),
     sig!("IOSurfaceGetBytesPerElement", U64, P),
     sig!("IOSurfaceGetBytesPerRow", U64, P),
+    sig!("IOSurfaceGetPlaneCount", U64, P),
+    sig!("IOSurfaceGetWidthOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetHeightOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetBytesPerElementOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetBytesPerRowOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetElementWidthOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetElementHeightOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetBaseAddressOfPlane", P, P, U64),
     sig!("IOSurfaceGetElementWidth", U64, P),
     sig!("IOSurfaceGetElementHeight", U64, P),
     sig!("IOSurfaceGetPixelFormat", U32, P),
@@ -1363,6 +1511,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P,
         P
     ),
+    sig!("IOPMAssertionCreateWithName", I32, P, U32, P, P),
     sig!("IOPMAssertionRelease", I32, U32),
     // The sleep/wake notification family is the *other* power API, and it is
     // the one an application registers with in order to be told before the
@@ -1795,6 +1944,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("_NSGetArgc", P),
     sig!("_NSGetArgv", P),
     sig!("_NSGetEnviron", P),
+    sig!("_NSGetProgname", P),
     sig!("_NSGetExecutablePath", I32, P, P),
     // Clang's stack-clash probe. It has no arguments and no result; it only
     // touches the guest stack before the function's body continues.
@@ -2578,6 +2728,18 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     ),
     sig!("glCopyBufferSubData", V, U32, U32, I64, I64, I64),
     sig!(
+        "glCopyTexImage2D",
+        V,
+        U32,
+        I32,
+        U32,
+        I32,
+        I32,
+        I32,
+        I32,
+        I32
+    ),
+    sig!(
         "glCopyTexSubImage2D",
         V,
         U32,
@@ -2989,6 +3151,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         I32,
         I32
     ),
+    sig!("gluOrtho2D", V, F64, F64, F64, F64),
     // `glob`'s error callback is guest code called once per unreadable
     // directory.
     cbsig!([2], "glob", I32, P, I32, P, P),
@@ -3061,6 +3224,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // BSD event notification, which is how `steamclient.dylib` waits on its
     // sockets and its pipe to the client.
     sig!("kevent", I32, I32, P, I32, P, I32, P),
+    sig!("kevent64", I32, I32, P, I32, P, I32, U32, P),
     sig!("kill", I32, I32, I32),
     sig!("kqueue", I32),
     sig!("labs", I64, I64),
@@ -4180,6 +4344,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CTFontManagerCopyAvailableFontFamilyNames", P),
     sig!("CTFontManagerCreateFontDescriptorsFromURL", P, P),
     sig!("CTFontManagerCreateFontDescriptorFromData", P, P),
+    sig!("CTFontManagerRegisterFontsForURL", BOOL, P, U32, P),
+    sig!("CTFontManagerRegisterFontURLs", V, P, U32, BOOL, P),
     sig!("CTFontDescriptorCreateCopyWithAttributes", P, P, P),
     sig!("CTFontDescriptorCreateWithNameAndSize", P, P, F64),
     sig!("CTFontDescriptorCreateMatchingFontDescriptors", P, P, P),
@@ -4189,6 +4355,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CTFontCopyFullName", P, P),
     sig!("CTFontCopyLocalizedName", P, P, P, P),
     sig!("CTFontCopyAvailableTables", P, P, U32),
+    sig!("CGFontCopyTableTags", P, P),
+    sig!("CGFontCopyVariationAxes", P, P),
+    sig!("CGFontCopyVariations", P, P),
+    sig!("CGFontCreateCopyWithVariations", P, P, P),
+    sig!("CGFontCopyPostScriptName", P, P),
+    sig!("CGFontGetCapHeight", I32, P),
     sig!("CTFontCopyCharacterSet", P, P),
     sig!("CTFontCopyVariation", P, P),
     // `CTFontRef CTFontCreateForString(CTFontRef, CFStringRef, CFRange)`, the
@@ -4628,6 +4800,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     // than a doubleword to describe that with. Implemented all the same - the
     // native backend calls it directly, with no marshaller in the way.
     ("CFUUIDGetUUIDBytes", AGGREGATE),
+    ("CFStringFind", AGGREGATE),
     // Seventeen parameters: an allocator and the sixteen bytes of a UUID.
     (
         "CFUUIDGetConstantUUIDWithBytes",
@@ -4642,6 +4815,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     ("CGRectInset", AGGREGATE),
     ("NSMouseInRect", AGGREGATE),
     ("NSRectFill", AGGREGATE),
+    ("CGContextBeginTransparencyLayerWithRect", AGGREGATE),
     ("NSDrawNinePartImage", AGGREGATE),
     ("CTFontGetBoundingBox", AGGREGATE),
     ("CTFontGetBoundingRectsForGlyphs", AGGREGATE),
@@ -4886,6 +5060,7 @@ mod tests {
             "CFStringGetBytes",
             "CFStringCompareWithOptions",
             "CFStringFindWithOptions",
+            "CFArrayGetValues",
             "CFStringCreateWithSubstring",
             "CFStringGetCharacters",
             "CFStringDelete",
@@ -4974,6 +5149,8 @@ mod tests {
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/HostTime.h>
+#include <OpenAL/al.h>
+#include <OpenAL/alc.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreServices/CoreServices.h>

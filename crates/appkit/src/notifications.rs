@@ -322,7 +322,7 @@ impl Showing {
             }
         };
         // The content starts under the titlebar, when the window has one.
-        let titlebar = crate::decor::inset_for(crate::decor::config(), facts.titled, facts.panel, facts.fullscreen)
+        let titlebar = crate::decor::inset_for(crate::decor::config(), facts.titled, facts.panel, facts.fullscreen, false)
             as f32;
         self.card = Some(Rect::new(
             x + origin.x,

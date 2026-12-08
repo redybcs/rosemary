@@ -43,16 +43,13 @@ mod sends {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-    /// log2 of the entry count. A game sends to thousands of distinct
-    /// (class, selector) pairs a frame, and one entry per index means two hot
-    /// pairs on the same index evict each other on every send: at 4096 entries
-    /// the refills were a measurable share of a game's main thread. 32768
-    /// entries is one MiB of table.
+
+    /// log2 of the entry count.
     pub(super) const BITS: u32 = 15;
-    /// Fibonacci hashing's 2^64 / phi, full width: the index is the product's
-    /// top bits, and a 32-bit multiplier leaves those blind to the key's low
-    /// 18 bits, where selectors of one image differ.
-    pub(super) const MULTIPLIER: i64 = 0x9E37_79B9_7F4A_7C15_u64 as i64;
+    /// Fibonacci hashing keeps the product's top bits, so the multiplier has
+    /// to span all 64: a 32-bit one maps keys less than ~2^21 apart, as
+    /// interned selectors and neighbouring classes are, to the same entry.
+    pub(super) const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
     #[repr(C, align(32))]
     pub(super) struct Entry {
@@ -78,7 +75,7 @@ mod sends {
     /// its assembly.
     pub(super) fn index(class: usize, sel: usize) -> usize {
         let key = ((class as u64) << 7) ^ sel as u64;
-        (key.wrapping_mul(MULTIPLIER as u64) >> (64 - BITS)) as usize
+        (key.wrapping_mul(MULTIPLIER) >> (64 - BITS)) as usize
     }
 
     /// The `IMP` cached for `(class, sel)`, read as the probe reads it.
@@ -467,7 +464,7 @@ unsafe extern "C" fn msg_send() {
         "mov     r11, rax",
         "shl     r11, 7",
         "xor     r11, rsi",
-        "mov     r10, {multiplier}",
+        "movabs  r10, {multiplier}",
         "imul    r11, r10",
         "shr     r11, {shift}",
         "shl     r11, 5",
@@ -535,7 +532,7 @@ unsafe extern "C" fn msg_send() {
         "ret",
         lookup = sym lookup,
         table = sym sends::TABLE,
-        multiplier = const sends::MULTIPLIER,
+        multiplier = const sends::MULTIPLIER as i64,
         shift = const 64 - sends::BITS,
     )
 }
@@ -914,6 +911,7 @@ pub fn unalias_class(addr: usize) -> usize {
         .unwrap_or(addr)
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn unalias_class_c(addr: usize) -> usize {
     unalias_class(addr)
 }
@@ -1236,5 +1234,22 @@ mod tests {
             to_class,
             "unrecognized selector sent to class NSObject: noSuchMessage"
         );
+    }
+
+    #[test]
+    fn nearby_classes_and_selectors_use_distinct_send_cache_entries() {
+        // Interned selector names sit a few bytes apart, as do classes
+        // allocated together; neither may crowd into a few entries.
+        const KEYS: usize = 64;
+        let class = 0x7f5c_f93a_ac80;
+        let selector = 0x05c3_d50a_9c80;
+        let by_selector: std::collections::HashSet<usize> = (0..KEYS)
+            .map(|i| sends::index(class, selector + i * 0x20))
+            .collect();
+        let by_class: std::collections::HashSet<usize> = (0..KEYS)
+            .map(|i| sends::index(class + i * 0x80, selector))
+            .collect();
+        assert_eq!(by_selector.len(), KEYS);
+        assert_eq!(by_class.len(), KEYS);
     }
 }

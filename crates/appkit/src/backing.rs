@@ -225,7 +225,7 @@ impl Rect {
 
     /// `self` less every rectangle in `cuts`, as rectangles that do not
     /// overlap.
-    fn subtract(&self, cuts: &[Rect]) -> Vec<Rect> {
+    pub(crate) fn subtract(&self, cuts: &[Rect]) -> Vec<Rect> {
         let mut pieces = vec![*self];
         for cut in cuts {
             let mut next = Vec::with_capacity(pieces.len() + 4);
@@ -2563,14 +2563,6 @@ pub(crate) fn live_metal_occlusion(
     }
     let opaque = opaque_views(&place_tree(window, sdl));
     let native_id_bit = 1usize << (usize::BITS - 1);
-    let chrome = crate::decor::pixels(sdl)
-        .filter(|chrome| chrome.over_content)
-        .map(|chrome| Rect {
-            x: 0,
-            y: 0,
-            width: i64::from(chrome.width),
-            height: i64::from(chrome.height),
-        });
     scene
         .iter()
         .enumerate()
@@ -2582,7 +2574,7 @@ pub(crate) fn live_metal_occlusion(
                 width: i64::from(layer.frame.width),
                 height: i64::from(layer.frame.height),
             };
-            let mut covered: Vec<Rect> = scene[index + 1..]
+            let covered: Vec<Rect> = scene[index + 1..]
                 .iter()
                 .filter(|native| {
                     native.layer & native_id_bit != 0
@@ -2613,11 +2605,6 @@ pub(crate) fn live_metal_occlusion(
                 })
                 .filter(|rect| !rect.is_empty())
                 .collect();
-            covered.extend(
-                chrome
-                    .map(|chrome| chrome.intersection(&metal))
-                    .filter(|rect| !rect.is_empty()),
-            );
             (layer.layer, covered)
         })
         .collect()
@@ -4125,7 +4112,7 @@ fn present_dirty() {
                     };
                 }
             }
-            if transparent && rows > 0 && columns > 0 {
+            if transparent && !crate::window::shows_guest_alpha(window) && rows > 0 && columns > 0 {
                 // SAFETY: SDL reported `pitch` bytes per row for `height` rows.
                 let pixels = unsafe {
                     std::slice::from_raw_parts_mut(surface.pixels, surface.pitch as usize * rows)
@@ -4276,22 +4263,12 @@ pub fn remove_overlay(view: Id) {
 /// in `sdl`'s window, which that layer's presents must not draw over.
 pub fn covered(sdl: sdl3::Window, layer: Id) -> Vec<Rect> {
     let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rects = windows
+    windows
         .as_ref()
         .and_then(|windows| windows.get(&(sdl as usize)))
         .and_then(|state| state.covered.iter().find(|(key, _)| *key == layer as usize))
         .map(|(_, rects)| rects.clone())
-        .unwrap_or_default();
-    drop(windows);
-    if let Some(chrome) = crate::decor::pixels(sdl).filter(|chrome| chrome.over_content) {
-        rects.push(Rect {
-            x: 0,
-            y: 0,
-            width: i64::from(chrome.width),
-            height: i64::from(chrome.height),
-        });
-    }
-    rects
+        .unwrap_or_default()
 }
 
 /// Have `view`'s window presented again, composing it if nothing has been:
@@ -4860,6 +4837,18 @@ unsafe extern "C" fn context_with_port(
     objc::arc::autorelease(context)
 }
 
+/// `+graphicsContextWithBitmapImageRep:`: nil for a rep Quartz cannot draw
+/// into, as Apple answers.
+unsafe extern "C" fn context_with_bitmap_rep(class: Id, sel: Sel, rep: Id) -> Id {
+    let Some(port) = crate::image::bitmap::drawing_context(rep) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a live context; the wrapper takes its own reference.
+    let context = unsafe { context_with_port(class, sel, port, 0) };
+    unsafe { crate::cgcontext::CGContextRelease(port) };
+    context
+}
+
 unsafe extern "C" fn context_dealloc(receiver: Id, _sel: Sel) {
     let port = {
         let mut table = WRAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -4880,6 +4869,27 @@ unsafe extern "C" fn context_is_flipped(receiver: Id, _sel: Sel) -> u8 {
         return u8::from(flipped);
     }
     current_focus().is_some_and(|focus| focus.flipped) as u8
+}
+
+/// `NSSetFocusRingStyle`: drawing in the current context makes a focus ring
+/// until its graphics state is restored.
+///
+/// FIXME (ACCURACY): only drawing through Quartz makes the ring; AppKit's own
+/// fills of a focused view's backing ignore it.
+#[allow(non_snake_case)]
+pub extern "C" fn NSSetFocusRingStyle(placement: usize) {
+    let Some(placement) = crate::focus_ring::Placement::from_raw(placement) else {
+        eprintln!("rosemary: appkit: NSSetFocusRingStyle: no placement {placement}");
+        return;
+    };
+    let context = current_graphics_context();
+    let port = match wrapped(context) {
+        Some((port, _)) => port as *const c_void,
+        None => crate::cgcontext::focus_context(),
+    };
+    if let Some(state) = crate::quartz::state_of(port) {
+        state.current.focus_ring = Some(placement);
+    }
 }
 
 unsafe extern "C" fn cg_context(receiver: Id, _sel: Sel) -> *const c_void {
@@ -4938,6 +4948,7 @@ pub(crate) fn install() {
         "setCurrentContext:" => set_current_context, c"v24@0:8@16";
         "graphicsContextWithGraphicsPort:flipped:" => context_with_port, c"@28@0:8^v16c24";
         "graphicsContextWithCGContext:flipped:" => context_with_port, c"@28@0:8^v16c24";
+        "graphicsContextWithBitmapImageRep:" => context_with_bitmap_rep, c"@24@0:8@16";
     });
     methods!(context, {
         "dealloc" => context_dealloc, c"v16@0:8";
