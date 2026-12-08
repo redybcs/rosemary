@@ -888,16 +888,30 @@ pub(crate) fn pump() {
         let Some((pixels, controls)) = painted else {
             continue;
         };
-        if revealed || inset <= 0.0 {
-            // The content fills the window; nothing is composited over it.
+        // A titlebar overlaid on a full-size content view has no rows of its own, but it is
+        // still where the window is dragged from, as on a Mac: under the strip, if any, for
+        // its whole height, around its buttons.
+        let drag_bottom = match overlaid {
+            true => strip_height + overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32,
+            false => inset,
+        };
+        if revealed || drag_bottom <= 0.0 {
+            // Nothing is composited over the content and nothing drags.
             forget_sdl(sdl);
             continue;
         }
-        PIXELS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
-            .insert(sdl as usize, pixels);
+        {
+            let mut chrome_pixels = PIXELS.lock().unwrap_or_else(|e| e.into_inner());
+            let chrome_pixels = chrome_pixels.get_or_insert_with(HashMap::new);
+            match inset > 0.0 {
+                true => {
+                    chrome_pixels.insert(sdl as usize, pixels);
+                }
+                false => {
+                    chrome_pixels.remove(&(sdl as usize));
+                }
+            }
+        }
         if config.decorations == Decorations::Client {
             let wayland = sdl3::video::wayland_surface(sdl);
             if let Some((display, _)) = wayland {
@@ -906,7 +920,7 @@ pub(crate) fn pump() {
             let map = HitMap {
                 width: width as f32,
                 height: height as f32,
-                drag_bottom: inset,
+                drag_bottom,
                 controls,
                 resizable: facts.resizable,
                 surface: wayland.map_or(0, |(_, surface)| surface as usize),
