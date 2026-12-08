@@ -578,9 +578,14 @@ struct CursorRect {
     /// Retained: the program's own reference usually goes away as soon as
     /// `-resetCursorRects` returns, and the cursor has to outlive it.
     cursor: usize,
+    /// Which addition this is: a rebuilt rectangle is a new one, even with the same bounds.
+    serial: u64,
 }
 
 static RECTS: std::sync::Mutex<Vec<CursorRect>> = std::sync::Mutex::new(Vec::new());
+static RECT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The serial of the rectangle holding the pointer at the last `apply`, 0 for none.
+static HELD_RECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `-disableCursorRects`, which a program uses while it draws its own pointer.
 static RECTS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -619,6 +624,7 @@ pub fn add_rect(view: Id, rect: NSRect, cursor: Id) {
             view: view as usize,
             rect,
             cursor: objc::arc::retain(cursor) as usize,
+            serial: RECT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         });
     apply();
 }
@@ -720,10 +726,14 @@ pub fn apply() {
         return;
     }
     let current = CURRENT.load(std::sync::atomic::Ordering::Acquire) as Id;
-    let chosen = match rects_enabled() {
-        true => holding_rect().unwrap_or(current),
-        false => current,
-    };
+    let held = rects_enabled().then(holding_rect).flatten();
+    let serial = held.map_or(0, |(serial, _)| serial);
+    let entered = HELD_RECT.swap(serial, std::sync::atomic::Ordering::AcqRel) != serial;
+    // AppKit puts a rectangle's cursor up as the pointer enters it, or as the rectangles are
+    // rebuilt under it - not on every move. A cursor the program sets in between stays: Roblox
+    // sets its own over its menus, and re-imposing the rectangle's on each move made it flicker.
+    let shown = SHOWN_OBJECT.load(std::sync::atomic::Ordering::Acquire) as Id;
+    let chosen = chosen_cursor(held.map(|(_, cursor)| cursor), entered, shown, current);
     if tracing() {
         // Only on a change: this runs on every mouse move.
         static LAST: std::sync::atomic::AtomicUsize =
@@ -744,13 +754,22 @@ pub fn apply() {
 
 /// The cursor of the last rectangle installed that holds the pointer, which is
 /// AppKit's order for overlapping rectangles.
-fn holding_rect() -> Option<Id> {
+/// What the pointer shows: a rectangle's cursor as it is entered, after that whatever is up.
+fn chosen_cursor(rect: Option<Id>, entered: bool, shown: Id, current: Id) -> Id {
+    match rect {
+        Some(cursor) if entered || shown.is_null() => cursor,
+        Some(_) => shown,
+        None => current,
+    }
+}
+
+fn holding_rect() -> Option<(u64, Id)> {
     let rects = RECTS.lock().unwrap_or_else(|e| e.into_inner());
     rects.iter().rev().find_map(|entry| {
         let view = entry.view as Id;
         // SAFETY: a live view; its `-dealloc` removes the entry.
         let point = unsafe { crate::view::pointer_in(view) }?;
-        crate::view::holds(view, entry.rect, point).then_some(entry.cursor as Id)
+        crate::view::holds(view, entry.rect, point).then_some((entry.serial, entry.cursor as Id))
     })
 }
 
@@ -1673,6 +1692,15 @@ mod tests {
     /// A rectangle does not keep its view alive; the view's `-dealloc` takes
     /// its rectangles with it.
     #[test]
+    fn a_rectangles_cursor_goes_up_as_it_is_entered_and_a_programs_own_stays_after() {
+        let (rect, own, current) = (1 as Id, 2 as Id, 3 as Id);
+        assert_eq!(chosen_cursor(Some(rect), true, own, current), rect, "entering, or a rebuild");
+        assert_eq!(chosen_cursor(Some(rect), false, own, current), own, "a move inside keeps the program's");
+        assert_eq!(chosen_cursor(Some(rect), false, std::ptr::null_mut(), current), rect);
+        assert_eq!(chosen_cursor(None, true, own, current), current, "outside every rectangle");
+    }
+
+#[test]
     fn releasing_a_view_drops_its_cursor_rectangles() {
         crate::bootstrap();
         let cursor =
