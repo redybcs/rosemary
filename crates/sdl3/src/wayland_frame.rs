@@ -234,15 +234,26 @@ pub fn sync_geometry() {
         if let Some(size) = video::window_size(*window as Window).filter(|(w, h)| *w > 0 && *h > 0) {
             band.geometry = Some(size);
         }
-        set_geometry(c, band);
+        // A new size outside an interactive resize (maximizing, restoring, tiling) is
+        // committed now, with the acknowledgement SDL just made. Left to the next present,
+        // it waits for the swapchain to be rebuilt, and a frame generation layer presents
+        // frames of the old size in between: the compositor then holds the window at its
+        // new place with its old surface and can leave stale pixels on screen.
+        if set_geometry(c, band) && band.resizing.is_none() {
+            // SAFETY: SDL's live surface, under the commit lock SDL's dispatch held.
+            unsafe {
+                (c.marshal)(band.parent as Proxy, SURFACE_DAMAGE, std::ptr::null(), 1, 0, 0i32, 0i32, i32::MAX, i32::MAX);
+                (c.marshal)(band.parent as Proxy, SURFACE_COMMIT, std::ptr::null(), 1, 0);
+            }
+        }
     }
 }
 
 /// Sends `band`'s wanted window geometry if it is not the one last sent; it takes effect
 /// with SDL's surface's next commit. Under the commit lock.
-fn set_geometry(c: &Client, band: &mut Band) {
+fn set_geometry(c: &Client, band: &mut Band) -> bool {
     let Some((width, height)) = band.geometry.filter(|size| band.geometry_set != Some(*size)) else {
-        return;
+        return false;
     };
     // SAFETY: SDL's live xdg_surface.
     unsafe {
@@ -259,6 +270,7 @@ fn set_geometry(c: &Client, band: &mut Band) {
         );
     }
     band.geometry_set = band.geometry;
+    true
 }
 
 pub fn edge_at(surface: usize, x: f32, y: f32) -> Option<(Edge, usize)> {
