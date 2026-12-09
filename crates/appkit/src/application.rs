@@ -805,7 +805,8 @@ mod termination {
 }
 
 /// A `SIGTERM` waiting to become `-terminate:` on the next event pump.
-static TERMINATION_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERMINATION_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A program with an application quits on `SIGTERM` as it does from its menu, as
 /// a Mac app is asked to quit before it is killed: the guest's own `SIGTERM`
@@ -1203,7 +1204,10 @@ pub(crate) fn enqueue_input(event: Id) {
         return;
     }
     let mut queue = posted_events();
-    if let Some(merged) = queue.back().and_then(|&last| crate::nsevent::coalesced(last as Id, event)) {
+    if let Some(merged) = queue
+        .back()
+        .and_then(|&last| crate::nsevent::coalesced(last as Id, event))
+    {
         objc::arc::release(queue.pop_back().expect("just seen") as Id);
         queue.push_back(objc::arc::retain(merged) as usize);
         return;
