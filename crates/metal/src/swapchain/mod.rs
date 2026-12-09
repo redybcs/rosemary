@@ -221,6 +221,9 @@ struct Swapchain {
     /// The event pump never waits for WSI recreation. A window-local
     /// worker consumes the newest requested extent under the presenting lock.
     pending_rebuild: Option<vk::Extent2D>,
+    /// The newest requested size and when it was first asked for: the swapchain is
+    /// rebuilt once that size has held, not at every step of a resize.
+    size_seen: Option<(vk::Extent2D, Instant)>,
     /// vkCreateSwapchainKHR retires oldSwapchain even if creation fails.
     retired: bool,
     images: Vec<vk::Image>,
@@ -1585,6 +1588,17 @@ fn present_impl(
     // No new layer is registered before recreation completes.
     if swapchain.pending_rebuild.is_some() || swapchain.retired || swapchain.requested != extent {
         swapchain.pending_rebuild = Some(extent);
+        // During an interactive resize nothing is presented and nothing rebuilt: the
+        // compositor stretches the last frame to each new size, and the swapchain is
+        // rebuilt once, when the resize ends.
+        if !swapchain.retired && interactive_resize(window as sdl3::Window, &mut swapchain.size_seen, extent) {
+            // The frame is dropped, not deferred: a deferred drawable is kept for a retry and
+            // never handed back, so a program drawing on its main thread would run out of
+            // drawables and stop pumping events, and the resize would stall with it.
+            // Its presentation is complete, which hands its slot back.
+            finish_source(owner.take());
+            return Ok(Some(true));
+        }
         ensure_resize_worker(window, &window_swapchain);
         wake_resize_worker(&window_swapchain);
         return Ok(None);
@@ -3552,6 +3566,14 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         {
             return;
         }
+        // Nothing is composed during an interactive resize: the compositor stretches the
+        // last frame. The dirty state stays, so the frame after the resize is composed.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if sdl3::wayland_frame::resizing(window as sdl3::Window) {
+            drop(state);
+            std::thread::park_timeout(Duration::from_secs_f64(1.0 / f64::from(window_refresh_rate(window as sdl3::Window))));
+            continue;
+        }
         if state.scene_restore_pending {
             drop(state);
             let _presenting = PresentingGuard {
@@ -4849,6 +4871,7 @@ impl Swapchain {
             extent,
             requested: extent,
             pending_rebuild: None,
+            size_seen: None,
             retired: false,
             images: Vec::new(),
             blitted: Vec::new(),
@@ -5872,6 +5895,39 @@ fn acquire_wait(rate: f32) -> Duration {
 }
 
 /// The refresh rate of `window`'s display, or a common one until it is known.
+/// How long a size may hold during a resize before the resize is taken as over.
+const RESIZE_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// Whether `window` is in an interactive resize, keeping `size_seen` as the newest size
+/// and when it came.
+fn interactive_resize(window: sdl3::Window, size_seen: &mut Option<(vk::Extent2D, Instant)>, extent: vk::Extent2D) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        if !sdl3::wayland_frame::resizing(window) {
+            *size_seen = None;
+            return false;
+        }
+        let now = Instant::now();
+        if size_seen.map(|(seen, _)| seen) != Some(extent) {
+            *size_seen = Some((extent, now));
+        }
+        // A safety net only: the compositor's configure without the resizing state ends a
+        // resize (see `sdl3::wayland_frame`). Should that ever be missed, a size held this
+        // long ends it too, so the window is never left stretched.
+        if size_seen.is_some_and(|(_, since)| now.duration_since(since) >= RESIZE_GIVE_UP) {
+            sdl3::wayland_frame::end_resize(window);
+            *size_seen = None;
+            return false;
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = (window, size_seen, extent);
+        false
+    }
+}
+
 fn window_refresh_rate(window: sdl3::Window) -> f32 {
     sdl3::video::cached_window_refresh_rate(window)
         .unwrap_or(60.0)

@@ -300,20 +300,14 @@ enum Row {
 /// test, in window points.
 #[derive(Clone, Debug, Default)]
 struct HitMap {
-    width: f32,
-    height: f32,
     /// Everything above this that is not a control drags the window.
     drag_bottom: f32,
     controls: Vec<Rect>,
-    resizable: bool,
     /// The window's `wl_surface`, on Wayland.
     surface: usize,
 }
 
 static HIT_MAPS: Mutex<Option<HashMap<usize, HitMap>>> = Mutex::new(None);
-
-/// How far in from a window's edge a drag resizes it.
-const RESIZE_EDGE: f32 = 5.0;
 
 unsafe extern "C" fn hit_test(
     window: sdl3::Window,
@@ -332,26 +326,29 @@ unsafe extern "C" fn hit_test(
     classify(map, window, point.x as f32, point.y as f32)
 }
 
+// No resize zone inside the window: it is resized from the band outside it (see
+// `sdl3::wayland_frame`). Points outside the window reach this hit test only while the
+// compositor keeps the pointer on the window's own surface, and resize like the band.
 fn classify(map: &HitMap, window: sdl3::Window, x: f32, y: f32) -> sdl3::video::HitTestResult {
     use sdl3::video::HitTestResult as R;
-    let maximized = sdl3::video::window_flags(window) & sdl3::video::flags::MAXIMIZED != 0;
-    if map.resizable && !maximized {
-        let left = x < RESIZE_EDGE;
-        let right = x >= map.width - RESIZE_EDGE;
-        let top = y < RESIZE_EDGE;
-        let bottom = y >= map.height - RESIZE_EDGE;
-        match (top, bottom, left, right) {
-            (true, _, true, _) => return R::ResizeTopLeft,
-            (true, _, _, true) => return R::ResizeTopRight,
-            (_, true, true, _) => return R::ResizeBottomLeft,
-            (_, true, _, true) => return R::ResizeBottomRight,
-            (true, ..) => return R::ResizeTop,
-            (_, true, ..) => return R::ResizeBottom,
-            (_, _, true, _) => return R::ResizeLeft,
-            (_, _, _, true) => return R::ResizeRight,
-            _ => {}
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use sdl3::wayland_frame::Edge;
+        if let Some(edge) = sdl3::wayland_frame::edge_outside(window, x, y) {
+            return match edge {
+                Edge::Top => R::ResizeTop,
+                Edge::Bottom => R::ResizeBottom,
+                Edge::Left => R::ResizeLeft,
+                Edge::Right => R::ResizeRight,
+                Edge::TopLeft => R::ResizeTopLeft,
+                Edge::TopRight => R::ResizeTopRight,
+                Edge::BottomLeft => R::ResizeBottomLeft,
+                Edge::BottomRight => R::ResizeBottomRight,
+            };
         }
     }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = window;
     let at = Point::new(x, y);
     if y < map.drag_bottom && !map.controls.iter().any(|rect| rect.contains(at)) {
         return R::Draggable;
@@ -756,6 +753,18 @@ pub(crate) fn pump() {
             continue;
         };
         round_host_corners(config, &facts);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let sdl = facts.sdl as sdl3::Window;
+            let maximized = sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0;
+            let wanted = config.decorations == Decorations::Client
+                && facts.titled
+                && facts.resizable
+                && facts.shown
+                && !facts.fullscreen
+                && !maximized;
+            sdl3::wayland_frame::update(sdl, wanted, theme().window_corner_radius.round() as i32);
+        }
         // A full-screen window's chrome is drawn only while it slides in, as
         // if the window were not full screen, and shown in a popup of its own.
         let revealed = facts.fullscreen && revealing == Some(window);
@@ -771,7 +780,7 @@ pub(crate) fn pump() {
             continue;
         }
         let sdl = facts.sdl as sdl3::Window;
-        let (Some((width, height)), Some((pixel_width, _))) = (
+        let (Some((width, _)), Some((pixel_width, _))) = (
             sdl3::video::window_size(sdl),
             sdl3::video::window_size_in_pixels(sdl),
         ) else {
@@ -937,11 +946,8 @@ pub(crate) fn pump() {
                 sdl3::wayland::watch(display);
             }
             let map = HitMap {
-                width: width as f32,
-                height: height as f32,
                 drag_bottom,
                 controls,
-                resizable: facts.resizable,
                 surface: wayland.map_or(0, |(_, surface)| surface as usize),
             };
             let fresh = HIT_MAPS
@@ -2353,7 +2359,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hit_test_drags_from_the_titlebar_and_resizes_from_the_edges() {
+    fn the_hit_test_drags_from_the_titlebar_and_leaves_resizing_to_the_band() {
         use sdl3::video::HitTestResult as R;
         let key = 0x5eed_usize;
         HIT_MAPS
@@ -2363,11 +2369,8 @@ mod tests {
             .insert(
                 key,
                 HitMap {
-                    width: 400.0,
-                    height: 300.0,
                     drag_bottom: 28.0,
                     controls: vec![Rect::new(8.0, 8.0, 12.0, 12.0)],
-                    resizable: true,
                     surface: 0,
                 },
             );
@@ -2380,9 +2383,8 @@ mod tests {
         assert_eq!(at(200, 14), R::Draggable);
         assert_eq!(at(12, 12), R::Normal, "a window button is a control");
         assert_eq!(at(200, 100), R::Normal, "the content is the guest's");
-        assert_eq!(at(0, 150), R::ResizeLeft);
-        assert_eq!(at(399, 299), R::ResizeBottomRight);
-        assert_eq!(at(200, 1), R::ResizeTop);
+        assert_eq!(at(0, 150), R::Normal, "resizing is the band's, outside the window");
+        assert_eq!(at(200, 1), R::Draggable);
         HIT_MAPS.lock().unwrap().as_mut().unwrap().remove(&key);
     }
 }

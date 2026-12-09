@@ -15,6 +15,8 @@ pub mod pointer;
 pub mod tray;
 pub mod wayland;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_frame;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
 pub mod x11_mask;
 
@@ -361,9 +363,11 @@ struct Api {
     SDL_SetTextInputArea: Option<unsafe extern "C" fn(Window, *const Rect, c_int) -> bool>,
     SDL_HideCursor: Option<unsafe extern "C" fn() -> bool>,
     SDL_ShowCursor: Option<unsafe extern "C" fn() -> bool>,
+    SDL_CursorVisible: Option<unsafe extern "C" fn() -> bool>,
     SDL_CreateColorCursor: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> Cursor>,
     SDL_CreateSystemCursor: Option<unsafe extern "C" fn(c_int) -> Cursor>,
     SDL_SetCursor: Option<unsafe extern "C" fn(Cursor) -> bool>,
+    SDL_GetCursor: Option<unsafe extern "C" fn() -> Cursor>,
     SDL_GetDefaultCursor: Option<unsafe extern "C" fn() -> Cursor>,
     SDL_DestroyCursor: Option<unsafe extern "C" fn(Cursor)>,
     SDL_GetMouseFocus: Option<unsafe extern "C" fn() -> Window>,
@@ -612,9 +616,11 @@ fn api() -> Option<&'static Api> {
             SDL_SetTextInputArea,
             SDL_HideCursor,
             SDL_ShowCursor,
+            SDL_CursorVisible,
             SDL_CreateColorCursor,
             SDL_CreateSystemCursor,
             SDL_SetCursor,
+            SDL_GetCursor,
             SDL_GetDefaultCursor,
             SDL_DestroyCursor,
             SDL_GetMouseFocus,
@@ -2297,6 +2303,8 @@ pub mod video {
             trace_present_wait(false);
             // SAFETY: a writable event of SDL's own size.
             let polled = unsafe { poll(&mut raw) };
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            crate::wayland_frame::sync_geometry();
             drop(commits);
             if !polled {
                 return None;
@@ -5622,6 +5630,12 @@ pub mod video {
         out
     }
 
+    /// Whether SDL is showing its cursor, rather than hiding it.
+    pub fn cursor_visible() -> bool {
+        // SAFETY: a plain read of SDL's mouse state.
+        api().and_then(|api| api.SDL_CursorVisible).is_some_and(|f| unsafe { f() })
+    }
+
     pub fn set_cursor_visible(visible: bool) -> bool {
         if let Some(done) = crate::desktop::set_cursor_visible(visible) {
             return done;
@@ -5815,7 +5829,36 @@ pub mod video {
     }
 
     /// Show `cursor`, or the desktop's own when it is null.
-    pub fn set_cursor(cursor: Cursor) -> bool {
+    /// Makes SDL send its current cursor again, for whatever surface of SDL's the pointer
+    /// is on: a cursor set by another pointer object of this client may be showing.
+    pub fn reapply_cursor() {
+        let Some(api) = api() else {
+            return;
+        };
+        let (Some(get), Some(set), Some(make), Some(free)) =
+            (api.SDL_GetCursor, api.SDL_SetCursor, api.SDL_CreateSystemCursor, api.SDL_DestroyCursor)
+        else {
+            return;
+        };
+        // SDL skips setting the cursor it thinks is already set, so another goes first.
+        const SDL_SYSTEM_CURSOR_CROSSHAIR: c_int = 3;
+        // SAFETY: SDL's own cursors, on the video thread; the temporary one is freed after.
+        unsafe {
+            let cursor = get();
+            if cursor.is_null() {
+                return;
+            }
+            let other = make(SDL_SYSTEM_CURSOR_CROSSHAIR);
+            if other.is_null() {
+                return;
+            }
+            set(other);
+            set(cursor);
+            free(other);
+        }
+    }
+
+pub fn set_cursor(cursor: Cursor) -> bool {
         if let Some(done) = crate::desktop::set_cursor(cursor) {
             return done;
         }
@@ -6160,6 +6203,24 @@ pub mod video {
             )
         };
         (!display.is_null() && !surface.is_null()).then_some((display, surface))
+    }
+
+    /// The window's xdg_surface and xdg_toplevel, when SDL made it one.
+    pub fn wayland_xdg(window: Window) -> Option<(*mut c_void, *mut c_void)> {
+        if crate::desktop::owns(window) {
+            return None;
+        }
+        let api = api()?;
+        let (props, get) = (api.SDL_GetWindowProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: a live SDL window's property set, read by SDL's own getters.
+        let (surface, toplevel) = unsafe {
+            let id = props(window);
+            (
+                get(id, c"SDL.window.wayland.xdg_surface".as_ptr(), std::ptr::null_mut()),
+                get(id, c"SDL.window.wayland.xdg_toplevel".as_ptr(), std::ptr::null_mut()),
+            )
+        };
+        (!surface.is_null() && !toplevel.is_null()).then_some((surface, toplevel))
     }
 
     /// A window's `NSWindow`, on macOS.
