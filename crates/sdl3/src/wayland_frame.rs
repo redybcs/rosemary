@@ -71,7 +71,7 @@ struct Band {
     buffer: usize,
     /// The window's logical size and the reach the band was last made for, or
     /// `None` while it is hidden.
-    shown: Option<((i32, i32), i32)>,
+    shown: Option<((i32, i32), i32, bool)>,
     /// The window geometry wanted (the window's size, band or not) and the one last set.
     geometry: Option<(i32, i32)>,
     geometry_set: Option<(i32, i32)>,
@@ -101,10 +101,21 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Shows `window`'s band, `reach` logical pixels wide, or hides it when `wanted` is
-/// false (the window is maximized, fullscreen, hidden or not resizable). Video thread
-/// only, as part of the event pump.
-pub fn update(window: Window, wanted: bool, reach: i32) {
+/// How a window's band is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// No band: fullscreen, hidden or not resizable.
+    Hidden,
+    /// Mapped but taking no input, for a maximized window, so its surface tree stays the
+    /// same while the compositor moves it in and out of the maximized state.
+    Inert,
+    /// Resizes the window from its edges.
+    Active,
+}
+
+/// Puts `window`'s band, `reach` logical pixels wide, in `mode`. Video thread only, as
+/// part of the event pump.
+pub fn update(window: Window, mode: Mode, reach: i32) {
     if !video::is_video_thread() {
         return;
     }
@@ -123,7 +134,7 @@ pub fn update(window: Window, wanted: bool, reach: i32) {
         return;
     };
     let size = video::window_size(window).filter(|(w, h)| *w > 0 && *h > 0);
-    let wanted = wanted && reach > 0 && size.is_some();
+    let wanted = mode != Mode::Hidden && reach > 0 && size.is_some();
 
     // The commit lock before this module's, in the order the present path takes them.
     let _commits = crate::compositor::guard();
@@ -203,7 +214,7 @@ pub fn update(window: Window, wanted: bool, reach: i32) {
         }
         Reroute::Idle | Reroute::Dropped => {}
     }
-    let target = size.filter(|_| wanted).map(|size| (size, reach));
+    let target = size.filter(|_| wanted).map(|size| (size, reach, mode == Mode::Active));
     if band.shown == target {
         return;
     }
@@ -276,7 +287,9 @@ fn set_geometry(c: &Client, band: &mut Band) -> bool {
 pub fn edge_at(surface: usize, x: f32, y: f32) -> Option<(Edge, usize)> {
     let locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let band = locked.as_ref()?.bands.values().find(|band| band.surface == surface)?;
-    let ((width, height), reach) = band.shown?;
+    let ((width, height), reach, true) = band.shown? else {
+        return None;
+    };
     let edge = classify((width as f32, height as f32), reach as f32, x, y)?;
     Some((edge, band.xdg_toplevel))
 }
@@ -307,7 +320,9 @@ pub fn pointer_left() {
 /// pinned to the window's own surface reports band positions this way.
 pub fn edge_outside(window: Window, x: f32, y: f32) -> Option<Edge> {
     let locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let ((width, height), reach) = locked.as_ref()?.bands.get(&(window as usize))?.shown?;
+    let ((width, height), reach, true) = locked.as_ref()?.bands.get(&(window as usize))?.shown? else {
+        return None;
+    };
     let (width, height, reach) = (width as f32, height as f32, reach as f32);
     if (0.0..width).contains(&x) && (0.0..height).contains(&y) {
         return None;
@@ -411,11 +426,11 @@ unsafe fn create(c: &Client, rt: &Runtime, parent: Proxy, xdg_surface: Proxy, xd
 
 /// Gives the band a transparent buffer and an input region of `target`'s size, or takes
 /// both away for `None`.
-unsafe fn show(c: &Client, rt: &Runtime, band: &mut Band, target: Option<((i32, i32), i32)>) {
+unsafe fn show(c: &Client, rt: &Runtime, band: &mut Band, target: Option<((i32, i32), i32, bool)>) {
     let surface = band.surface as Proxy;
     // SAFETY: requests on the band's live proxies and SDL's live xdg_surface.
     unsafe {
-        let Some(((width, height), reach)) = target else {
+        let Some(((width, height), reach, active)) = target else {
             (c.marshal)(surface, SURFACE_ATTACH, std::ptr::null(), 1, 0, std::ptr::null_mut::<c_void>(), 0i32, 0i32);
             (c.marshal)(surface, SURFACE_COMMIT, std::ptr::null(), 1, 0);
             if band.buffer != 0 {
@@ -437,8 +452,10 @@ unsafe fn show(c: &Client, rt: &Runtime, band: &mut Band, target: Option<((i32, 
             std::ptr::null_mut::<c_void>(),
         );
         if !region.is_null() {
-            (c.marshal)(region, REGION_ADD, std::ptr::null(), 1, 0, 0i32, 0i32, outer_w, outer_h);
-            (c.marshal)(region, REGION_SUBTRACT, std::ptr::null(), 1, 0, reach, reach, width, height);
+            if active {
+                (c.marshal)(region, REGION_ADD, std::ptr::null(), 1, 0, 0i32, 0i32, outer_w, outer_h);
+                (c.marshal)(region, REGION_SUBTRACT, std::ptr::null(), 1, 0, reach, reach, width, height);
+            }
             (c.marshal)(surface, SURFACE_SET_INPUT_REGION, std::ptr::null(), 1, 0, region);
             (c.marshal)(region, 0, std::ptr::null(), 1, DESTROY);
         }

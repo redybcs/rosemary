@@ -757,13 +757,18 @@ pub(crate) fn pump() {
         {
             let sdl = facts.sdl as sdl3::Window;
             let maximized = sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0;
-            let wanted = config.decorations == Decorations::Client
+            use sdl3::wayland_frame::Mode;
+            let mode = match config.decorations == Decorations::Client
                 && facts.titled
                 && facts.resizable
                 && facts.shown
                 && !facts.fullscreen
-                && !maximized;
-            sdl3::wayland_frame::update(sdl, wanted, theme().window_corner_radius.round() as i32);
+            {
+                false => Mode::Hidden,
+                true if maximized => Mode::Inert,
+                true => Mode::Active,
+            };
+            sdl3::wayland_frame::update(sdl, mode, theme().window_corner_radius.round() as i32);
         }
         // A full-screen window's chrome is drawn only while it slides in, as
         // if the window were not full screen, and shown in a popup of its own.
