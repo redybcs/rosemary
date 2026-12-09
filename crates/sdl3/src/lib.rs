@@ -17,6 +17,8 @@ pub mod wayland;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_frame;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod x11_frame;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
 pub mod x11_mask;
 

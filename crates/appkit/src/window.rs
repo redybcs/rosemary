@@ -678,7 +678,10 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         sdl3::wayland_mask::forget(member);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        sdl3::wayland_frame::forget(member);
+        {
+            sdl3::wayland_frame::forget(member);
+            sdl3::x11_frame::forget(member);
+        }
         // A separately retired child has already received its own cleanup.
         if sdl3::video::live_window_id(member).is_none() {
             continue;

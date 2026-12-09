@@ -359,12 +359,11 @@ fn classify(map: &HitMap, window: sdl3::Window, x: f32, y: f32) -> sdl3::video::
 
 /// SDL windows a presenter shows opaque whatever their alpha, whose corners
 /// therefore stay square.
-/// Where there is no band outside the window (X11, the virtual desktop), its edges
-/// resize it from inside, as wide as the band would reach; SDL hands the drag to the
-/// window manager.
+/// The virtual desktop has no border outside a window to resize it by, so there its edges
+/// do from inside, as wide as the border would reach.
 fn inner_edge(window: sdl3::Window, x: f32, y: f32) -> Option<sdl3::video::HitTestResult> {
     use sdl3::video::HitTestResult as R;
-    if sdl3::video::is_wayland() {
+    if !sdl3::desktop::active() {
         return None;
     }
     let flags = sdl3::video::window_flags(window);
@@ -811,7 +810,9 @@ pub(crate) fn pump() {
                 true if maximized || sdl3::wayland_frame::tiled(sdl) => Mode::Inert,
                 true => Mode::Active,
             };
-            sdl3::wayland_frame::update(sdl, mode, theme().window_corner_radius.round() as i32);
+            let reach = theme().window_corner_radius.round() as i32;
+            sdl3::wayland_frame::update(sdl, mode, reach);
+            sdl3::x11_frame::update(sdl, mode == Mode::Active, reach);
         }
         // A full-screen window's chrome is drawn only while it slides in, as
         // if the window were not full screen, and shown in a popup of its own.
