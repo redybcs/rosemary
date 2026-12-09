@@ -347,8 +347,9 @@ fn classify(map: &HitMap, window: sdl3::Window, x: f32, y: f32) -> sdl3::video::
             };
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    let _ = window;
+    if let Some(edge) = inner_edge(window, x, y) {
+        return edge;
+    }
     let at = Point::new(x, y);
     if y < map.drag_bottom && !map.controls.iter().any(|rect| rect.contains(at)) {
         return R::Draggable;
@@ -358,6 +359,43 @@ fn classify(map: &HitMap, window: sdl3::Window, x: f32, y: f32) -> sdl3::video::
 
 /// SDL windows a presenter shows opaque whatever their alpha, whose corners
 /// therefore stay square.
+/// Where there is no band outside the window (X11, the virtual desktop), its edges
+/// resize it from inside, as wide as the band would reach; SDL hands the drag to the
+/// window manager.
+fn inner_edge(window: sdl3::Window, x: f32, y: f32) -> Option<sdl3::video::HitTestResult> {
+    use sdl3::video::HitTestResult as R;
+    if sdl3::video::is_wayland() {
+        return None;
+    }
+    let flags = sdl3::video::window_flags(window);
+    if flags & sdl3::video::flags::RESIZABLE == 0
+        || flags & (sdl3::video::flags::MAXIMIZED | sdl3::video::flags::FULLSCREEN) != 0
+    {
+        return None;
+    }
+    let (width, height) = sdl3::video::window_size(window)?;
+    let (width, height) = (width as f32, height as f32);
+    let reach = theme().window_corner_radius;
+    let corner = 2.0 * reach;
+    let (left, right) = (x < reach, x >= width - reach);
+    let (top, bottom) = (y < reach, y >= height - reach);
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    let (near_left, near_right) = (x < corner, x >= width - corner);
+    let (near_top, near_bottom) = (y < corner, y >= height - corner);
+    Some(match () {
+        _ if near_top && near_left => R::ResizeTopLeft,
+        _ if near_top && near_right => R::ResizeTopRight,
+        _ if near_bottom && near_left => R::ResizeBottomLeft,
+        _ if near_bottom && near_right => R::ResizeBottomRight,
+        _ if top => R::ResizeTop,
+        _ if bottom => R::ResizeBottom,
+        _ if left => R::ResizeLeft,
+        _ => R::ResizeRight,
+    })
+}
+
 static OPAQUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// `sdl` is presented through a path that ignores alpha from now on. Its
@@ -385,8 +423,13 @@ pub(crate) fn destroyed(sdl: sdl3::Window) {
 /// where they are cut, and a maximized window fills its space edge to edge.
 fn rounds(sdl: sdl3::Window) -> bool {
     let flags = sdl3::video::window_flags(sdl);
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let tiled = sdl3::wayland_frame::tiled(sdl);
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let tiled = false;
     flags & sdl3::video::flags::TRANSPARENT != 0
         && flags & (sdl3::video::flags::MAXIMIZED | sdl3::video::flags::FULLSCREEN) == 0
+        && !tiled
         && !OPAQUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -765,7 +808,7 @@ pub(crate) fn pump() {
                 && !facts.fullscreen
             {
                 false => Mode::Hidden,
-                true if maximized => Mode::Inert,
+                true if maximized || sdl3::wayland_frame::tiled(sdl) => Mode::Inert,
                 true => Mode::Active,
             };
             sdl3::wayland_frame::update(sdl, mode, theme().window_corner_radius.round() as i32);

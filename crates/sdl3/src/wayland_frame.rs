@@ -47,6 +47,20 @@ pub enum Edge {
 }
 
 impl Edge {
+    /// Cursor theme names for the edge, standard first, then the X11 core ones.
+    fn cursor_names(self) -> [&'static std::ffi::CStr; 2] {
+        match self {
+            Edge::Top => [c"n-resize", c"top_side"],
+            Edge::Bottom => [c"s-resize", c"bottom_side"],
+            Edge::Left => [c"w-resize", c"left_side"],
+            Edge::Right => [c"e-resize", c"right_side"],
+            Edge::TopLeft => [c"nw-resize", c"top_left_corner"],
+            Edge::TopRight => [c"ne-resize", c"top_right_corner"],
+            Edge::BottomLeft => [c"sw-resize", c"bottom_left_corner"],
+            Edge::BottomRight => [c"se-resize", c"bottom_right_corner"],
+        }
+    }
+
     /// `wp_cursor_shape_device_v1.shape` for the edge.
     pub fn cursor_shape(self) -> u32 {
         match self {
@@ -83,6 +97,8 @@ struct Band {
     /// Pinned to the band, the band sees the pointer over the content: dropping our input
     /// regions for one motion makes KWin leave and re-enter, which picks the content.
     reroute: Reroute,
+    /// The compositor tiles the window against at least one edge.
+    tiled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +113,33 @@ enum Reroute {
 struct State {
     runtime: Option<Runtime>,
     bands: HashMap<usize, Band>,
+    /// Loaded on first use, for compositors without `wp_cursor_shape_v1`.
+    cursors: Option<Option<CursorTheme>>,
+}
+
+/// Resize cursors from the user's cursor theme through libwayland-cursor: one committed
+/// surface per edge, with its hotspot.
+struct CursorTheme {
+    get_buffer: unsafe extern "C" fn(*mut c_void) -> Proxy,
+    get_cursor: unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *mut WlCursor,
+    theme: usize,
+    surfaces: HashMap<u32, (usize, i32, i32)>,
+}
+
+#[repr(C)]
+struct WlCursor {
+    image_count: u32,
+    images: *mut *mut WlCursorImage,
+    name: *mut std::ffi::c_char,
+}
+
+#[repr(C)]
+struct WlCursorImage {
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    delay: u32,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -330,6 +373,111 @@ pub fn edge_outside(window: Window, x: f32, y: f32) -> Option<Edge> {
     classify((width, height), reach, x + reach, y + reach)
 }
 
+/// Whether the compositor tiles `window`: it is then sized like a maximized one.
+pub fn tiled(window: Window) -> bool {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|state| state.bands.get(&(window as usize)))
+        .is_some_and(|band| band.tiled)
+}
+
+/// A committed surface showing the theme's resize cursor for `edge`, and its hotspot.
+pub fn themed_cursor(edge: Edge) -> Option<(usize, i32, i32)> {
+    let c = client()?;
+    let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = locked.as_mut()?;
+    let rt = state.runtime.as_ref()?;
+    if state.cursors.is_none() {
+        state.cursors = Some(unsafe { load_cursor_theme(rt) });
+    }
+    let theme = state.cursors.as_mut()?.as_mut()?;
+    if let Some(&found) = theme.surfaces.get(&(edge as u32)) {
+        return Some(found);
+    }
+    // SAFETY: libwayland-cursor's calls on its live theme; requests on proxies bound
+    // from SDL's live display.
+    unsafe {
+        let cursor = edge
+            .cursor_names()
+            .iter()
+            .map(|name| (theme.get_cursor)(theme.theme as *mut c_void, name.as_ptr()))
+            .find(|cursor| !cursor.is_null())?;
+        if (*cursor).image_count == 0 {
+            return None;
+        }
+        let image = *(*cursor).images;
+        let buffer = (theme.get_buffer)(image.cast());
+        if buffer.is_null() {
+            return None;
+        }
+        let surface = (c.marshal)(
+            rt.compositor as Proxy,
+            COMPOSITOR_CREATE_SURFACE,
+            c.surface as *const c_void,
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+        );
+        if surface.is_null() {
+            return None;
+        }
+        let (width, height) = ((*image).width as i32, (*image).height as i32);
+        (c.marshal)(surface, SURFACE_ATTACH, std::ptr::null(), 1, 0, buffer, 0i32, 0i32);
+        (c.marshal)(surface, SURFACE_DAMAGE, std::ptr::null(), 1, 0, 0i32, 0i32, width, height);
+        (c.marshal)(surface, SURFACE_COMMIT, std::ptr::null(), 1, 0);
+        let found = (surface as usize, (*image).hotspot_x as i32, (*image).hotspot_y as i32);
+        theme.surfaces.insert(edge as u32, found);
+        Some(found)
+    }
+}
+
+/// The user's cursor theme at `XCURSOR_SIZE`, as Xcursor reads both, or `None` without
+/// libwayland-cursor.
+// ponytail: buffer scale 1, so HiDPI outputs show it soft; bind wl_compositor v3 and
+// set_buffer_scale if that matters.
+unsafe fn load_cursor_theme(rt: &Runtime) -> Option<CursorTheme> {
+    // libXcursor's own size when XCURSOR_SIZE is unset.
+    const XCURSOR_DEFAULT_SIZE: i32 = 24;
+    unsafe {
+        let lib = libc::dlopen(c"libwayland-cursor.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return None;
+        }
+        let load = libc::dlsym(lib, c"wl_cursor_theme_load".as_ptr());
+        let get_cursor = libc::dlsym(lib, c"wl_cursor_theme_get_cursor".as_ptr());
+        let get_buffer = libc::dlsym(lib, c"wl_cursor_image_get_buffer".as_ptr());
+        if load.is_null() || get_cursor.is_null() || get_buffer.is_null() {
+            return None;
+        }
+        let load: unsafe extern "C" fn(*const std::ffi::c_char, i32, Proxy) -> *mut c_void =
+            std::mem::transmute(load);
+        let name = std::env::var("XCURSOR_THEME")
+            .ok()
+            .and_then(|name| std::ffi::CString::new(name).ok());
+        let size = std::env::var("XCURSOR_SIZE")
+            .ok()
+            .and_then(|size| size.trim().parse().ok())
+            .filter(|size: &i32| *size > 0)
+            .unwrap_or(XCURSOR_DEFAULT_SIZE);
+        let theme = load(
+            name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+            size,
+            rt.shm as Proxy,
+        );
+        (!theme.is_null()).then(|| CursorTheme {
+            get_buffer: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> Proxy>(get_buffer),
+            get_cursor: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *mut WlCursor,
+            >(get_cursor),
+            theme: theme as usize,
+            surfaces: HashMap::new(),
+        })
+    }
+}
+
 pub fn resize(xdg_toplevel: usize, seat: *mut c_void, serial: u32, edge: Edge) {
     let Some(c) = client() else {
         return;
@@ -420,6 +568,7 @@ unsafe fn create(c: &Client, rt: &Runtime, parent: Proxy, xdg_surface: Proxy, xd
             geometry_set: None,
             resizing: None,
             reroute: Reroute::Idle,
+            tiled: false,
         })
     }
 }
@@ -587,6 +736,8 @@ static mut WATCHING_LISTENER: [usize; MAX_TOPLEVEL_EVENTS] = [0; MAX_TOPLEVEL_EV
 /// xdg_toplevel's events up to version 6: configure, close, configure_bounds, wm_capabilities.
 const MAX_TOPLEVEL_EVENTS: usize = 4;
 const XDG_TOPLEVEL_STATE_RESIZING: u32 = 3;
+/// `tiled_left`, `tiled_right`, `tiled_top`, `tiled_bottom` (since xdg_toplevel v2).
+const XDG_TOPLEVEL_STATES_TILED: [u32; 4] = [5, 6, 7, 8];
 
 /// `struct wl_array`.
 #[repr(C)]
@@ -637,11 +788,21 @@ unsafe extern "C" fn configure(data: *mut c_void, toplevel: Proxy, width: i32, h
                 && std::slice::from_raw_parts(states.data, states.size / size_of::<u32>()).contains(&XDG_TOPLEVEL_STATE_RESIZING)
         })
     };
+    // SAFETY: libwayland hands the event's array, alive for this call.
+    let tiled = unsafe {
+        states.as_ref().is_some_and(|states| {
+            !states.data.is_null()
+                && std::slice::from_raw_parts(states.data, states.size / size_of::<u32>())
+                    .iter()
+                    .any(|state| XDG_TOPLEVEL_STATES_TILED.contains(state))
+        })
+    };
     let mut ended = false;
     // The compositor's state, not our own request: SDL's hit test and compositor
     // shortcuts start resizes too.
     if let Some(state) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         for band in state.bands.values_mut().filter(|band| band.xdg_toplevel == toplevel as usize) {
+            band.tiled = tiled;
             if !resizing {
                 ended |= band.resizing.take().is_some();
             } else if band.resizing.is_none() {

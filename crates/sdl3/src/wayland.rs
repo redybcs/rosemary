@@ -400,6 +400,8 @@ struct BandPointers {
     devices: Vec<(usize, usize)>,
     shapes: Vec<(usize, u32)>,
     reapply_sdl_cursor: bool,
+    /// Pointers with the left button down on one of this client's surfaces.
+    held: Vec<usize>,
 }
 
 /// Whether the pointer left a band since SDL last sent its cursor; clears it.
@@ -943,8 +945,13 @@ unsafe extern "C" fn leave(
     _surface: *mut c_void,
 ) {
     set_focus(pointer, 0, 0.0, 0.0);
+    // A grab the compositor took over (an interactive move or resize) ends with a leave,
+    // and its release never reaches this client.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    crate::wayland_frame::pointer_left();
+    {
+        with_state(|state| state.band.held.retain(|p| *p != pointer as usize));
+        crate::wayland_frame::pointer_left();
+    }
 }
 
 unsafe extern "C" fn motion(_data: *mut c_void, pointer: *mut c_void, _time: u32, x: i32, y: i32) {
@@ -965,21 +972,52 @@ unsafe extern "C" fn motion(_data: *mut c_void, pointer: *mut c_void, _time: u32
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn band_cursor(pointer: *mut c_void, surface: usize, x: f32, y: f32) {
     let Some((edge, _)) = crate::wayland_frame::edge_at(surface, x, y) else {
-        crate::wayland_frame::pointer_off_edge(surface);
+        // A held button grabs the pointer for the band legitimately; only a free pointer
+        // seen over the content means the compositor pinned it there.
+        if !with_state(|state| state.band.held.contains(&(pointer as usize))) {
+            crate::wayland_frame::pointer_off_edge(surface);
+        }
         return;
     };
     let shape = edge.cursor_shape();
     let Some(client) = client() else {
         return;
     };
+    let themed = match with_state(|state| state.band.cursor_shape) {
+        0 => crate::wayland_frame::themed_cursor(edge),
+        _ => None,
+    };
     with_state(|state| {
         let band = &mut state.band;
-        if band.cursor_shape == 0 || band.shapes.contains(&(pointer as usize, shape)) {
+        if band.shapes.contains(&(pointer as usize, shape)) {
             return;
         }
         let Some(&(_, serial)) = band.serials.iter().find(|(p, _)| *p == pointer as usize) else {
             return;
         };
+        if band.cursor_shape == 0 {
+            let Some((surface, hotspot_x, hotspot_y)) = themed else {
+                return;
+            };
+            // SAFETY: a live pointer, with the serial of its enter, and a committed
+            // cursor surface of this client.
+            unsafe {
+                (client.wl_proxy_marshal_flags)(
+                    pointer,
+                    WL_POINTER_SET_CURSOR,
+                    std::ptr::null(),
+                    1,
+                    0,
+                    serial,
+                    surface as *mut c_void,
+                    hotspot_x,
+                    hotspot_y,
+                );
+            }
+            band.shapes.retain(|(p, _)| *p != pointer as usize);
+            band.shapes.push((pointer as usize, shape));
+            return;
+        }
         let device = match band.devices.iter().find(|(p, _)| *p == pointer as usize) {
             Some(&(_, device)) => device,
             None => {
@@ -1031,6 +1069,14 @@ unsafe extern "C" fn button(
         return;
     }
     let pressed = state == PRESSED;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    with_state(|state| {
+        let held = &mut state.band.held;
+        held.retain(|p| *p != pointer as usize);
+        if pressed {
+            held.push(pointer as usize);
+        }
+    });
     // A press on a window's band resizes the window from that edge.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if pressed {
