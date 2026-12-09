@@ -492,7 +492,7 @@ impl Encoder {
     fn give_back_scratch(&mut self) {
         use std::mem::take;
         EncoderScratch {
-            wanted: self.wanted.each_mut().map(|wanted| take(wanted)),
+            wanted: self.wanted.each_mut().map(take),
             cached_entries: self
                 .set_cache
                 .each_mut()
