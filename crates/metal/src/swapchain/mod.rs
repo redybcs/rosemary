@@ -4826,7 +4826,10 @@ impl Swapchain {
         drop(wsi);
         // Only a window made with room for rounded corners has a surface
         // that shows alpha; see `appkit::window`.
-        let transparent = snapshot.flags & sdl3::video::flags::TRANSPARENT != 0;
+        // A frame generation layer presents frames of its own between the program's, and
+        // those never pass through the corners pass: their corners come out opaque black,
+        // so the corners would blink. With one active the window is presented opaque.
+        let transparent = snapshot.flags & sdl3::video::flags::TRANSPARENT != 0 && !frame_generation_layer();
         let corners = match transparent {
             true => corners::Corners::new(gpu)
                 .inspect_err(|reason| {
@@ -5187,8 +5190,9 @@ impl Swapchain {
         }
         // A surface that cannot show premultiplied alpha is presented
         // opaque, which the pass would only get wrong.
-        if alpha != vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED {
-            self.corners = None;
+        if alpha != vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED && self.corners.take().is_some() {
+            // The window's chrome stops cutting its corners too, or they show as black.
+            appkit::decor::presented_opaque(self.window as sdl3::Window);
         }
         if let Some(corners) = self.corners.as_mut() {
             corners.forget_output();
@@ -5962,4 +5966,15 @@ impl Drop for Swapchain {
             sdl3::video::vulkan::destroy_surface(instance, self.surface.as_raw());
         }
     }
+}
+
+/// Whether Stud turned a frame generation layer on for this process (MAKO FG or OpenFG,
+/// each enabled by its own variable).
+fn frame_generation_layer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["MAKO_ENV", "OPENFG_ENABLE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| value == "1"))
+    })
 }
