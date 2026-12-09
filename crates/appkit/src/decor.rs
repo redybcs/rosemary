@@ -233,8 +233,15 @@ fn rows(config: Config, facts: &Facts) -> (f32, f32) {
         true => chrome_height(config, facts.panel, facts.revealed, facts.full_size),
         false => 0.0,
     } as f32;
+    // A full-size content view leaves the top of itself for the titlebar (its content
+    // layout rect starts below it); the titlebar is drawn there, over the content, as one
+    // of these rows. The inset holds only the strip, which is rows above the frame.
+    if facts.full_size {
+        let titlebar = overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
+        return (titlebar, inset);
+    }
     let titlebar =
-        match config.decorations == Decorations::Client && !facts.full_size && inset > 0.0 {
+        match config.decorations == Decorations::Client && inset > 0.0 {
             true => theme.titlebar_height,
             false => 0.0,
         };
@@ -243,10 +250,13 @@ fn rows(config: Config, facts: &Facts) -> (f32, f32) {
 
 /// Whether a window's buttons are drawn over its content, in a popup of
 /// their own, rather than in a titlebar above it.
-fn overlays_buttons(config: Config, facts: &Facts) -> bool {
-    facts.full_size
-        && overlaid_titlebar_height(config, facts.titled, facts.fullscreen) > 0.0
-        && (facts.closable || facts.miniaturizable || facts.resizable)
+///
+/// Never, in Stud's Rosemary: a popup is a surface of its own, which the desktop keeps
+/// above every window (the buttons showed over other programs), and a window with only
+/// floating buttons has no corners or titlebar of its own. A full-size content window's
+/// titlebar is drawn whole over the top of its content instead; see [`rows`].
+fn overlays_buttons(_config: Config, _facts: &Facts) -> bool {
+    false
 }
 
 /// A window's chrome, painted: the top rows of its presentation.
@@ -261,6 +271,10 @@ pub struct Pixels {
     /// ones. The top corners are already cut out of `pixels`; the bottom ones
     /// are the presenter's to cut.
     pub radius: f32,
+
+    /// Drawn over the top of a full-size content view rather than in rows above it: the
+    /// window's pixels take these rows from any Metal layer under them.
+    pub over_content: bool,
 }
 
 /// Keyed by SDL window address, for whichever thread presents it.
@@ -620,8 +634,11 @@ fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar
         title: facts.title.clone(),
         show_title: !facts.title_hidden,
         lights,
+        // Over a full-size content view the titlebar is the theme's own, opaque: a
+        // transparent one would show the content's empty top through it.
         background: facts
             .titlebar_color
+            .filter(|_| !facts.full_size)
             .map(|[r, g, b, a]| chrome::Color::rgba(r, g, b, f32::from(a) / 255.0)),
         menus: match strip_height > 0.0 {
             true => Vec::new(),
@@ -629,7 +646,7 @@ fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar
         },
         active,
         open: open.and_then(|(row, title)| (row == Row::Titlebar).then_some(title)),
-        separator: strip_height <= 0.0 && facts.titlebar_color.is_none(),
+        separator: strip_height <= 0.0 && (facts.titlebar_color.is_none() || facts.full_size),
         ..Bar::default()
     });
     (titlebar, strip(menus))
@@ -719,6 +736,7 @@ fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &T
         pixels,
         generation,
         radius: 0.0,
+        over_content: false,
     }
 }
 
@@ -862,6 +880,7 @@ pub(crate) fn pump() {
                 pixels,
                 generation,
                 radius,
+                over_content: facts.full_size,
             });
             chromes.insert(
                 window as usize,

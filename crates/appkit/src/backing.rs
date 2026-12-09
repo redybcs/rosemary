@@ -2553,6 +2553,19 @@ fn opaque_views(placed: &[Placed]) -> Vec<usize> {
 /// Authoritative opaque native-view coverage, recomputed from live AppKit
 /// stacking order on the video thread. Independent of whether a CPU window
 /// backing image has *ever* been submitted to the Metal scene.
+/// The rows a titlebar drawn over a full-size content view takes from the top of the window,
+/// in pixels: the window's own pixels show there, over any Metal layer under them.
+fn chrome_over_content(sdl: sdl3::Window) -> Option<Rect> {
+    crate::decor::pixels(sdl)
+        .filter(|chrome| chrome.over_content)
+        .map(|chrome| Rect {
+            x: 0,
+            y: 0,
+            width: i64::from(chrome.width),
+            height: i64::from(chrome.height),
+        })
+}
+
 pub(crate) fn live_metal_occlusion(
     sdl: sdl3::Window,
     scene: &[crate::view::MetalSceneLayer],
@@ -2563,6 +2576,7 @@ pub(crate) fn live_metal_occlusion(
     }
     let opaque = opaque_views(&place_tree(window, sdl));
     let native_id_bit = 1usize << (usize::BITS - 1);
+    let chrome = chrome_over_content(sdl);
     scene
         .iter()
         .enumerate()
@@ -2574,7 +2588,7 @@ pub(crate) fn live_metal_occlusion(
                 width: i64::from(layer.frame.width),
                 height: i64::from(layer.frame.height),
             };
-            let covered: Vec<Rect> = scene[index + 1..]
+            let mut covered: Vec<Rect> = scene[index + 1..]
                 .iter()
                 .filter(|native| {
                     native.layer & native_id_bit != 0
@@ -2605,6 +2619,7 @@ pub(crate) fn live_metal_occlusion(
                 })
                 .filter(|rect| !rect.is_empty())
                 .collect();
+            covered.extend(chrome.map(|chrome| chrome.intersection(&metal)).filter(|rect| !rect.is_empty()));
             (layer.layer, covered)
         })
         .collect()
@@ -4263,12 +4278,15 @@ pub fn remove_overlay(view: Id) {
 /// in `sdl`'s window, which that layer's presents must not draw over.
 pub fn covered(sdl: sdl3::Window, layer: Id) -> Vec<Rect> {
     let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    windows
+    let mut rects = windows
         .as_ref()
         .and_then(|windows| windows.get(&(sdl as usize)))
         .and_then(|state| state.covered.iter().find(|(key, _)| *key == layer as usize))
         .map(|(_, rects)| rects.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    drop(windows);
+    rects.extend(chrome_over_content(sdl));
+    rects
 }
 
 /// Have `view`'s window presented again, composing it if nothing has been:
