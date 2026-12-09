@@ -4984,7 +4984,7 @@ impl Swapchain {
 
         // `0xffff_ffff` in either direction is a surface which takes its size
         // from the swapchain rather than the other way round.
-        let extent = match capabilities.current_extent.width {
+        let mut extent = match capabilities.current_extent.width {
             u32::MAX => vk::Extent2D {
                 width: requested.width.clamp(
                     capabilities.min_image_extent.width,
@@ -5024,7 +5024,7 @@ impl Swapchain {
             "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, images min={} max={} requested={count}",
             capabilities.min_image_count, capabilities.max_image_count
         ));
-        let info = vk::SwapchainCreateInfoKHR::default()
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
             .image_format(chosen.format)
@@ -5068,10 +5068,31 @@ impl Swapchain {
                 "injected vkCreateSwapchainKHR failed with {error:?}"
             ));
         }
-        let handle = unsafe { api.create_swapchain(&info, None) }.map_err(|error| {
-            self.last_wsi_error = Some(error);
-            format!("vkCreateSwapchainKHR failed with {error:?}")
-        })?;
+        let handle = loop {
+            let error = match unsafe { api.create_swapchain(&info, None) } {
+                Ok(handle) => break handle,
+                Err(error) => error,
+            };
+            // An X11 window can change size between the query above and this call. MAKO
+            // refuses the outdated extent before the driver sees the call, so the old
+            // swapchain is not retired, and destroying it as if it were waits forever on
+            // a fence of the layer's. Ask again with the size the window has now.
+            let resized = if frame_generation_layer() && error == vk::Result::ERROR_INITIALIZATION_FAILED {
+                // SAFETY: a physical device and a surface of this instance's.
+                unsafe { surface_api.get_physical_device_surface_capabilities(self.gpu.physical, self.surface) }
+                    .ok()
+                    .map(|now| now.current_extent)
+                    .filter(|now| now.width != u32::MAX && now.width > 0 && now.height > 0 && *now != extent)
+            } else {
+                None
+            };
+            let Some(now) = resized else {
+                self.last_wsi_error = Some(error);
+                return Err(format!("vkCreateSwapchainKHR failed with {error:?}"));
+            };
+            extent = now;
+            info = info.image_extent(extent);
+        };
         let handle = gpu::Guard::new(handle, |handle| {
             // SAFETY: a swapchain of this device's which was never installed,
             // so nothing has acquired an image from it.
