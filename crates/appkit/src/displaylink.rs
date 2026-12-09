@@ -83,6 +83,12 @@ pub(crate) fn background_interval() -> Option<f64> {
         let fps: f64 = std::env::var("ROSEMARY_BACKGROUND_FPS").ok()?.trim().parse().ok()?;
         (fps.is_finite() && fps > 0.0).then(|| 1.0 / fps)
     });
+    // The pump that answers a resize runs on this pacing: capped, the window trails the
+    // pointer and the compositor drops sizes it never got answers for.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if sdl3::wayland_frame::any_resizing() {
+        return None;
+    }
     *INTERVAL
 }
 

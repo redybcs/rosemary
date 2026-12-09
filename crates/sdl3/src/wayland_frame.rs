@@ -521,6 +521,15 @@ unsafe fn destroy(c: &Client, band: Band) {
     }
 }
 
+/// Whether any window is being interactively resized right now.
+pub fn any_resizing() -> bool {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|state| state.bands.values().any(|band| band.resizing.is_some()))
+}
+
 /// Whether `window` is being interactively resized right now: the swapchain then keeps
 /// its old size and presents nothing until the resize ends.
 pub fn resizing(window: Window) -> bool {
