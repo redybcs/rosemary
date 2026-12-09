@@ -2279,10 +2279,21 @@ pub mod video {
             // this turn reports no events and SDL keeps them for the next one,
             // rather than the main thread (the game's frame) waiting out a
             // present the driver may block in for a whole refresh.
-            let Some(commits) = crate::compositor::try_guard() else {
-                trace_present_wait(true);
-                return None;
+            // A present holding the lock is not waited for once; a second miss in a row takes
+            // the input reader's turn, so input never waits more than about one present.
+            thread_local! {
+                static MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            let commits = match crate::compositor::try_guard() {
+                Some(commits) => commits,
+                None if MISSED.with(std::cell::Cell::get) => crate::compositor::guard_for_input(),
+                None => {
+                    MISSED.with(|missed| missed.set(true));
+                    trace_present_wait(true);
+                    return None;
+                }
             };
+            MISSED.with(|missed| missed.set(false));
             trace_present_wait(false);
             // SAFETY: a writable event of SDL's own size.
             let polled = unsafe { poll(&mut raw) };
