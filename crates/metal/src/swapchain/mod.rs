@@ -1450,7 +1450,12 @@ fn present_impl(
                     Ok(mut swapchain) => {
                         reset_retry(window);
                         gpu::milestone("window swapchain");
-                        if swapchain.corners.is_none() {
+                        // A frame generation layer presents frames of its own between the
+                        // program's, which never pass through the corners pass: cut corners
+                        // would blink black, so they stay square. The surface keeps its
+                        // alpha all the same, so the compositor never takes the window for
+                        // opaque and skips repainting what is behind it.
+                        if swapchain.corners.is_none() || frame_generation_layer() {
                             appkit::decor::presented_opaque(window as sdl3::Window);
                         }
                         let rate = window_refresh_rate(window as sdl3::Window);
@@ -4848,10 +4853,7 @@ impl Swapchain {
         drop(wsi);
         // Only a window made with room for rounded corners has a surface
         // that shows alpha; see `appkit::window`.
-        // A frame generation layer presents frames of its own between the program's, and
-        // those never pass through the corners pass: their corners come out opaque black,
-        // so the corners would blink. With one active the window is presented opaque.
-        let transparent = snapshot.flags & sdl3::video::flags::TRANSPARENT != 0 && !frame_generation_layer();
+        let transparent = snapshot.flags & sdl3::video::flags::TRANSPARENT != 0;
         let corners = match transparent {
             true => corners::Corners::new(gpu)
                 .inspect_err(|reason| {
