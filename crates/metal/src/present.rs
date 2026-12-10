@@ -3249,6 +3249,7 @@ mod drawable_pool_tests {
             fourcc: 0,
             modifier: 0,
             planes: vec![],
+            surface: None,
         });
         let rect = appkit::backing::Rect {
             x: 0,
