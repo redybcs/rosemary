@@ -32,6 +32,8 @@
               inherit craneLib buildType steamclient;
             };
           release = rosemary "release";
+          # nixpkgs' own as soon as it has one.
+          wpewebkit = pkgs.wpewebkit or (pkgs.callPackage ./nix/wpewebkit.nix { });
 
           # Relocatable packages for non-Nix hosts, built from the same
           # derivation: fhs, then bundle (libraries and glibc vendored in),
@@ -86,6 +88,9 @@
           rosemary = release;
           rosemary-debug = rosemary "debug";
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          inherit wpewebkit;
+          # With WPE WebKit, for sign-in and web pages.
+          rosemary-wpe = release.override { inherit wpewebkit; };
           rosemary-launcher = portable.launcher;
           rosemary-fhs = portable.fhs;
           rosemary-bundle = portable.bundle;
