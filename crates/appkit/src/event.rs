@@ -96,13 +96,15 @@ pub fn pump(app: Id) -> bool {
     crate::opengl::release_for_other_threads();
     // What the program sized during its turn, once, at its last size.
     window::apply_requested_sizes();
-    let mut delivered = release_held_keys();
-    if window_system_due() {
+    let window_system_due = window_system_due();
+    let mut delivered = false;
+    if window_system_due {
         gamecontroller::pump();
         debug_resize();
         debug_key();
         crate::script::run();
         trace_views();
+        delivered = release_held_keys();
         let mut pressed = Vec::new();
         while let Some(event) = sdl3::video::poll() {
             delivered = true;
@@ -110,9 +112,9 @@ pub fn pump(app: Id) -> bool {
                 deliver(event);
             }
         }
-        note_focus();
         sdl3::pointer::service();
     }
+    note_focus();
     crate::application::terminate_if_requested();
     service_presentation();
     // General pump hooks may run guest code and are not modal-safe.
@@ -124,16 +126,18 @@ pub fn pump(app: Id) -> bool {
     // event loop, after the call that started it has returned.
     crate::dragging::run_pending();
     crate::application::check_last_window_closed();
-    crate::backing::pump_if_due(delivered);
+    if window_system_due {
+        crate::backing::pump_if_due(delivered);
+    }
     delivered
 }
 
-/// The shortest time between two reads of the window system: a game not held
-/// to the display turns its loop thousands of times a second, and input and
-/// focus change far less often than that.
+/// The shortest time between two event reads and view redraws: a game not held
+/// to the display turns its loop thousands of times a second, and these change
+/// far less often than that.
 const WINDOW_SYSTEM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Whether this turn reads the window system; see [`WINDOW_SYSTEM_INTERVAL`].
+/// Whether this turn reads events and redraws views.
 fn window_system_due() -> bool {
     thread_local! {
         static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
@@ -850,6 +854,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             x,
             y,
         } => {
+            if down && CLICK_RAISE.with_borrow_mut(|state| state.pressed(id)) {
+                sdl3::video::raise_window(sdl3::video::window_from_id(id));
+            }
             // Before anything can consume the release, so the cursor is freed
             // with the drag; the release then lands where the guest's pointer
             // is, not at SDL's relative-mode position.
@@ -861,9 +868,6 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 true => pointer_position(),
                 false => (x, y),
             };
-            if down && CLICK_RAISE.with_borrow_mut(|state| state.pressed(id)) {
-                sdl3::video::raise_window(sdl3::video::window_from_id(id));
-            }
             // The point the guest sees: a disassociated pointer's click lands
             // where its cursor froze, not where SDL's integrated position is.
             let (cx, cy) = track_pointer(id, x, y);

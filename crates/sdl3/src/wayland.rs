@@ -87,6 +87,56 @@ const NO_TYPES: *const *const Interface = std::ptr::null();
 /// `zwp_pointer_constraints_v1`. SDL builds its copy with hidden visibility.
 /// Object arguments are untyped: libwayland reads a request's types only to
 /// name a new object in `WAYLAND_DEBUG` output.
+static CURSOR_SHAPE_MANAGER_INTERFACE: Interface = Interface {
+    name: c"wp_cursor_shape_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: (&raw const CURSOR_SHAPE_MANAGER_REQUESTS).cast(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+static CURSOR_SHAPE_MANAGER_REQUESTS: [Message; 3] = [
+    Message {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+    Message {
+        name: c"get_pointer".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: (&raw const CURSOR_SHAPE_DEVICE_TYPES).cast(),
+    },
+    Message {
+        name: c"get_tablet_tool_v2".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: (&raw const CURSOR_SHAPE_DEVICE_TYPES).cast(),
+    },
+];
+static CURSOR_SHAPE_DEVICE_TYPES: Types<2> = Types([&raw const CURSOR_SHAPE_DEVICE_INTERFACE, std::ptr::null()]);
+static CURSOR_SHAPE_DEVICE_INTERFACE: Interface = Interface {
+    name: c"wp_cursor_shape_device_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: (&raw const CURSOR_SHAPE_DEVICE_REQUESTS).cast(),
+    event_count: 0,
+    events: std::ptr::null(),
+};
+static CURSOR_SHAPE_DEVICE_REQUESTS: [Message; 2] = [
+    Message {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES,
+    },
+    Message {
+        name: c"set_shape".as_ptr(),
+        signature: c"uu".as_ptr(),
+        types: NO_TYPES,
+    },
+];
+const CURSOR_SHAPE_MANAGER_GET_POINTER: u32 = 1;
+const WL_POINTER_SET_CURSOR: u32 = 0;
+const CURSOR_SHAPE_DEVICE_SET_SHAPE: u32 = 1;
+
 static POINTER_CONSTRAINTS_INTERFACE: Interface = Interface {
     name: c"zwp_pointer_constraints_v1".as_ptr(),
     version: 1,
@@ -334,9 +384,41 @@ struct State {
     /// Surfaces a pointer came onto since [`take_entered`] last asked.
     entered: Vec<usize>,
     events: Vec<PointerEvent>,
+
+    // For resizing from a window's band (see `wayland_frame`): each pointer's seat,
+    // its last enter serial, its cursor-shape device and the shape it shows.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    band: BandPointers,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Default)]
+struct BandPointers {
+    cursor_shape: usize,
+    seats: Vec<(usize, usize)>,
+    serials: Vec<(usize, u32)>,
+    devices: Vec<(usize, usize)>,
+    shapes: Vec<(usize, u32)>,
+    reapply_sdl_cursor: bool,
+    /// Pointers with the left button down on one of this client's surfaces.
+    held: Vec<usize>,
+}
+
+/// Whether the pointer left a band since SDL last sent its cursor; clears it.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn take_band_cursor_left() -> bool {
+    with_state(|state| std::mem::take(&mut state.band.reapply_sdl_cursor))
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+static VIEWPORTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the compositor offers `wp_viewporter`, with which SDL gives every window a
+/// viewport: a buffer of another size is then shown scaled to the window, not refused.
+pub fn compositor_scales_buffers() -> bool {
+    VIEWPORTER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -638,6 +720,31 @@ unsafe extern "C" fn global(
         bind_compositor(client, registry, name);
         return;
     }
+    if interface == c"wp_viewporter" {
+        VIEWPORTER.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if interface == c"wp_cursor_shape_manager_v1" {
+        // SAFETY: binding an advertised global at version 1 on libwayland's registry.
+        let manager = unsafe {
+            (client.wl_proxy_marshal_flags)(
+                registry,
+                WL_REGISTRY_BIND,
+                (&raw const CURSOR_SHAPE_MANAGER_INTERFACE).cast(),
+                1,
+                0,
+                name,
+                CURSOR_SHAPE_MANAGER_INTERFACE.name,
+                1u32,
+                std::ptr::null_mut::<c_void>(),
+            )
+        };
+        if !manager.is_null() {
+            with_state(|state| state.band.cursor_shape = manager as usize);
+        }
+        return;
+    }
     if interface != c"wl_seat" {
         return;
     }
@@ -745,6 +852,8 @@ unsafe extern "C" fn capabilities(_data: *mut c_void, seat: *mut c_void, capabil
                 (&raw const POINTER_LISTENER).cast(),
                 std::ptr::null_mut(),
             );
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            with_state(|state| state.band.seats.push((pointer as usize, seat as usize)));
         }
     }
 }
@@ -770,12 +879,52 @@ fn set_focus(pointer: *mut c_void, surface: usize, x: f32, y: f32) {
 unsafe extern "C" fn enter(
     _data: *mut c_void,
     pointer: *mut c_void,
-    _serial: u32,
+    serial: u32,
     surface: *mut c_void,
     x: i32,
     y: i32,
 ) {
     set_focus(pointer, surface as usize, fixed(x), fixed(y));
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        let showed_band_cursor = with_state(|state| {
+            state.band.serials.retain(|(p, _)| *p != pointer as usize);
+            state.band.serials.push((pointer as usize, serial));
+            let showed = state.band.shapes.iter().any(|(p, _)| *p == pointer as usize);
+            state.band.shapes.retain(|(p, _)| *p != pointer as usize);
+            showed
+        });
+        if crate::wayland_frame::edge_at(surface as usize, fixed(x), fixed(y)).is_some() {
+            band_cursor(pointer, surface as usize, fixed(x), fixed(y));
+        } else if showed_band_cursor {
+            // The band's resize cursor stays until something replaces it, and SDL does not
+            // send a cursor it thinks is already showing. A hidden one (a game drawing its
+            // own) is hidden here; a shown one SDL sends again from the event pump.
+            if crate::video::cursor_visible() {
+                with_state(|state| state.band.reapply_sdl_cursor = true);
+            } else if let Some(client) = client() {
+                // SAFETY: a live pointer, with the serial of the enter it just received.
+                unsafe {
+                    (client.wl_proxy_marshal_flags)(
+                        pointer,
+                        WL_POINTER_SET_CURSOR,
+                        std::ptr::null(),
+                        (client.wl_proxy_get_version)(pointer),
+                        0,
+                        serial,
+                        std::ptr::null_mut::<c_void>(),
+                        0i32,
+                        0i32,
+                    );
+                }
+            }
+        }
+        // The compositor gives the pointer back, with an enter, when a resize it was
+        // grabbed for ends.
+        crate::wayland_frame::pointer_returned();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = serial;
     with_state(|state| {
         if !state.entered.contains(&(surface as usize)) {
             state.entered.push(surface as usize);
@@ -796,20 +945,122 @@ unsafe extern "C" fn leave(
     _surface: *mut c_void,
 ) {
     set_focus(pointer, 0, 0.0, 0.0);
+    // A grab the compositor took over (an interactive move or resize) ends with a leave,
+    // and its release never reaches this client.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        with_state(|state| state.band.held.retain(|p| *p != pointer as usize));
+        crate::wayland_frame::pointer_left();
+    }
 }
 
 unsafe extern "C" fn motion(_data: *mut c_void, pointer: *mut c_void, _time: u32, x: i32, y: i32) {
-    with_state(|state| {
-        if let Some(focus) = state.focus.iter_mut().find(|f| f.0 == pointer as usize) {
-            (focus.2, focus.3) = (fixed(x), fixed(y));
+    let surface = with_state(|state| {
+        let focus = state.focus.iter_mut().find(|f| f.0 == pointer as usize)?;
+        (focus.2, focus.3) = (fixed(x), fixed(y));
+        Some(focus.1)
+    });
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(surface) = surface {
+        band_cursor(pointer, surface, fixed(x), fixed(y));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = surface;
+}
+
+/// Shows the resize cursor for the band edge under `pointer`, when it is over a band.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn band_cursor(pointer: *mut c_void, surface: usize, x: f32, y: f32) {
+    let Some((edge, _)) = crate::wayland_frame::edge_at(surface, x, y) else {
+        // A held button grabs the pointer for the band legitimately; only a free pointer
+        // seen over the content means the compositor pinned it there.
+        if !with_state(|state| state.band.held.contains(&(pointer as usize))) {
+            crate::wayland_frame::pointer_off_edge(surface);
         }
+        return;
+    };
+    let shape = edge.cursor_shape();
+    let Some(client) = client() else {
+        return;
+    };
+    let themed = match with_state(|state| state.band.cursor_shape) {
+        0 => crate::wayland_frame::themed_cursor(edge),
+        _ => None,
+    };
+    with_state(|state| {
+        let band = &mut state.band;
+        if band.shapes.contains(&(pointer as usize, shape)) {
+            return;
+        }
+        let Some(&(_, serial)) = band.serials.iter().find(|(p, _)| *p == pointer as usize) else {
+            return;
+        };
+        if band.cursor_shape == 0 {
+            let Some((surface, hotspot_x, hotspot_y)) = themed else {
+                return;
+            };
+            // SAFETY: a live pointer, with the serial of its enter, and a committed
+            // cursor surface of this client.
+            unsafe {
+                (client.wl_proxy_marshal_flags)(
+                    pointer,
+                    WL_POINTER_SET_CURSOR,
+                    std::ptr::null(),
+                    1,
+                    0,
+                    serial,
+                    surface as *mut c_void,
+                    hotspot_x,
+                    hotspot_y,
+                );
+            }
+            band.shapes.retain(|(p, _)| *p != pointer as usize);
+            band.shapes.push((pointer as usize, shape));
+            return;
+        }
+        let device = match band.devices.iter().find(|(p, _)| *p == pointer as usize) {
+            Some(&(_, device)) => device,
+            None => {
+                // SAFETY: a new cursor-shape device for a live pointer of this display.
+                let device = unsafe {
+                    (client.wl_proxy_marshal_flags)(
+                        band.cursor_shape as *mut c_void,
+                        CURSOR_SHAPE_MANAGER_GET_POINTER,
+                        (&raw const CURSOR_SHAPE_DEVICE_INTERFACE).cast(),
+                        1,
+                        0,
+                        std::ptr::null_mut::<c_void>(),
+                        pointer,
+                    )
+                };
+                if device.is_null() {
+                    return;
+                }
+                band.devices.push((pointer as usize, device as usize));
+                device as usize
+            }
+        };
+        // SAFETY: a live cursor-shape device, with the serial of the pointer's enter.
+        unsafe {
+            (client.wl_proxy_marshal_flags)(
+                device as *mut c_void,
+                CURSOR_SHAPE_DEVICE_SET_SHAPE,
+                std::ptr::null(),
+                1,
+                0,
+                serial,
+                shape,
+            );
+        }
+        band.shapes.retain(|(p, _)| *p != pointer as usize);
+        band.shapes.push((pointer as usize, shape));
     });
 }
 
 unsafe extern "C" fn button(
     _data: *mut c_void,
     pointer: *mut c_void,
-    _serial: u32,
+    serial: u32,
     time: u32,
     button: u32,
     state: u32,
@@ -818,6 +1069,31 @@ unsafe extern "C" fn button(
         return;
     }
     let pressed = state == PRESSED;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    with_state(|state| {
+        let held = &mut state.band.held;
+        held.retain(|p| *p != pointer as usize);
+        if pressed {
+            held.push(pointer as usize);
+        }
+    });
+    // A press on a window's band resizes the window from that edge.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if pressed {
+        let target = with_state(|state| {
+            let &(_, surface, x, y) = state.focus.iter().find(|f| f.0 == pointer as usize)?;
+            let seat = state.band.seats.iter().find(|(p, _)| *p == pointer as usize)?.1;
+            Some((surface, x, y, seat))
+        });
+        if let Some((surface, x, y, seat)) = target
+            && let Some((edge, toplevel)) = crate::wayland_frame::edge_at(surface, x, y)
+        {
+            crate::wayland_frame::resize(toplevel, seat as *mut c_void, serial, edge);
+            return;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = serial;
     with_state(|state| {
         if !pressed {
             record(state, PointerEvent::Release);

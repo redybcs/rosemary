@@ -2098,24 +2098,19 @@ fn send(receiver: Id, name: &str) {
     }
 }
 
-/// Draw everything marked for display and present every window that changed.
-/// [`pump`], from the run loop's turn: at once when the turn delivered input
-/// or anything is waiting to be drawn, composed or presented, and otherwise at
-/// most once per refresh of the fastest display a window is on.
+/// [`pump`], from the run loop's turn: at once when the turn delivered input or
+/// work is waiting, otherwise at most once a refresh of the fastest display.
 ///
-/// A turn is not a frame. Every source the main run loop handles - each block
-/// a game queues on the main queue - ends one, and a game queues several a
-/// frame; recomposing every window and re-laying its chrome on each of them
-/// was a measurable share of the main thread. Nothing here is skipped for
-/// good: whatever changed without asking to be drawn is found by the next
-/// pump, within one refresh, exactly as it would have been on the next turn.
+/// A turn is not a frame: every main-queue block a game submits ends one, and
+/// recomposing every window on each was a measurable share of the main thread.
+/// Changes nobody asked to draw are still found within one refresh.
 pub(crate) fn pump_if_due(delivered_input: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     // Pending work is asked only when the cheaper answers say no.
     let due = pump_due(
         delivered_input,
-        || pending_work(),
+        pending_work,
         refresh_interval(),
         last.map(|at| at.elapsed()),
     );
@@ -2153,18 +2148,15 @@ fn refresh_interval() -> Option<std::time::Duration> {
         .map(|rate| std::time::Duration::from_secs_f64(1.0 / f64::from(rate)))
 }
 
-/// Whether a pump now has something to do that is already known: a view to
-/// draw, damage to compose, a store to present - including one whose present
-/// was deferred - or a window the GPU path asked to have recomposed.
+/// Whether a pump has known work: a view to draw, damage to compose, a store to
+/// present, or a window the GPU path asked to have recomposed. A dirty rect is
+/// not checked on its own, since every one comes with its view in
+/// `NEEDS_DISPLAY`.
 fn pending_work() -> bool {
     !NEEDS_DISPLAY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_empty()
-        || !NEEDS_DISPLAY_RECTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
         || !GPU_ADMISSION_DAMAGE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2181,6 +2173,7 @@ fn pending_work() -> bool {
             .is_some_and(|stores| stores.values().any(|store| store.dirty))
 }
 
+/// Draw everything marked for display and present every window that changed.
 pub fn pump() {
     for window in std::mem::take(
         &mut *GPU_ADMISSION_DAMAGE
@@ -2556,6 +2549,19 @@ fn opaque_views(placed: &[Placed]) -> Vec<usize> {
 /// Authoritative opaque native-view coverage, recomputed from live AppKit
 /// stacking order on the video thread. Independent of whether a CPU window
 /// backing image has *ever* been submitted to the Metal scene.
+/// The rows a titlebar drawn over a full-size content view takes from the top of the window,
+/// in pixels: the window's own pixels show there, over any Metal layer under them.
+fn chrome_over_content(sdl: sdl3::Window) -> Option<Rect> {
+    crate::decor::pixels(sdl)
+        .filter(|chrome| chrome.over_content)
+        .map(|chrome| Rect {
+            x: 0,
+            y: 0,
+            width: i64::from(chrome.width),
+            height: i64::from(chrome.height),
+        })
+}
+
 pub(crate) fn live_metal_occlusion(
     sdl: sdl3::Window,
     scene: &[crate::view::MetalSceneLayer],
@@ -2566,6 +2572,7 @@ pub(crate) fn live_metal_occlusion(
     }
     let opaque = opaque_views(&place_tree(window, sdl));
     let native_id_bit = 1usize << (usize::BITS - 1);
+    let chrome = chrome_over_content(sdl);
     scene
         .iter()
         .enumerate()
@@ -2577,7 +2584,7 @@ pub(crate) fn live_metal_occlusion(
                 width: i64::from(layer.frame.width),
                 height: i64::from(layer.frame.height),
             };
-            let covered = scene[index + 1..]
+            let mut covered: Vec<Rect> = scene[index + 1..]
                 .iter()
                 .filter(|native| {
                     native.layer & native_id_bit != 0
@@ -2608,6 +2615,7 @@ pub(crate) fn live_metal_occlusion(
                 })
                 .filter(|rect| !rect.is_empty())
                 .collect();
+            covered.extend(chrome.map(|chrome| chrome.intersection(&metal)).filter(|rect| !rect.is_empty()));
             (layer.layer, covered)
         })
         .collect()
@@ -4425,12 +4433,15 @@ pub fn remove_overlay(view: Id) {
 /// in `sdl`'s window, which that layer's presents must not draw over.
 pub fn covered(sdl: sdl3::Window, layer: Id) -> Vec<Rect> {
     let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    windows
+    let mut rects = windows
         .as_ref()
         .and_then(|windows| windows.get(&(sdl as usize)))
         .and_then(|state| state.covered.iter().find(|(key, _)| *key == layer as usize))
         .map(|(_, rects)| rects.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    drop(windows);
+    rects.extend(chrome_over_content(sdl));
+    rects
 }
 
 /// Have `view`'s window presented again, composing it if nothing has been:
@@ -5144,6 +5155,8 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_turn_pumps_on_input_on_pending_work_or_once_a_refresh() {
         use std::time::Duration;
@@ -5161,8 +5174,6 @@ mod tests {
         assert!(super::pump_due(false, || false, None, soon));
         assert!(super::pump_due(false, || false, refresh, None));
     }
-
-    use super::*;
 
     #[test]
     fn opaque_native_direct_capture_matches_translucent_fallback_and_crops() {

@@ -221,6 +221,9 @@ struct Swapchain {
     /// The event pump never waits for WSI recreation. A window-local
     /// worker consumes the newest requested extent under the presenting lock.
     pending_rebuild: Option<vk::Extent2D>,
+    /// The newest requested size and when it was first asked for: the swapchain is
+    /// rebuilt once that size has held, not at every step of a resize.
+    size_seen: Option<(vk::Extent2D, Instant)>,
     /// vkCreateSwapchainKHR retires oldSwapchain even if creation fails.
     retired: bool,
     images: Vec<vk::Image>,
@@ -1469,7 +1472,12 @@ fn present_impl(
                     Ok(mut swapchain) => {
                         reset_retry(window);
                         gpu::milestone("window swapchain");
-                        if swapchain.corners.is_none() {
+                        // A frame generation layer presents frames of its own between the
+                        // program's, which never pass through the corners pass: cut corners
+                        // would blink black, so they stay square. The surface keeps its
+                        // alpha all the same, so the compositor never takes the window for
+                        // opaque and skips repainting what is behind it.
+                        if swapchain.corners.is_none() || frame_generation_layer() {
                             appkit::decor::presented_opaque(window as sdl3::Window);
                         }
                         let rate = window_refresh_rate(window as sdl3::Window);
@@ -1614,6 +1622,17 @@ fn present_impl(
     // No new layer is registered before recreation completes.
     if swapchain.pending_rebuild.is_some() || swapchain.retired || swapchain.requested != extent {
         swapchain.pending_rebuild = Some(extent);
+        // During an interactive resize nothing is presented and nothing rebuilt: the
+        // compositor stretches the last frame to each new size, and the swapchain is
+        // rebuilt once, when the resize ends.
+        if !swapchain.retired && interactive_resize(window as sdl3::Window, &mut swapchain.size_seen, extent) {
+            // The frame is dropped, not deferred: a deferred drawable is kept for a retry and
+            // never handed back, so a program drawing on its main thread would run out of
+            // drawables and stop pumping events, and the resize would stall with it.
+            // Its presentation is complete, which hands its slot back.
+            finish_source(owner.take());
+            return Ok(Some(true));
+        }
         ensure_resize_worker(window, &window_swapchain);
         wake_resize_worker(&window_swapchain);
         return Ok(None);
@@ -1940,10 +1959,22 @@ fn fast_direct_layer(
     regions: Option<&[Region]>,
     owned: bool,
 ) -> bool {
-    matches!(
-        mode,
-        vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
-    ) && layers == 1
+    // Off unless asked for: on NVIDIA under Hyprland, presenting Roblox's
+    // drawable directly made camera motion slide at 75-110 fps, at an even
+    // frame rate, where the accumulator FIFO always uses did not.
+    // Suspected, not measured: a direct drawable stays held after it is presented, until the
+    // next frame replaces it, so Roblox has one of its three fewer and `nextDrawable` waits
+    // unevenly (ROSEMARY_METAL_STATS' drawable_pressure would show it). The accumulator costs
+    // one window-sized GPU copy.
+    static DIRECT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(test) || std::env::var("ROSEMARY_DIRECT_PRESENT").as_deref() == Ok("1")
+    });
+    *DIRECT
+        && matches!(
+            mode,
+            vk::PresentModeKHR::IMMEDIATE | vk::PresentModeKHR::MAILBOX
+        )
+        && layers == 1
         && frame.covers_window()
         && regions.is_none()
         && owned
@@ -3583,6 +3614,14 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         {
             return;
         }
+        // Nothing is composed during an interactive resize: the compositor stretches the
+        // last frame. The dirty state stays, so the frame after the resize is composed.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if sdl3::wayland_frame::resizing(window as sdl3::Window) {
+            drop(state);
+            std::thread::park_timeout(Duration::from_secs_f64(1.0 / f64::from(window_refresh_rate(window as sdl3::Window))));
+            continue;
+        }
         if state.scene_restore_pending {
             drop(state);
             let _presenting = PresentingGuard {
@@ -4885,6 +4924,7 @@ impl Swapchain {
             extent,
             requested: extent,
             pending_rebuild: None,
+            size_seen: None,
             retired: false,
             images: Vec::new(),
             blitted: Vec::new(),
@@ -4996,7 +5036,7 @@ impl Swapchain {
 
         // `0xffff_ffff` in either direction is a surface which takes its size
         // from the swapchain rather than the other way round.
-        let extent = match capabilities.current_extent.width {
+        let mut extent = match capabilities.current_extent.width {
             u32::MAX => vk::Extent2D {
                 width: requested.width.clamp(
                     capabilities.min_image_extent.width,
@@ -5036,7 +5076,7 @@ impl Swapchain {
             "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, images min={} max={} requested={count}",
             capabilities.min_image_count, capabilities.max_image_count
         ));
-        let info = vk::SwapchainCreateInfoKHR::default()
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
             .image_format(chosen.format)
@@ -5080,10 +5120,31 @@ impl Swapchain {
                 "injected vkCreateSwapchainKHR failed with {error:?}"
             ));
         }
-        let handle = unsafe { api.create_swapchain(&info, None) }.map_err(|error| {
-            self.last_wsi_error = Some(error);
-            format!("vkCreateSwapchainKHR failed with {error:?}")
-        })?;
+        let handle = loop {
+            let error = match unsafe { api.create_swapchain(&info, None) } {
+                Ok(handle) => break handle,
+                Err(error) => error,
+            };
+            // An X11 window can change size between the query above and this call. MAKO
+            // refuses the outdated extent before the driver sees the call, so the old
+            // swapchain is not retired, and destroying it as if it were waits forever on
+            // a fence of the layer's. Ask again with the size the window has now.
+            let resized = if frame_generation_layer() && error == vk::Result::ERROR_INITIALIZATION_FAILED {
+                // SAFETY: a physical device and a surface of this instance's.
+                unsafe { surface_api.get_physical_device_surface_capabilities(self.gpu.physical, self.surface) }
+                    .ok()
+                    .map(|now| now.current_extent)
+                    .filter(|now| now.width != u32::MAX && now.width > 0 && now.height > 0 && *now != extent)
+            } else {
+                None
+            };
+            let Some(now) = resized else {
+                self.last_wsi_error = Some(error);
+                return Err(format!("vkCreateSwapchainKHR failed with {error:?}"));
+            };
+            extent = now;
+            info = info.image_extent(extent);
+        };
         let handle = gpu::Guard::new(handle, |handle| {
             // SAFETY: a swapchain of this device's which was never installed,
             // so nothing has acquired an image from it.
@@ -5227,8 +5288,9 @@ impl Swapchain {
         }
         // A surface that cannot show premultiplied alpha is presented
         // opaque, which the pass would only get wrong.
-        if alpha != vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED {
-            self.corners = None;
+        if alpha != vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED && self.corners.take().is_some() {
+            // The window's chrome stops cutting its corners too, or they show as black.
+            appkit::decor::presented_opaque(self.window as sdl3::Window);
         }
         if let Some(corners) = self.corners.as_mut() {
             corners.forget_output();
@@ -5908,6 +5970,39 @@ fn acquire_wait(rate: f32) -> Duration {
 }
 
 /// The refresh rate of `window`'s display, or a common one until it is known.
+/// How long a size may hold during a resize before the resize is taken as over.
+const RESIZE_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// Whether `window` is in an interactive resize, keeping `size_seen` as the newest size
+/// and when it came.
+fn interactive_resize(window: sdl3::Window, size_seen: &mut Option<(vk::Extent2D, Instant)>, extent: vk::Extent2D) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        if !sdl3::wayland_frame::resizing(window) {
+            *size_seen = None;
+            return false;
+        }
+        let now = Instant::now();
+        if size_seen.map(|(seen, _)| seen) != Some(extent) {
+            *size_seen = Some((extent, now));
+        }
+        // A safety net only: the compositor's configure without the resizing state ends a
+        // resize (see `sdl3::wayland_frame`). Should that ever be missed, a size held this
+        // long ends it too, so the window is never left stretched.
+        if size_seen.is_some_and(|(_, since)| now.duration_since(since) >= RESIZE_GIVE_UP) {
+            sdl3::wayland_frame::end_resize(window);
+            *size_seen = None;
+            return false;
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = (window, size_seen, extent);
+        false
+    }
+}
+
 fn window_refresh_rate(window: sdl3::Window) -> f32 {
     sdl3::video::cached_window_refresh_rate(window)
         .unwrap_or(60.0)
@@ -6002,4 +6097,15 @@ impl Drop for Swapchain {
             sdl3::video::vulkan::destroy_surface(instance, self.surface.as_raw());
         }
     }
+}
+
+/// Whether Stud turned a frame generation layer on for this process (MAKO FG or OpenFG,
+/// each enabled by its own variable).
+fn frame_generation_layer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        ["MAKO_ENV", "OPENFG_ENABLE"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| value == "1"))
+    })
 }

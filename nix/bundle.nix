@@ -14,8 +14,8 @@
 , fhs
 , nixpkgsInfo ? null
   # Ship WPE WebKit, its helper processes and a TLS module for it. Without it,
-  # or when the package has none to ship, web views need the host's WPE WebKit 2.0.
-, withWebkit ? true
+  # web views need the host's WPE WebKit 2.0.
+, withWebkit ? lib.any (p: (p.pname or "") == "wpewebkit") rosemary.runtimeLibs
   # Sonames the code builds at run time, which no scan of the binary can see.
 , extraSonames ? [ ]
 }:

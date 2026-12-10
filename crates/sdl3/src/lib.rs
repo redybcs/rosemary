@@ -15,6 +15,10 @@ pub mod pointer;
 pub mod tray;
 pub mod wayland;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_frame;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod x11_frame;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
 pub mod x11_mask;
 
@@ -361,9 +365,11 @@ struct Api {
     SDL_SetTextInputArea: Option<unsafe extern "C" fn(Window, *const Rect, c_int) -> bool>,
     SDL_HideCursor: Option<unsafe extern "C" fn() -> bool>,
     SDL_ShowCursor: Option<unsafe extern "C" fn() -> bool>,
+    SDL_CursorVisible: Option<unsafe extern "C" fn() -> bool>,
     SDL_CreateColorCursor: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> Cursor>,
     SDL_CreateSystemCursor: Option<unsafe extern "C" fn(c_int) -> Cursor>,
     SDL_SetCursor: Option<unsafe extern "C" fn(Cursor) -> bool>,
+    SDL_GetCursor: Option<unsafe extern "C" fn() -> Cursor>,
     SDL_GetDefaultCursor: Option<unsafe extern "C" fn() -> Cursor>,
     SDL_DestroyCursor: Option<unsafe extern "C" fn(Cursor)>,
     SDL_GetMouseFocus: Option<unsafe extern "C" fn() -> Window>,
@@ -612,9 +618,11 @@ fn api() -> Option<&'static Api> {
             SDL_SetTextInputArea,
             SDL_HideCursor,
             SDL_ShowCursor,
+            SDL_CursorVisible,
             SDL_CreateColorCursor,
             SDL_CreateSystemCursor,
             SDL_SetCursor,
+            SDL_GetCursor,
             SDL_GetDefaultCursor,
             SDL_DestroyCursor,
             SDL_GetMouseFocus,
@@ -1932,6 +1940,7 @@ pub mod video {
         pub const CONTEXT_MAJOR_VERSION: i32 = 17;
         pub const CONTEXT_MINOR_VERSION: i32 = 18;
         pub const CONTEXT_PROFILE_MASK: i32 = 20;
+        pub const SHARE_WITH_CURRENT_CONTEXT: i32 = 21;
     }
 
     /// `SDL_GLProfile`.
@@ -2285,13 +2294,26 @@ pub mod video {
             // this turn reports no events and SDL keeps them for the next one,
             // rather than the main thread (the game's frame) waiting out a
             // present the driver may block in for a whole refresh.
-            let Some(commits) = crate::compositor::try_guard() else {
-                trace_present_wait(true);
-                return None;
+            // A present holding the lock is not waited for once; a second miss in a row takes
+            // the input reader's turn, so input never waits more than about one present.
+            thread_local! {
+                static MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            let commits = match crate::compositor::try_guard() {
+                Some(commits) => commits,
+                None if MISSED.with(std::cell::Cell::get) => crate::compositor::guard_for_input(),
+                None => {
+                    MISSED.with(|missed| missed.set(true));
+                    trace_present_wait(true);
+                    return None;
+                }
             };
+            MISSED.with(|missed| missed.set(false));
             trace_present_wait(false);
             // SAFETY: a writable event of SDL's own size.
             let polled = unsafe { poll(&mut raw) };
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            crate::wayland_frame::sync_geometry();
             drop(commits);
             if !polled {
                 return None;
@@ -4702,6 +4724,22 @@ pub mod video {
         (!context.is_null()).then_some(context)
     }
 
+    /// A context for `window` sharing objects with `share`, made the way SDL does it on every
+    /// backend (GLX included, where there is no EGL display): `share` is made current, SDL is
+    /// told to share with the current context, and whatever was current is put back afterwards.
+    /// None when `share` cannot be made current here, e.g. while another thread holds it.
+    pub fn gl_create_context_sharing(window: Window, share: GlContext) -> Option<GlContext> {
+        let previous = (gl_current_window(), gl_current_context());
+        if !gl_make_current(window, share) {
+            return None;
+        }
+        gl_set_attribute(attr::SHARE_WITH_CURRENT_CONTEXT, 1);
+        let created = gl_create_context(window);
+        gl_set_attribute(attr::SHARE_WITH_CURRENT_CONTEXT, 0);
+        gl_make_current(previous.0, previous.1);
+        created
+    }
+
     pub fn gl_destroy_context(context: GlContext) {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
@@ -5794,6 +5832,12 @@ pub mod video {
         out
     }
 
+    /// Whether SDL is showing its cursor, rather than hiding it.
+    pub fn cursor_visible() -> bool {
+        // SAFETY: a plain read of SDL's mouse state.
+        api().and_then(|api| api.SDL_CursorVisible).is_some_and(|f| unsafe { f() })
+    }
+
     pub fn set_cursor_visible(visible: bool) -> bool {
         if let Some(done) = crate::desktop::set_cursor_visible(visible) {
             return done;
@@ -5990,7 +6034,36 @@ pub mod video {
     }
 
     /// Show `cursor`, or the desktop's own when it is null.
-    pub fn set_cursor(cursor: Cursor) -> bool {
+    /// Makes SDL send its current cursor again, for whatever surface of SDL's the pointer
+    /// is on: a cursor set by another pointer object of this client may be showing.
+    pub fn reapply_cursor() {
+        let Some(api) = api() else {
+            return;
+        };
+        let (Some(get), Some(set), Some(make), Some(free)) =
+            (api.SDL_GetCursor, api.SDL_SetCursor, api.SDL_CreateSystemCursor, api.SDL_DestroyCursor)
+        else {
+            return;
+        };
+        // SDL skips setting the cursor it thinks is already set, so another goes first.
+        const SDL_SYSTEM_CURSOR_CROSSHAIR: c_int = 3;
+        // SAFETY: SDL's own cursors, on the video thread; the temporary one is freed after.
+        unsafe {
+            let cursor = get();
+            if cursor.is_null() {
+                return;
+            }
+            let other = make(SDL_SYSTEM_CURSOR_CROSSHAIR);
+            if other.is_null() {
+                return;
+            }
+            set(other);
+            set(cursor);
+            free(other);
+        }
+    }
+
+pub fn set_cursor(cursor: Cursor) -> bool {
         if let Some(done) = crate::desktop::set_cursor(cursor) {
             return done;
         }
@@ -6341,6 +6414,24 @@ pub mod video {
             )
         };
         (!display.is_null() && !surface.is_null()).then_some((display, surface))
+    }
+
+    /// The window's xdg_surface and xdg_toplevel, when SDL made it one.
+    pub fn wayland_xdg(window: Window) -> Option<(*mut c_void, *mut c_void)> {
+        if crate::desktop::owns(window) {
+            return None;
+        }
+        let api = api()?;
+        let (props, get) = (api.SDL_GetWindowProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: a live SDL window's property set, read by SDL's own getters.
+        let (surface, toplevel) = unsafe {
+            let id = props(window);
+            (
+                get(id, c"SDL.window.wayland.xdg_surface".as_ptr(), std::ptr::null_mut()),
+                get(id, c"SDL.window.wayland.xdg_toplevel".as_ptr(), std::ptr::null_mut()),
+            )
+        };
+        (!surface.is_null() && !toplevel.is_null()).then_some((surface, toplevel))
     }
 
     /// A window's `NSWindow`, on macOS.

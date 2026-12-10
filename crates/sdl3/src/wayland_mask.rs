@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
-type Proxy = *mut c_void;
+pub(crate) type Proxy = *mut c_void;
 
 #[derive(Default)]
 struct RegistryIds {
@@ -57,36 +57,37 @@ static REGISTRY_LISTENER: RegistryListener = RegistryListener {
     global_remove,
 };
 
-struct Client {
-    marshal: unsafe extern "C" fn(Proxy, u32, *const c_void, u32, u32, ...) -> Proxy,
-    add_listener: unsafe extern "C" fn(Proxy, *const c_void, *mut c_void) -> c_int,
+pub(crate) struct Client {
+    pub(crate) marshal: unsafe extern "C" fn(Proxy, u32, *const c_void, u32, u32, ...) -> Proxy,
+    pub(crate) add_listener: unsafe extern "C" fn(Proxy, *const c_void, *mut c_void) -> c_int,
+    pub(crate) get_listener: unsafe extern "C" fn(Proxy) -> *const c_void,
     #[cfg(test)]
-    roundtrip: unsafe extern "C" fn(Proxy) -> c_int,
-    flush: unsafe extern "C" fn(Proxy) -> c_int,
-    proxy_destroy: unsafe extern "C" fn(Proxy),
-    create_queue: unsafe extern "C" fn(Proxy) -> *mut c_void,
-    queue_destroy: unsafe extern "C" fn(*mut c_void),
-    create_wrapper: unsafe extern "C" fn(Proxy) -> Proxy,
-    wrapper_destroy: unsafe extern "C" fn(Proxy),
-    set_queue: unsafe extern "C" fn(Proxy, *mut c_void),
-    roundtrip_queue: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
-    dispatch_queue_pending: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
-    registry: usize,
-    compositor: usize,
-    surface: usize,
-    region: usize,
-    shm: usize,
-    pool: usize,
-    buffer: usize,
-    subcompositor: usize,
-    subsurface: usize,
+    pub(crate) roundtrip: unsafe extern "C" fn(Proxy) -> c_int,
+    pub(crate) flush: unsafe extern "C" fn(Proxy) -> c_int,
+    pub(crate) proxy_destroy: unsafe extern "C" fn(Proxy),
+    pub(crate) create_queue: unsafe extern "C" fn(Proxy) -> *mut c_void,
+    pub(crate) queue_destroy: unsafe extern "C" fn(*mut c_void),
+    pub(crate) create_wrapper: unsafe extern "C" fn(Proxy) -> Proxy,
+    pub(crate) wrapper_destroy: unsafe extern "C" fn(Proxy),
+    pub(crate) set_queue: unsafe extern "C" fn(Proxy, *mut c_void),
+    pub(crate) roundtrip_queue: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
+    pub(crate) dispatch_queue_pending: unsafe extern "C" fn(Proxy, *mut c_void) -> c_int,
+    pub(crate) registry: usize,
+    pub(crate) compositor: usize,
+    pub(crate) surface: usize,
+    pub(crate) region: usize,
+    pub(crate) shm: usize,
+    pub(crate) pool: usize,
+    pub(crate) buffer: usize,
+    pub(crate) subcompositor: usize,
+    pub(crate) subsurface: usize,
 }
 // SAFETY: immutable dynamically loaded function pointers and protocol
 // interface descriptors; the native Wayland display is owned by SDL.
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
-fn client() -> Option<&'static Client> {
+pub(crate) fn client() -> Option<&'static Client> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| unsafe {
@@ -108,6 +109,7 @@ fn client() -> Option<&'static Client> {
             Some(Client {
                 marshal: symbol(handle, c"wl_proxy_marshal_flags")?,
                 add_listener: symbol(handle, c"wl_proxy_add_listener")?,
+                get_listener: symbol(handle, c"wl_proxy_get_listener")?,
                 #[cfg(test)]
                 roundtrip: symbol(handle, c"wl_display_roundtrip")?,
                 flush: symbol(handle, c"wl_display_flush")?,
@@ -134,22 +136,22 @@ fn client() -> Option<&'static Client> {
         .as_ref()
 }
 
-const DESTROY: u32 = 1;
+pub(crate) const DESTROY: u32 = 1;
 
 // This protocol binding is deliberately restricted to version 1 for the
 // globals and surface version 1: attach, damage and commit suffice. No
 // extension or version-specific interface layout is required.
-struct Runtime {
-    display: usize,
+pub(crate) struct Runtime {
+    pub(crate) display: usize,
     // Every proxy here is on this queue, never SDL's default one: dispatching
     // that would run SDL's listeners outside SDL's pump, on any thread.
-    queue: usize,
-    compositor: usize,
-    shm: usize,
-    subcompositor: usize,
+    pub(crate) queue: usize,
+    pub(crate) compositor: usize,
+    pub(crate) shm: usize,
+    pub(crate) subcompositor: usize,
 }
 impl Runtime {
-    unsafe fn initialize(c: &Client, display: Proxy) -> Option<Self> {
+    pub(crate) unsafe fn initialize(c: &Client, display: Proxy) -> Option<Self> {
         let queue = unsafe { (c.create_queue)(display) };
         if queue.is_null() {
             return None;

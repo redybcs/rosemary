@@ -1,166 +1,63 @@
+# WPE WebKit, which nixpkgs does not have yet (NixOS/nixpkgs#449108): its WebKitGTK, with the
+# WPE port's sources and options in place of GTK's. Compiling it takes an hour or more.
 { lib
-, clangStdenv
 , fetchurl
-, replaceVars
-, addDriverRunpath
-, bison
-, cmake
-, gettext
-, gperf
-, ninja
-, perl
-, pkg-config
-, python3
-, ruby
-, glib
-, unifdef
-, wayland-scanner
-, at-spi2-core
-, enchant
-, expat
-, flite
+, webkitgtk_6_0
 , fontconfig
-, freetype
-, harfbuzzFull
-, hyphen
-, icu
-, lcms2
-, libavif
-, libbacktrace
+, glib
 , libdrm
-, libepoxy
-, libgbm
-, libgcrypt
-, libgpg-error
+, libinput
 , libjpeg
-, libjxl
-, libmanette
 , libpng
-, libseccomp
 , libsoup_3
-, libsysprof-capture
-, libtasn1
-, libwebp
-, libxkbcommon
-, libxml2
-, libxslt
-, nettle
-, sqlite
-, systemdLibs
-, wayland
-, wayland-protocols
-, woff2
 , zlib
-, gst_all_1
-, bubblewrap
-, xdg-dbus-proxy
+, wayland-protocols
+, wayland-scanner
 }:
 
-# WPE WebKit with only the WPEPlatform (2.0) API and its Wayland backend:
-# crates/webkit embeds its views in a private Wayland compositor and never
-# uses libwpe, DRM or headless output. nixpkgs packages only WebKitGTK.
-clangStdenv.mkDerivation (finalAttrs: {
+webkitgtk_6_0.overrideAttrs (old: rec {
   pname = "wpewebkit";
-  version = "2.54.3";
-
-  outputs = [ "out" "dev" ];
-
-  # Can't be linked within a 4GB address space (nixpkgs#153528).
-  separateDebugInfo = true;
+  version = "2.54.4";
+  name = "${pname}-${version}";
 
   src = fetchurl {
-    url = "https://wpewebkit.org/releases/wpewebkit-${finalAttrs.version}.tar.xz";
-    hash = "sha256-eHr9Mq4j6sBhYhRlOQ9EpGLodKnrq6C2VSHXI3+opeQ=";
+    url = "https://wpewebkit.org/releases/${name}.tar.xz";
+    hash = "sha256-HCbwmZM2ZsFKh0JJB6Z7DLCCY+jqfHBlr2RIF8BQUfc=";
   };
 
-  # nixpkgs' WebKitGTK patch: the web process sandbox must see the store
-  # and the graphics driver.
-  patches = [
-    (replaceVars ./wpewebkit/fix-bubblewrap-paths.patch {
-      inherit (builtins) storeDir;
-      inherit (addDriverRunpath) driverLink;
-    })
-  ];
+  # The one that lets the web process' sandbox see the Nix store; the others are not for this port.
+  patches = lib.filter (patch: lib.hasInfix "bubblewrap" (toString patch)) old.patches;
 
-  postPatch = ''
-    patchShebangs .
-  '';
+  outputs = [ "out" "dev" ];
+  separateDebugInfo = false;
+  postFixup = "";
 
-  nativeBuildInputs = [
-    bison
-    cmake
-    gettext
-    gperf
-    ninja
-    perl
-    pkg-config
-    python3
-    ruby
-    glib # gdbus-codegen
-    unifdef
-    wayland-scanner
-  ];
-
-  buildInputs = [
-    at-spi2-core
-    enchant
-    expat
-    flite
-    fontconfig
-    freetype
-    harfbuzzFull
-    hyphen
-    icu
-    lcms2
-    libavif
-    libbacktrace
-    libdrm
-    libepoxy
-    libgbm
-    libgcrypt
-    libgpg-error
-    libjpeg
-    libjxl
-    libmanette
-    libpng
-    libseccomp
-    libsysprof-capture
-    libtasn1
-    libwebp
-    libxkbcommon
-    libxml2
-    libxslt
-    nettle
-    sqlite
-    systemdLibs
-    wayland
-    wayland-protocols
-    woff2
-    zlib
-    gst_all_1.gst-plugins-base
-    gst_all_1.gst-plugins-bad
-  ];
-
+  nativeBuildInputs = old.nativeBuildInputs ++ [ wayland-scanner ];
+  # What came with GTK, and what only this port uses.
+  buildInputs = old.buildInputs ++ [ fontconfig libdrm libinput libjpeg libpng wayland-protocols zlib ];
   propagatedBuildInputs = [ glib libsoup_3 ];
 
-  cmakeFlags = [
+  cmakeFlags = lib.filter (flag: lib.hasInfix "_EXECUTABLE=" flag) old.cmakeFlags ++ [
     "-DPORT=WPE"
+    "-DENABLE_DOCUMENTATION=OFF"
+    "-DENABLE_GAMEPAD=OFF"
+    "-DENABLE_INTROSPECTION=OFF"
+    "-DENABLE_MINIBROWSER=OFF"
+    "-DENABLE_SPEECH_SYNTHESIS=OFF"
+    "-DENABLE_WEBDRIVER=OFF"
     "-DENABLE_WPE_LEGACY_API=OFF"
     "-DENABLE_WPE_PLATFORM_DRM=OFF"
     "-DENABLE_WPE_PLATFORM_HEADLESS=OFF"
     "-DENABLE_WPE_QT_API=OFF"
-    "-DENABLE_INTROSPECTION=OFF"
-    "-DENABLE_DOCUMENTATION=OFF"
-    "-DENABLE_MINIBROWSER=OFF"
-    "-DBWRAP_EXECUTABLE=${lib.getExe bubblewrap}"
-    "-DDBUS_PROXY_EXECUTABLE=${lib.getExe xdg-dbus-proxy}"
+    "-DUSE_FLITE=OFF"
+    "-DUSE_LIBBACKTRACE=OFF"
+    "-DUSE_SYSPROF_CAPTURE=OFF"
   ];
 
-  requiredSystemFeatures = [ "big-parallel" ];
-
+  passthru = { };
   meta = {
     description = "Web content rendering engine, WPE port";
-    homepage = "https://wpewebkit.org/";
+    homepage = "https://wpewebkit.org";
     license = lib.licenses.bsd2;
     platforms = lib.platforms.linux;
   };

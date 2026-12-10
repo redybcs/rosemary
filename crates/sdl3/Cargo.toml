@@ -13,6 +13,10 @@ server.workspace = true
 starnix.workspace = true
 static_init.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# The resize border around an X11 window, on a connection of its own.
+x11rb = { version = "0.13", features = ["cursor"] }
+
 [features]
 # What the crates driving SDL in their own tests share.
 test-support = []

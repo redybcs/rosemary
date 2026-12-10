@@ -18,6 +18,10 @@ use std::sync::{Mutex, MutexGuard};
 
 static COMMITS: Mutex<()> = Mutex::new(());
 
+/// Set while the input reader is queued for the lock (see [`guard_for_input`]): a new
+/// holder steps aside until it has had its turn.
+static INPUT_TURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
@@ -41,15 +45,38 @@ pub fn guard() -> Guard {
         depth.set(depth.get() + 1);
         outer
     });
-    Guard {
-        _held: outer.then(|| COMMITS.lock().unwrap_or_else(|e| e.into_inner())),
-    }
+    let held = outer.then(|| {
+        while INPUT_TURN.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        COMMITS.lock().unwrap_or_else(|e| e.into_inner())
+    });
+    Guard { _held: held }
 }
 
 /// The lock if it is free now (or this thread holds it already), without
 /// waiting. For a caller that has something better to do than wait out a
 /// present: polling events on the main thread, which would otherwise stall
 /// the game's frame for as long as the driver blocks in that present.
+/// The lock for the thread that reads input, when [`try_guard`] has already failed it:
+/// it waits for the present now holding the lock, and no new holder starts before it.
+///
+/// With frame generation under VSync, presents come twice a refresh and each holds the
+/// lock while the driver waits for a refresh slot, so the lock is almost never free.
+/// Trying alone then lost to them for seconds at a time, and every event, keys and
+/// pointer alike, waited behind it: the game's camera and keys locked up together.
+pub fn guard_for_input() -> Guard {
+    let outer = DEPTH.with(|depth| depth.get() == 0);
+    let held = outer.then(|| {
+        INPUT_TURN.store(true, std::sync::atomic::Ordering::Release);
+        let held = COMMITS.lock().unwrap_or_else(|e| e.into_inner());
+        INPUT_TURN.store(false, std::sync::atomic::Ordering::Release);
+        held
+    });
+    DEPTH.with(|depth| depth.set(depth.get() + 1));
+    Guard { _held: held }
+}
+
 pub fn try_guard() -> Option<Guard> {
     let outer = DEPTH.with(|depth| depth.get() == 0);
     let held = if outer {

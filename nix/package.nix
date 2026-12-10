@@ -10,10 +10,9 @@
 , sdl3
 , libglvnd
 , vulkan-loader
-, callPackage
-  # nixpkgs has no WPE WebKit, so it is built here. Null leaves web views
-  # without one; they then report it missing.
-, wpewebkit ? callPackage ./wpewebkit.nix { }
+, openal
+  # Not in nixpkgs yet (NixOS/nixpkgs#449108); picked up once it is, or from an overlay.
+, wpewebkit ? null
 , libxkbcommon
 , ffmpeg
 , wayland
@@ -28,14 +27,16 @@ let
   # Everything here is dlopened by soname at runtime rather than linked, so the
   # linker never records it; it reaches the binary through RUNPATH instead.
   runtimeLibs = [ sdl3 curl zlib ]
-    ++ lib.optionals stdenv.hostPlatform.isLinux ([
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
       libglvnd
       vulkan-loader
+      openal
       libxkbcommon
       wayland
       # libavcodec and libavutil, opened by soname for video.
       ffmpeg
-    ] ++ lib.optional (wpewebkit != null) wpewebkit);
+    ]
+    ++ lib.optional (stdenv.hostPlatform.isLinux && wpewebkit != null) wpewebkit;
 
   # WPE WebKit's media pipelines. GStreamer looks for plugins only in its own
   # store path (core elements) unless told otherwise, and the web process

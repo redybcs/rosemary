@@ -2920,6 +2920,13 @@ pub(crate) fn present_store_synchronous(
     } else {
         std::sync::Arc::clone(&entry.image)
     };
+    // A store drawn for another window size is stale: presenting it would rebuild the
+    // swapchain to that size, and the Metal frames at the window's real size would rebuild
+    // it back, once per frame until the store is redrawn. It waits for that redraw.
+    let window_pixels = sdl3::video::presentation_window(window).map(|snapshot| snapshot.pixel_size);
+    if window_pixels.is_some_and(|(w, h)| (w.max(0) as u32, h.max(0) as u32) != (store.width, store.height)) {
+        return Deferred;
+    }
     let frame = appkit::view::Frame {
         window,
         x: 0,

@@ -678,6 +678,11 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         sdl3::x11_mask::forget(member);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         sdl3::wayland_mask::forget(member);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            sdl3::wayland_frame::forget(member);
+            sdl3::x11_frame::forget(member);
+        }
         // A separately retired child has already received its own cleanup.
         if sdl3::video::live_window_id(member).is_none() {
             continue;
@@ -960,7 +965,7 @@ unsafe extern "C" fn theme_frame_titlebar_height(receiver: Id, _sel: Sel) -> CGF
         return 0.0;
     }
     let window = window_of(window);
-    crate::decor::overlaid_titlebar_height(
+    crate::decor::covering_titlebar_height(
         crate::decor::config(),
         window.style_mask & style::TITLED != 0,
         is_fullscreen(window.sdl),
@@ -2518,7 +2523,7 @@ unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
     };
     let mask = window_of(receiver).style_mask;
     let covered = match mask & style::FULL_SIZE_CONTENT != 0 {
-        true => crate::decor::overlaid_titlebar_height(
+        true => crate::decor::covering_titlebar_height(
             crate::decor::config(),
             mask & style::TITLED != 0,
             is_fullscreen(window_of(receiver).sdl),
@@ -6463,7 +6468,7 @@ mod tests {
         };
         assert_eq!(frame.size, content.size);
         assert_eq!(back, frame, "the content fills the frame");
-        let titlebar = crate::decor::overlaid_titlebar_height(crate::decor::config(), true, false);
+        let titlebar = crate::decor::covering_titlebar_height(crate::decor::config(), true, false);
         assert_eq!(layout.size.height, 300.0 - titlebar);
 
         let view =

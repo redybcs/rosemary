@@ -179,7 +179,8 @@ pub(crate) struct Facts {
 
 /// The height of chrome above a window's content, in points. A full-size
 /// content window's content reaches up under its titlebar, so only the menu
-/// strip is above it.
+/// strip is above it; under the host's titlebar the content starts above the
+/// SDL window, and this is negative.
 pub(crate) fn inset_for(
     config: Config,
     titled: bool,
@@ -188,7 +189,17 @@ pub(crate) fn inset_for(
     full_size: bool,
 ) -> f64 {
     match titled && !fullscreen {
-        true => chrome_height(config, panel, false, full_size),
+        true => chrome_height(config, panel, false, full_size) - hidden_titlebar_height(config, full_size),
+        false => 0.0,
+    }
+}
+
+/// The rows at the top of a full-size content window's content that are out of sight under
+/// the host's titlebar: what a guest draws there hides under the titlebar on a Mac, and the
+/// host's is outside the SDL window.
+fn hidden_titlebar_height(config: Config, full_size: bool) -> f64 {
+    match config.decorations == Decorations::Server && full_size {
+        true => f64::from(theme().titlebar_height),
         false => 0.0,
     }
 }
@@ -218,6 +229,15 @@ fn strip_menus(config: Config, revealed: bool, full_size: bool) -> bool {
     }
 }
 
+/// The height of the titlebar over the top of a full-size content window's content, whoever
+/// draws it.
+pub(crate) fn covering_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
+    match titled && !fullscreen {
+        true => overlaid_titlebar_height(config, titled, fullscreen) + hidden_titlebar_height(config, true),
+        false => 0.0,
+    }
+}
+
 /// The height of the titlebar a full-size content window's content runs
 /// under, in points: the window buttons are drawn over the content there.
 pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
@@ -235,8 +255,15 @@ fn rows(config: Config, facts: &Facts) -> (f32, f32) {
         true => chrome_height(config, facts.panel, facts.revealed, facts.full_size),
         false => 0.0,
     } as f32;
+    // A full-size content view leaves the top of itself for the titlebar (its content
+    // layout rect starts below it); the titlebar is drawn there, over the content, as one
+    // of these rows. The inset holds only the strip, which is rows above the frame.
+    if facts.full_size {
+        let titlebar = overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
+        return (titlebar, inset);
+    }
     let titlebar =
-        match config.decorations == Decorations::Client && !facts.full_size && inset > 0.0 {
+        match config.decorations == Decorations::Client && inset > 0.0 {
             true => theme.titlebar_height,
             false => 0.0,
         };
@@ -245,10 +272,13 @@ fn rows(config: Config, facts: &Facts) -> (f32, f32) {
 
 /// Whether a window's buttons are drawn over its content, in a popup of
 /// their own, rather than in a titlebar above it.
-fn overlays_buttons(config: Config, facts: &Facts) -> bool {
-    facts.full_size
-        && overlaid_titlebar_height(config, facts.titled, facts.fullscreen) > 0.0
-        && (facts.closable || facts.miniaturizable || facts.resizable)
+///
+/// Never, in Stud's Rosemary: a popup is a surface of its own, which the desktop keeps
+/// above every window (the buttons showed over other programs), and a window with only
+/// floating buttons has no corners or titlebar of its own. A full-size content window's
+/// titlebar is drawn whole over the top of its content instead; see [`rows`].
+fn overlays_buttons(_config: Config, _facts: &Facts) -> bool {
+    false
 }
 
 /// A window's chrome, painted: the top rows of its presentation.
@@ -263,6 +293,10 @@ pub struct Pixels {
     /// ones. The top corners are already cut out of `pixels`; the bottom ones
     /// are the presenter's to cut.
     pub radius: f32,
+
+    /// Drawn over the top of a full-size content view rather than in rows above it: the
+    /// window's pixels take these rows from any Metal layer under them.
+    pub over_content: bool,
 }
 
 /// Keyed by SDL window address, for whichever thread presents it.
@@ -288,20 +322,14 @@ enum Row {
 /// test, in window points.
 #[derive(Clone, Debug, Default)]
 struct HitMap {
-    width: f32,
-    height: f32,
     /// Everything above this that is not a control drags the window.
     drag_bottom: f32,
     controls: Vec<Rect>,
-    resizable: bool,
     /// The window's `wl_surface`, on Wayland.
     surface: usize,
 }
 
 static HIT_MAPS: Mutex<Option<HashMap<usize, HitMap>>> = Mutex::new(None);
-
-/// How far in from a window's edge a drag resizes it.
-const RESIZE_EDGE: f32 = 5.0;
 
 unsafe extern "C" fn hit_test(
     window: sdl3::Window,
@@ -320,25 +348,29 @@ unsafe extern "C" fn hit_test(
     classify(map, window, point.x as f32, point.y as f32)
 }
 
+// No resize zone inside the window: it is resized from the band outside it (see
+// `sdl3::wayland_frame`). Points outside the window reach this hit test only while the
+// compositor keeps the pointer on the window's own surface, and resize like the band.
 fn classify(map: &HitMap, window: sdl3::Window, x: f32, y: f32) -> sdl3::video::HitTestResult {
     use sdl3::video::HitTestResult as R;
-    let maximized = sdl3::video::window_flags(window) & sdl3::video::flags::MAXIMIZED != 0;
-    if map.resizable && !maximized {
-        let left = x < RESIZE_EDGE;
-        let right = x >= map.width - RESIZE_EDGE;
-        let top = y < RESIZE_EDGE;
-        let bottom = y >= map.height - RESIZE_EDGE;
-        match (top, bottom, left, right) {
-            (true, _, true, _) => return R::ResizeTopLeft,
-            (true, _, _, true) => return R::ResizeTopRight,
-            (_, true, true, _) => return R::ResizeBottomLeft,
-            (_, true, _, true) => return R::ResizeBottomRight,
-            (true, ..) => return R::ResizeTop,
-            (_, true, ..) => return R::ResizeBottom,
-            (_, _, true, _) => return R::ResizeLeft,
-            (_, _, _, true) => return R::ResizeRight,
-            _ => {}
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use sdl3::wayland_frame::Edge;
+        if let Some(edge) = sdl3::wayland_frame::edge_outside(window, x, y) {
+            return match edge {
+                Edge::Top => R::ResizeTop,
+                Edge::Bottom => R::ResizeBottom,
+                Edge::Left => R::ResizeLeft,
+                Edge::Right => R::ResizeRight,
+                Edge::TopLeft => R::ResizeTopLeft,
+                Edge::TopRight => R::ResizeTopRight,
+                Edge::BottomLeft => R::ResizeBottomLeft,
+                Edge::BottomRight => R::ResizeBottomRight,
+            };
         }
+    }
+    if let Some(edge) = inner_edge(window, x, y) {
+        return edge;
     }
     let at = Point::new(x, y);
     if y < map.drag_bottom && !map.controls.iter().any(|rect| rect.contains(at)) {
@@ -349,6 +381,42 @@ fn classify(map: &HitMap, window: sdl3::Window, x: f32, y: f32) -> sdl3::video::
 
 /// SDL windows a presenter shows opaque whatever their alpha, whose corners
 /// therefore stay square.
+/// The virtual desktop has no border outside a window to resize it by, so there its edges
+/// do from inside, as wide as the border would reach.
+fn inner_edge(window: sdl3::Window, x: f32, y: f32) -> Option<sdl3::video::HitTestResult> {
+    use sdl3::video::HitTestResult as R;
+    if !sdl3::desktop::active() {
+        return None;
+    }
+    let flags = sdl3::video::window_flags(window);
+    if flags & sdl3::video::flags::RESIZABLE == 0
+        || flags & (sdl3::video::flags::MAXIMIZED | sdl3::video::flags::FULLSCREEN) != 0
+    {
+        return None;
+    }
+    let (width, height) = sdl3::video::window_size(window)?;
+    let (width, height) = (width as f32, height as f32);
+    let reach = theme().window_corner_radius;
+    let corner = 2.0 * reach;
+    let (left, right) = (x < reach, x >= width - reach);
+    let (top, bottom) = (y < reach, y >= height - reach);
+    if !(left || right || top || bottom) {
+        return None;
+    }
+    let (near_left, near_right) = (x < corner, x >= width - corner);
+    let (near_top, near_bottom) = (y < corner, y >= height - corner);
+    Some(match () {
+        _ if near_top && near_left => R::ResizeTopLeft,
+        _ if near_top && near_right => R::ResizeTopRight,
+        _ if near_bottom && near_left => R::ResizeBottomLeft,
+        _ if near_bottom && near_right => R::ResizeBottomRight,
+        _ if top => R::ResizeTop,
+        _ if bottom => R::ResizeBottom,
+        _ if left => R::ResizeLeft,
+        _ => R::ResizeRight,
+    })
+}
+
 static OPAQUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// `sdl` is presented through a path that ignores alpha from now on. Its
@@ -376,8 +444,13 @@ pub(crate) fn destroyed(sdl: sdl3::Window) {
 /// where they are cut, and a maximized window fills its space edge to edge.
 fn rounds(sdl: sdl3::Window) -> bool {
     let flags = sdl3::video::window_flags(sdl);
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let tiled = sdl3::wayland_frame::tiled(sdl);
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let tiled = false;
     flags & sdl3::video::flags::TRANSPARENT != 0
         && flags & (sdl3::video::flags::MAXIMIZED | sdl3::video::flags::FULLSCREEN) == 0
+        && !tiled
         && !OPAQUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -622,8 +695,11 @@ fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar
         title: facts.title.clone(),
         show_title: !facts.title_hidden,
         lights,
+        // Over a full-size content view the titlebar is the theme's own, opaque: a
+        // transparent one would show the content's empty top through it.
         background: facts
             .titlebar_color
+            .filter(|_| !facts.full_size)
             .map(|[r, g, b, a]| chrome::Color::rgba(r, g, b, f32::from(a) / 255.0)),
         menus: match strip_height > 0.0 {
             true => Vec::new(),
@@ -631,7 +707,7 @@ fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar
         },
         active,
         open: open.and_then(|(row, title)| (row == Row::Titlebar).then_some(title)),
-        separator: strip_height <= 0.0 && facts.titlebar_color.is_none(),
+        separator: strip_height <= 0.0 && (facts.titlebar_color.is_none() || facts.full_size),
         ..Bar::default()
     });
     (titlebar, strip(menus))
@@ -721,6 +797,7 @@ fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &T
         pixels,
         generation,
         radius: 0.0,
+        over_content: false,
     }
 }
 
@@ -740,6 +817,21 @@ pub(crate) fn pump() {
             continue;
         };
         round_host_corners(config, &facts);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let sdl = facts.sdl as sdl3::Window;
+            let maximized = sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0;
+            use sdl3::wayland_frame::Mode;
+            let mode = match facts.titled && facts.resizable && facts.shown && !facts.fullscreen {
+                false => Mode::Hidden,
+                true if config.decorations == Decorations::Server => Mode::Framed,
+                true if maximized || sdl3::wayland_frame::tiled(sdl) => Mode::Inert,
+                true => Mode::Active,
+            };
+            let reach = theme().window_corner_radius.round() as i32;
+            sdl3::wayland_frame::update(sdl, mode, reach);
+            sdl3::x11_frame::update(sdl, mode == Mode::Active, reach);
+        }
         // A full-screen window's chrome is drawn only while it slides in, as
         // if the window were not full screen, and shown in a popup of its own.
         let revealed = facts.fullscreen && revealing == Some(window);
@@ -755,7 +847,7 @@ pub(crate) fn pump() {
             continue;
         }
         let sdl = facts.sdl as sdl3::Window;
-        let (Some((width, height)), Some((pixel_width, _))) = (
+        let (Some((width, _)), Some((pixel_width, _))) = (
             sdl3::video::window_size(sdl),
             sdl3::video::window_size_in_pixels(sdl),
         ) else {
@@ -864,6 +956,7 @@ pub(crate) fn pump() {
                 pixels,
                 generation,
                 radius,
+                over_content: facts.full_size,
             });
             chromes.insert(
                 window as usize,
@@ -890,27 +983,38 @@ pub(crate) fn pump() {
         let Some((pixels, controls)) = painted else {
             continue;
         };
-        if revealed || inset <= 0.0 {
-            // The content fills the window; nothing is composited over it.
+        // A titlebar overlaid on a full-size content view has no rows of its own, but it is
+        // still where the window is dragged from, as on a Mac: under the strip, if any, for
+        // its whole height, around its buttons.
+        let drag_bottom = match overlaid {
+            true => strip_height + overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32,
+            false => inset,
+        };
+        if revealed || drag_bottom <= 0.0 {
+            // Nothing is composited over the content and nothing drags.
             forget_sdl(sdl);
             continue;
         }
-        PIXELS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(HashMap::new)
-            .insert(sdl as usize, pixels);
+        {
+            let mut chrome_pixels = PIXELS.lock().unwrap_or_else(|e| e.into_inner());
+            let chrome_pixels = chrome_pixels.get_or_insert_with(HashMap::new);
+            match inset > 0.0 {
+                true => {
+                    chrome_pixels.insert(sdl as usize, pixels);
+                }
+                false => {
+                    chrome_pixels.remove(&(sdl as usize));
+                }
+            }
+        }
         if config.decorations == Decorations::Client {
             let wayland = sdl3::video::wayland_surface(sdl);
             if let Some((display, _)) = wayland {
                 sdl3::wayland::watch(display);
             }
             let map = HitMap {
-                width: width as f32,
-                height: height as f32,
-                drag_bottom: inset,
+                drag_bottom,
                 controls,
-                resizable: facts.resizable,
                 surface: wayland.map_or(0, |(_, surface)| surface as usize),
             };
             let fresh = HIT_MAPS
@@ -2297,6 +2401,14 @@ mod tests {
         assert_eq!(overlaid_titlebar_height(client, true, false), titlebar);
         let server = Config::parse(Some("server"), Some("titlebar"));
         assert_eq!(overlaid_titlebar_height(server, true, false), 0.0);
+        // The host's titlebar stands over the same rows, which then start above the window.
+        assert_eq!(covering_titlebar_height(server, true, false), titlebar);
+        assert_eq!(covering_titlebar_height(client, true, false), titlebar);
+        assert_eq!(covering_titlebar_height(server, true, true), 0.0, "full screen");
+        let server_bare = Config::parse(Some("server"), Some("none"));
+        assert_eq!(inset_for(server_bare, true, false, false, true), -titlebar);
+        assert_eq!(inset_for(server_bare, true, false, true, true), 0.0, "full screen");
+        assert_eq!(inset_for(server_bare, true, false, false, false), 0.0);
     }
 
     /// The reveal slides in and out over `REVEAL_SECONDS`, may turn back
@@ -2322,7 +2434,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hit_test_drags_from_the_titlebar_and_resizes_from_the_edges() {
+    fn the_hit_test_drags_from_the_titlebar_and_leaves_resizing_to_the_band() {
         use sdl3::video::HitTestResult as R;
         let key = 0x5eed_usize;
         HIT_MAPS
@@ -2332,11 +2444,8 @@ mod tests {
             .insert(
                 key,
                 HitMap {
-                    width: 400.0,
-                    height: 300.0,
                     drag_bottom: 28.0,
                     controls: vec![Rect::new(8.0, 8.0, 12.0, 12.0)],
-                    resizable: true,
                     surface: 0,
                 },
             );
@@ -2349,9 +2458,8 @@ mod tests {
         assert_eq!(at(200, 14), R::Draggable);
         assert_eq!(at(12, 12), R::Normal, "a window button is a control");
         assert_eq!(at(200, 100), R::Normal, "the content is the guest's");
-        assert_eq!(at(0, 150), R::ResizeLeft);
-        assert_eq!(at(399, 299), R::ResizeBottomRight);
-        assert_eq!(at(200, 1), R::ResizeTop);
+        assert_eq!(at(0, 150), R::Normal, "resizing is the band's, outside the window");
+        assert_eq!(at(200, 1), R::Draggable);
         HIT_MAPS.lock().unwrap().as_mut().unwrap().remove(&key);
     }
 }

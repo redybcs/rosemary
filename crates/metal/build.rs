@@ -2,8 +2,8 @@
 //! glslc, and RAVU-Zoom's two trained weight tables, converted from the mpv
 //! hook they ship in to the half floats the shader samples.
 //!
-//! Without glslc the crate still builds, with no upscaler: presentation then
-//! scales a smaller drawable with the plain linear blit it always had.
+//! glslc is required: a build without it would ship without the upscalers and
+//! quietly fall back to a linear blit, so it fails instead.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,10 +69,10 @@ fn compile_shaders(source: &Path, out: &Path) -> bool {
         match status {
             Ok(status) if status.success() => {}
             Ok(status) => panic!("glslc failed on {file}: {status}"),
-            Err(error) => {
-                println!("cargo:warning=no glslc ({error}): building without the upscalers");
-                return false;
-            }
+            Err(error) => panic!(
+                "glslc is required to build the upscalers' shaders ({error}); install it \
+                 (glslc on Fedora and Debian, shaderc on Arch) or point GLSLC at it"
+            ),
         }
     }
     true

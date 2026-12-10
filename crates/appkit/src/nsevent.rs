@@ -197,6 +197,17 @@ unsafe extern "C" fn timestamp(_receiver: Id, _sel: Sel) -> CGFloat {
 /// as one gesture - must agree with the count it is given, and SDL's is half a
 /// second unless `SDL_MOUSE_DOUBLE_CLICK_TIME` says otherwise. Nothing here sets
 /// that hint.
+/// `+[NSEvent isMouseCoalescingEnabled]`, on by default as AppKit's is.
+static MOUSE_COALESCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+unsafe extern "C" fn is_mouse_coalescing_enabled(_class: Id, _sel: Sel) -> u8 {
+    u8::from(MOUSE_COALESCING.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+unsafe extern "C" fn set_mouse_coalescing_enabled(_class: Id, _sel: Sel, enabled: u8) {
+    MOUSE_COALESCING.store(enabled != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
 unsafe extern "C" fn double_click_interval(_class: Id, _sel: Sel) -> CGFloat {
     0.5
 }
@@ -341,8 +352,12 @@ pub fn fields_of(event: Id) -> Option<Fields> {
 
 /// One event for two queued motions of the same kind, window and modifiers, as
 /// AppKit's mouse coalescing gives: the newer's position with both deltas, so a
-/// slow frame takes one move instead of every one the mouse reported.
+/// slow frame takes one move instead of every one the mouse reported. `None`
+/// while the guest has turned coalescing off.
 pub(crate) fn coalesced(older: Id, newer: Id) -> Option<Id> {
+    if !MOUSE_COALESCING.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let (old, new) = (fields_of(older)?, fields_of(newer)?);
     let motion = matches!(
         new.kind,
@@ -654,6 +669,8 @@ pub(crate) fn install() {
         "pressedMouseButtons" => pressed_mouse_buttons, c"Q16@0:8";
         "eventWithCGEvent:" => event_with_cg_event, c"@24@0:8^{__CGEvent=}16";
         "doubleClickInterval" => double_click_interval, c"d16@0:8";
+        "isMouseCoalescingEnabled" => is_mouse_coalescing_enabled, c"c16@0:8";
+        "setMouseCoalescingEnabled:" => set_mouse_coalescing_enabled, c"v20@0:8c16";
         // Nothing here tracks a swipe, so scrolling never turns into one.
         "isSwipeTrackingFromScrollEventsEnabled" => no, c"c16@0:8";
         "enterExitEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:trackingNumber:userData:"
@@ -733,46 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_motions_of_one_kind_merge_with_their_deltas_summed() {
-        crate::bootstrap();
-        let drag = |x: f64, dx: f64| {
-            make(Fields {
-                kind: kind::RIGHT_MOUSE_DRAGGED,
-                button: 1,
-                location: NSPoint { x, y: 0.0 },
-                delta: NSPoint { x: dx, y: 1.0 },
-                ..Fields::default()
-            })
-        };
-        let merged = fields_of(coalesced(drag(1.0, 2.0), drag(5.0, 3.0)).unwrap()).unwrap();
-        assert_eq!(merged.location, NSPoint { x: 5.0, y: 0.0 });
-        assert_eq!(merged.delta, NSPoint { x: 5.0, y: 2.0 });
-
-        let moved = make(Fields {
-            kind: kind::MOUSE_MOVED,
-            ..Fields::default()
-        });
-        assert!(
-            coalesced(drag(1.0, 2.0), moved).is_none(),
-            "a different kind keeps its place"
-        );
-        let key = make(Fields {
-            kind: kind::KEY_DOWN,
-            ..Fields::default()
-        });
-        assert!(
-            coalesced(
-                key,
-                make(Fields {
-                    kind: kind::KEY_DOWN,
-                    ..Fields::default()
-                })
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
     fn a_built_mouse_event_reports_its_button_and_clicks() {
         crate::bootstrap();
         let built = |event_kind: u64| {
@@ -820,6 +797,55 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn queued_motions_of_one_kind_merge_unless_coalescing_is_off() {
+        crate::bootstrap();
+        let drag = |x: f64, dx: f64| {
+            make(Fields {
+                kind: kind::RIGHT_MOUSE_DRAGGED,
+                button: 1,
+                location: NSPoint { x, y: 0.0 },
+                delta: NSPoint { x: dx, y: 1.0 },
+                ..Fields::default()
+            })
+        };
+        let merged = fields_of(coalesced(drag(1.0, 2.0), drag(5.0, 3.0)).unwrap()).unwrap();
+        assert_eq!(merged.location, NSPoint { x: 5.0, y: 0.0 });
+        assert_eq!(merged.delta, NSPoint { x: 5.0, y: 2.0 });
+
+        let moved = make(Fields {
+            kind: kind::MOUSE_MOVED,
+            ..Fields::default()
+        });
+        assert!(
+            coalesced(drag(1.0, 2.0), moved).is_none(),
+            "a different kind keeps its place"
+        );
+        let key = make(Fields {
+            kind: kind::KEY_DOWN,
+            ..Fields::default()
+        });
+        assert!(
+            coalesced(
+                key,
+                make(Fields {
+                    kind: kind::KEY_DOWN,
+                    ..Fields::default()
+                })
+            )
+            .is_none()
+        );
+
+        // One test, since the switch is process-wide.
+        let class = objc::class::ptr(objc::class::lookup(c"NSEvent").unwrap()) as Id;
+        let sel = objc::sel::get("setMouseCoalescingEnabled:");
+        // SAFETY: class methods of `NSEvent`, called as declared above.
+        unsafe { set_mouse_coalescing_enabled(class, sel, 0) };
+        assert_eq!(unsafe { is_mouse_coalescing_enabled(class, sel) }, 0);
+        assert!(coalesced(drag(1.0, 2.0), drag(5.0, 3.0)).is_none());
+        unsafe { set_mouse_coalescing_enabled(class, sel, 1) };
     }
 
     /// Shift and Option change what a key types; Command does not, and a

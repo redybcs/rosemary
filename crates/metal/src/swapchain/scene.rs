@@ -1903,10 +1903,13 @@ impl Swapchain {
         let fresh = if let Some(image) = reused {
             image
         } else {
-            let count = existing.map_or(0, |index| {
-                let layer = &self.scene_layers[index];
-                1 + layer.spare.len()
-            });
+            // Images of another size are dropped below and can never be reused. Counted, a
+            // pool that was full when the window changed size would defer every frame for
+            // good: nothing else empties it.
+            let count = existing
+                .map(|index| &self.scene_layers[index])
+                .filter(|layer| source_matches(&layer.snapshot.image, source))
+                .map_or(0, |layer| 1 + layer.spare.len());
             if count >= MAX_SCENE_IMAGES_PER_LAYER {
                 return Ok(ScenePrepared::Deferred);
             }
