@@ -2260,25 +2260,6 @@ pub mod video {
         eprintln!("rosemary: input: key {} {} read {lag:.1}ms after SDL stamped it", e.scancode, if e.down { "down" } else { "up" });
     }
 
-    thread_local! {
-        static PRESENT_WAIT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
-    }
-
-    /// Input left unread while another thread presented, reported once it is read again.
-    fn trace_present_wait(waiting: bool) {
-        if !tracing_input() {
-            return;
-        }
-        PRESENT_WAIT.with(|since| match (waiting, since.get()) {
-            (true, None) => since.set(Some(std::time::Instant::now())),
-            (false, Some(start)) => {
-                since.set(None);
-                eprintln!("rosemary: input: events waited {:.1}ms for a present", start.elapsed().as_secs_f64() * 1000.0);
-            }
-            _ => {}
-        });
-    }
-
     /// The next event, or `None` when the queue is empty.
     pub fn poll() -> Option<Event> {
         let poll = api()?.SDL_PollEvent?;
@@ -2287,32 +2268,16 @@ pub mod video {
                 return Some(event);
             }
             let mut raw = super::Event::default();
-            // Polling pumps, and dispatching configure and frame events can
-            // commit a window. Never waited for: while another thread presents,
-            // this turn reports no events and SDL keeps them for the next one,
-            // rather than the main thread (the game's frame) waiting out a
-            // present the driver may block in for a whole refresh.
-            // A present holding the lock is not waited for once; a second miss in a row takes
-            // the input reader's turn, so input never waits more than about one present.
-            thread_local! {
-                static MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-            }
-            let commits = match crate::compositor::try_guard() {
-                Some(commits) => commits,
-                None if MISSED.with(std::cell::Cell::get) => crate::compositor::guard_for_input(),
-                None => {
-                    MISSED.with(|missed| missed.set(true));
-                    trace_present_wait(true);
-                    return None;
-                }
-            };
-            MISSED.with(|missed| missed.set(false));
-            trace_present_wait(false);
+            // Without the commit lock: see `crate::compositor`.
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let configures = crate::wayland_frame::Polling::begin();
             // SAFETY: a writable event of SDL's own size.
             let polled = unsafe { poll(&mut raw) };
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            crate::wayland_frame::sync_geometry();
-            drop(commits);
+            {
+                crate::wayland_frame::sync_geometry();
+                drop(configures);
+            }
             if !polled {
                 return None;
             }

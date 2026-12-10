@@ -104,6 +104,16 @@ struct Band {
     framed: bool,
 }
 
+impl Band {
+    /// Whether the band is already as `target` and `mode` want it, with nothing pending.
+    fn settled(&self, target: Option<((i32, i32), i32, bool)>, mode: Mode) -> bool {
+        self.shown == target
+            && self.resizing.is_none()
+            && matches!(self.reroute, Reroute::Idle | Reroute::Dropped)
+            && (self.framed || mode != Mode::Framed)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reroute {
     Idle,
@@ -162,6 +172,16 @@ pub enum Mode {
     Framed,
 }
 
+fn wanted(size: Option<(i32, i32)>, reach: i32, mode: Mode) -> bool {
+    mode != Mode::Hidden && reach > 0 && size.is_some()
+}
+
+/// What [`Band::shown`] should be for a window of `size` whose band is in `mode`.
+fn band_target(size: Option<(i32, i32)>, reach: i32, mode: Mode, framed: bool) -> Option<((i32, i32), i32, bool)> {
+    size.filter(|_| wanted(Some((0, 0)), reach, mode) && !framed && mode != Mode::Framed)
+        .map(|size| (size, reach, mode == Mode::Active))
+}
+
 /// Puts `window`'s band, `reach` logical pixels wide, in `mode`. Video thread only, as
 /// part of the event pump.
 pub fn update(window: Window, mode: Mode, reach: i32) {
@@ -183,8 +203,26 @@ pub fn update(window: Window, mode: Mode, reach: i32) {
         return;
     };
     let size = video::window_size(window).filter(|(w, h)| *w > 0 && *h > 0);
-    let wanted = mode != Mode::Hidden && reach > 0 && size.is_some();
+    let wanted = wanted(size, reach, mode);
 
+    // This runs on every turn that read input, and a present may hold the commit lock
+    // for a whole refresh: it is waited for only when there is something to change.
+    match STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|state| state.bands.get_mut(&(window as usize)))
+    {
+        None if !wanted => return,
+        Some(band)
+            if band.parent == parent as usize
+                && band.xdg_toplevel == xdg_toplevel as usize
+                && band.settled(band_target(size, reach, mode, band.framed), mode) =>
+        {
+            return;
+        }
+        _ => {}
+    }
     // The commit lock before this module's, in the order the present path takes them.
     let _commits = crate::compositor::guard();
     let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,7 +302,7 @@ pub fn update(window: Window, mode: Mode, reach: i32) {
         }
         Reroute::Idle | Reroute::Dropped => {}
     }
-    let target = size.filter(|_| wanted && !band.framed).map(|size| (size, reach, mode == Mode::Active));
+    let target = band_target(size, reach, mode, band.framed);
     if band.shown == target {
         return;
     }
@@ -278,8 +316,33 @@ pub fn update(window: Window, mode: Mode, reach: i32) {
     }
 }
 
+thread_local! {
+    /// The commit lock, from a configure read by [`Polling`] until its end: `None`
+    /// outside one, `Some(None)` in one no configure has come in.
+    static POLLING: std::cell::RefCell<Option<Option<crate::compositor::Guard>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A turn of SDL's event dispatch without the commit lock: a configure takes it, and the
+/// end of the turn lets go, so no present comes between SDL's acknowledgement of a size
+/// and [`sync_geometry`].
+pub struct Polling(());
+
+impl Polling {
+    pub fn begin() -> Self {
+        POLLING.with_borrow_mut(|polling| *polling = Some(None));
+        Self(())
+    }
+}
+
+impl Drop for Polling {
+    fn drop(&mut self) {
+        POLLING.with_borrow_mut(|polling| drop(polling.take()));
+    }
+}
+
 /// Sends every band window's geometry if its size changed. Called from the event pump
-/// right after SDL dispatched its events, still under the commit lock SDL's dispatch held:
+/// right after SDL dispatched its events, under the commit lock the configure took:
 /// SDL acknowledges a new size there, and the geometry must reach the same commit as that
 /// acknowledgement. A commit in between (a present from another thread) gives the
 /// compositor the new size with the old geometry, and it places the window by the old one.
@@ -287,6 +350,21 @@ pub fn sync_geometry() {
     let Some(c) = client() else {
         return;
     };
+    let changed = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|state| {
+            state.bands.iter().any(|(window, band)| {
+                video::window_size(*window as Window)
+                    .is_some_and(|size| size.0 > 0 && size.1 > 0 && band.geometry_set != Some(size))
+            })
+        });
+    if !changed {
+        return;
+    }
+    // Before this module's lock, as in `update`.
+    let _commits = crate::compositor::guard();
     let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = locked.as_mut() else {
         return;
@@ -301,7 +379,7 @@ pub fn sync_geometry() {
         // frames of the old size in between: the compositor then holds the window at its
         // new place with its old surface and can leave stale pixels on screen.
         if set_geometry(c, band) && band.resizing.is_none() {
-            // SAFETY: SDL's live surface, under the commit lock SDL's dispatch held.
+            // SAFETY: SDL's live surface, under the commit lock.
             unsafe {
                 (c.marshal)(band.parent as Proxy, SURFACE_DAMAGE, std::ptr::null(), 1, 0, 0i32, 0i32, i32::MAX, i32::MAX);
                 (c.marshal)(band.parent as Proxy, SURFACE_COMMIT, std::ptr::null(), 1, 0);
@@ -807,6 +885,12 @@ unsafe extern "C" fn configure(data: *mut c_void, toplevel: Proxy, width: i32, h
                     .any(|state| XDG_TOPLEVEL_STATES_TILED.contains(state))
         })
     };
+    let _commits = crate::compositor::guard();
+    POLLING.with_borrow_mut(|polling| {
+        if let Some(held) = polling {
+            held.get_or_insert_with(crate::compositor::guard);
+        }
+    });
     let mut ended = false;
     // The compositor's state, not our own request: SDL's hit test and compositor
     // shortcuts start resizes too.
@@ -850,8 +934,7 @@ fn commit_final_size(toplevel: Proxy) {
             band.geometry = Some(size);
         }
         set_geometry(c, band);
-        // SAFETY: SDL's live surface; this runs inside SDL's event dispatch, under the
-        // commit lock that dispatch holds.
+        // SAFETY: SDL's live surface, under the commit lock `configure` holds.
         unsafe {
             (c.marshal)(band.parent as Proxy, SURFACE_DAMAGE, std::ptr::null(), 1, 0, 0i32, 0i32, i32::MAX, i32::MAX);
             (c.marshal)(band.parent as Proxy, SURFACE_COMMIT, std::ptr::null(), 1, 0);
@@ -888,6 +971,34 @@ pub fn forget(window: Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_band_with_nothing_to_change_is_settled() {
+        let size = Some((800, 600));
+        let mut band = Band {
+            parent: 0,
+            xdg_surface: 0,
+            xdg_toplevel: 0,
+            surface: 0,
+            subsurface: 0,
+            buffer: 0,
+            shown: None,
+            geometry: None,
+            geometry_set: None,
+            resizing: None,
+            reroute: Reroute::Idle,
+            tiled: false,
+            framed: false,
+        };
+        let target = |mode| band_target(size, 10, mode, false);
+        assert!(!band.settled(target(Mode::Active), Mode::Active));
+        band.shown = target(Mode::Active);
+        assert!(band.settled(target(Mode::Active), Mode::Active));
+        // A maximized window's band takes no input; a resize keeps committing.
+        assert!(!band.settled(target(Mode::Inert), Mode::Inert));
+        band.resizing = Some((None, None));
+        assert!(!band.settled(target(Mode::Active), Mode::Active));
+    }
 
     #[test]
     fn the_band_resizes_from_the_edge_it_lies_on_and_leaves_the_content_alone() {
