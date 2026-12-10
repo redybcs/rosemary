@@ -43,8 +43,11 @@ mod sends {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-
-    /// log2 of the entry count.
+    /// log2 of the entry count. A game sends to thousands of distinct
+    /// (class, selector) pairs a frame, and one entry per index means two hot
+    /// pairs on the same index evict each other on every send: at 4096 entries
+    /// the refills were a measurable share of a game's main thread. 32768
+    /// entries is one MiB of table.
     pub(super) const BITS: u32 = 15;
     /// Fibonacci hashing keeps the product's top bits, so the multiplier has
     /// to span all 64: a 32-bit one maps keys less than ~2^21 apart, as

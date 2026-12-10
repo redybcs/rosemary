@@ -552,6 +552,8 @@ pub(crate) unsafe fn turn(receiver: Id, mode: &str) {
 
 unsafe fn turn_in_pool(receiver: Id, mode: &str) {
     register_common_modes();
+    // The last turn sent its events and ran the loop they may have scheduled.
+    crate::screen::resume_relative_pointer();
     // The window system first, and every turn. A window that is never pumped is
     // one the platform has not been told to show: on macOS SDL's Cocoa backend
     // needs its events drained for the window to appear at all, so this is not
@@ -726,6 +728,8 @@ unsafe extern "C" fn next_event(
     mode: Id,
     dequeue: u8,
 ) -> Id {
+    // Back for more, so done with the last event it was handed.
+    crate::screen::resume_relative_pointer();
     let mode = match mode.is_null() {
         true => corefoundation::runloop::DEFAULT_MODE.to_string(),
         // SAFETY: a mode is a string object.
@@ -1199,7 +1203,10 @@ pub(crate) fn enqueue_input(event: Id) {
         return;
     }
     let mut queue = posted_events();
-    if let Some(merged) = queue.back().and_then(|&last| crate::nsevent::coalesced(last as Id, event)) {
+    if let Some(merged) = queue
+        .back()
+        .and_then(|&last| crate::nsevent::coalesced(last as Id, event))
+    {
         objc::arc::release(queue.pop_back().expect("just seen") as Id);
         queue.push_back(objc::arc::retain(merged) as usize);
         return;

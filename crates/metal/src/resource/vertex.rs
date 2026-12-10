@@ -167,15 +167,6 @@ pub(crate) struct IndexedCollection {
     pub assign: fn(Id, Id),
 }
 
-/// A child object which mutates the descriptor that vended it.
-///
-/// The descriptor owns the collection and the collection owns its elements,
-/// but a guest may hold an element - or the collection - longer than the
-/// descriptor: `-colorAttachments` is an object with its own retain count.
-/// The element cannot retain the owner back without making a cycle neither
-/// side can break, so the owner instead *orphans* every element it vended on
-/// the way out, and an orphaned element's setters and getters do nothing
-/// rather than writing through a dangling pointer.
 impl IndexedCollection {
     /// A collection of `count` elements of `owner`, none made yet.
     pub(crate) fn new(
@@ -205,6 +196,15 @@ impl IndexedCollection {
     }
 }
 
+/// A child object which mutates the descriptor that vended it.
+///
+/// The descriptor owns the collection and the collection owns its elements,
+/// but a guest may hold an element - or the collection - longer than the
+/// descriptor: `-colorAttachments` is an object with its own retain count.
+/// The element cannot retain the owner back without making a cycle neither
+/// side can break, so the owner instead *orphans* every element it vended on
+/// the way out, and an orphaned element's setters and getters do nothing
+/// rather than writing through a dangling pointer.
 pub(crate) trait Element {
     fn owner(&mut self) -> &mut Id;
 }
@@ -227,7 +227,11 @@ pub(crate) fn orphan(collection: Id) {
     // SAFETY: a collection of this crate's.
     let collection = unsafe { object::body::<IndexedCollection>(collection) };
     collection.owner = std::ptr::null_mut();
-    for element in collection.elements.iter().filter(|element| !element.is_null()) {
+    for element in collection
+        .elements
+        .iter()
+        .filter(|element| !element.is_null())
+    {
         (collection.orphan)(*element);
     }
 }
