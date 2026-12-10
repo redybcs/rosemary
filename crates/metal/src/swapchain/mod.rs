@@ -408,6 +408,32 @@ struct PresentingGuard<'a> {
     gpu: &'static Gpu,
 }
 
+/// How far [`Swapchain::submit_present`] got.
+enum SubmittedPresent {
+    /// Drawn and submitted: [`QueuePresent::present`] is next.
+    Queue(QueuePresent),
+    /// Nothing to present, with the terminal error if that is why.
+    Ended(Option<vk::Result>),
+}
+
+/// A submitted frame's `vkQueuePresentKHR`.
+#[derive(Clone, Copy)]
+struct QueuePresent {
+    handle: vk::SwapchainKHR,
+    index: u32,
+    semaphore: vk::Semaphore,
+    fence: Option<vk::Fence>,
+}
+
+impl QueuePresent {
+    fn present(&self, gpu: &Gpu) -> Result<bool, vk::Result> {
+        crate::stats::count(crate::stats::Counter::QueuePresentCalls);
+        crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
+            gpu.present(self.handle, self.index, self.semaphore, self.fence)
+        })
+    }
+}
+
 impl Drop for PresentingGuard<'_> {
     fn drop(&mut self) {
         drop(self.held.take());
@@ -4304,7 +4330,20 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         };
         let mut state = entry.state.lock().expect("window swapchain");
         let old_swapchain = state.handle;
-        match state.complete_composite(prepared, Ok(ready)) {
+        let outcome = match state.submit_composite(prepared, Ok(ready)) {
+            Ok(SubmittedPresent::Ended(outcome)) => Ok(outcome),
+            Ok(SubmittedPresent::Queue(queued)) => {
+                // A frame generation layer waits for the display, or for the
+                // device, inside this call. The presentation lock keeps the
+                // swapchain as it is; drawables come back meanwhile.
+                drop(state);
+                let result = queued.present(gpu);
+                state = entry.state.lock().expect("window swapchain");
+                state.end_composite(queued, result)
+            }
+            Err(error) => Err(error),
+        };
+        match outcome {
             Ok(None) => {
                 prepare_failures = 0;
                 #[cfg(test)]
@@ -4678,15 +4717,32 @@ impl Swapchain {
         })
     }
 
+    /// The whole of a composite's presentation, with the state held: the
+    /// worker lets go of it around the driver's part.
+    #[cfg(test)]
     fn complete_composite(
         &mut self,
         ready: PreparedComposite,
         acquired: Result<Option<(u32, bool)>, vk::Result>,
     ) -> Result<Option<vk::Result>, String> {
+        match self.submit_composite(ready, acquired)? {
+            SubmittedPresent::Ended(outcome) => Ok(outcome),
+            SubmittedPresent::Queue(queued) => {
+                let result = queued.present(self.gpu);
+                self.end_composite(queued, result)
+            }
+        }
+    }
+
+    fn submit_composite(
+        &mut self,
+        ready: PreparedComposite,
+        acquired: Result<Option<(u32, bool)>, vk::Result>,
+    ) -> Result<SubmittedPresent, String> {
         let before = self.handle;
         let frame_before = self.frame;
         let direct_slot = ready.prepared.slot;
-        let result = self.finish_present(&ready.frame, ready.source, ready.prepared, acquired);
+        let result = self.submit_present(&ready.frame, ready.source, ready.prepared, acquired);
         if ready.direct
             && self.frame != frame_before
             && let Some(single) = self.direct.as_mut()
@@ -4704,11 +4760,25 @@ impl Swapchain {
             if let Err(error) = self.recover_unsubmitted_acquire() {
                 // Never retry with unresolved WSI synchronization.
                 gpu::trace(format!("window acquire recovery failed: {error}"));
-                return Ok(Some(vk::Result::ERROR_UNKNOWN));
+                return Ok(SubmittedPresent::Ended(Some(vk::Result::ERROR_UNKNOWN)));
             }
-            return Ok(None);
+            return Ok(SubmittedPresent::Ended(None));
         }
-        let failed = result?;
+        let submitted = result?;
+        if matches!(submitted, SubmittedPresent::Ended(None)) && self.handle == before {
+            self.composite_dirty = false;
+            self.composite_dirty_since = None;
+        }
+        Ok(submitted)
+    }
+
+    fn end_composite(
+        &mut self,
+        queued: QueuePresent,
+        result: Result<bool, vk::Result>,
+    ) -> Result<Option<vk::Result>, String> {
+        let before = queued.handle;
+        let failed = self.end_present(queued, result)?;
         // An out-of-date rebuild retained the previous composite snapshot.
         // Clear dirty only when that snapshot reached the new swapchain.
         if failed.is_none() && self.handle == before {
@@ -4801,34 +4871,19 @@ pub(crate) fn wait_copied(timeout: std::time::Duration) -> bool {
     if retire_copied_in(&entries) {
         return true;
     }
-    // Hold a single window's state while using its fences: resize and teardown
-    // can destroy them, but cannot do so while this guard is held. Never hold
-    // the global swapchain-map lock across a Vulkan wait.
-    for entry in &entries {
-        let state = match entry.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => continue,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-        };
-        let fences = state.copying();
-        if fences.is_empty() {
-            continue;
-        }
-        // SAFETY: fences of this device's, each attached to a submission,
-        // and kept alive by the state guard.
-        let waited = unsafe {
-            state
-                .gpu
-                .device
-                .wait_for_fences(&fences, false, timeout.as_nanos() as u64)
-        };
-        drop(state);
+    // Not on the copies' fences: that takes the state, and a caller going
+    // straight from one wait to the next kept it from the threads presenting.
+    let copying = entries.iter().any(|entry| match entry.state.try_lock() {
+        Ok(state) => state.copying(),
+        // In use by whoever is drawing or presenting it.
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Poisoned(error)) => error.into_inner().copying(),
+    });
+    if copying {
+        crate::present::wait_returned(timeout);
         retire_copied_in(&entries);
-        // A wait that failed outright did not wait, and the caller must not
-        // take it as having done so or it spins on a lost device.
-        return matches!(waited, Ok(()) | Err(vk::Result::TIMEOUT));
     }
-    false
+    copying
 }
 
 fn finish_source(source: Option<usize>) {
@@ -5445,18 +5500,14 @@ impl Swapchain {
         retired
     }
 
-    /// The fences of the submitted frames still holding a source.
-    fn copying(&self) -> Vec<vk::Fence> {
-        self.frames
-            .iter()
-            .filter(|frame| {
-                frame.submitted
-                    && (frame.source.is_some()
-                        || frame.backing.is_some()
-                        || !frame.scene_reads.is_empty())
-            })
-            .map(|frame| frame.done)
-            .collect()
+    /// Whether a submitted frame still holds a source.
+    fn copying(&self) -> bool {
+        self.frames.iter().any(|frame| {
+            frame.submitted
+                && (frame.source.is_some()
+                    || frame.backing.is_some()
+                    || !frame.scene_reads.is_empty())
+        })
     }
 
     /// Wait for every frame in flight and rebuild at `extent`.
@@ -5717,27 +5768,28 @@ impl Swapchain {
         })
     }
 
-    /// Finish a prepared frame after the presentation engine returns an image.
-    fn finish_present(
+    /// Draw and submit a prepared frame after the presentation engine returns
+    /// an image, up to queueing it for presentation.
+    fn submit_present(
         &mut self,
         frame: &appkit::view::Frame,
         source: PresentSource,
         prepared: PreparedPresent,
         acquired: Result<Option<(u32, bool)>, vk::Result>,
-    ) -> Result<Option<vk::Result>, String> {
+    ) -> Result<SubmittedPresent, String> {
         // An unsuccessful acquire did not submit this frame. Report its
         // raw Vulkan status to the caller so it can propagate DEVICE_LOST
         // across the logical device and mark SURFACE_LOST window-local.
         let acquired = match acquired {
             Ok(acquired) => acquired,
-            Err(error) => return Ok(Some(error)),
+            Err(error) => return Ok(SubmittedPresent::Ended(Some(error))),
         };
         let Some((index, _suboptimal)) = acquired else {
             // The swapchain was rebuilt underneath the acquisition. The frame
             // the guest drew is gone, which is what a resize costs; the next
             // one lands in the new swapchain.
             self.rebuild(self.requested)?;
-            return Ok(None);
+            return Ok(SubmittedPresent::Ended(None));
         };
         let PreparedPresent {
             slot,
@@ -5949,10 +6001,20 @@ impl Swapchain {
         self.frames[slot].backing = None;
         self.frame = self.frame.wrapping_add(1);
 
-        crate::stats::count(crate::stats::Counter::QueuePresentCalls);
-        let result = crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
-            self.gpu.present(self.handle, index, blitted, present_fence)
-        });
+        Ok(SubmittedPresent::Queue(QueuePresent {
+            handle: self.handle,
+            index,
+            semaphore: blitted,
+            fence: present_fence,
+        }))
+    }
+
+    /// Take the outcome of queueing a submitted frame for presentation.
+    fn end_present(
+        &mut self,
+        queued: QueuePresent,
+        result: Result<bool, vk::Result>,
+    ) -> Result<Option<vk::Result>, String> {
         // The fault-injection test lets real Vulkan finish its queue operation,
         // then replaces its result to exercise the post-acquire error path.
         #[cfg(test)]
@@ -5967,8 +6029,8 @@ impl Swapchain {
         static GAMESCOPE_WSI: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var("ENABLE_GAMESCOPE_WSI").as_deref() == Ok("1")
         });
-        if present_fence.is_some() && present_fence_will_signal(&result, *GAMESCOPE_WSI) {
-            self.presented[index as usize].pending = true;
+        if queued.fence.is_some() && present_fence_will_signal(&result, *GAMESCOPE_WSI) {
+            self.presented[queued.index as usize].pending = true;
         }
         match result {
             Ok(suboptimal) => {
@@ -6217,7 +6279,7 @@ impl Drop for Swapchain {
 
 /// Whether Stud turned a frame generation layer on for this process (MAKO FG or OpenFG,
 /// each enabled by its own variable).
-fn frame_generation_layer() -> bool {
+pub(crate) fn frame_generation_layer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         ["MAKO_ENV", "OPENFG_ENABLE"]

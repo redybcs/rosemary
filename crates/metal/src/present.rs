@@ -102,6 +102,16 @@ struct Presentation {
 /// image which an earlier presentation still consumes.
 const DRAWABLES_IN_FLIGHT: usize = 3;
 
+/// How many drawables a layer's ring has. Two, the fewest Metal allows, under a
+/// frame generation layer: its present waits for every frame already given to
+/// the device, so a third only arrives in time to be dropped for a newer one.
+fn drawables_in_flight() -> usize {
+    match crate::swapchain::frame_generation_layer() {
+        true => 2,
+        false => DRAWABLES_IN_FLIGHT,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SlotState {
     Available,
@@ -228,8 +238,9 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     let at = match current {
         Some(at) => at,
         None => {
-            let mut slots = Vec::with_capacity(DRAWABLES_IN_FLIGHT);
-            for _ in 0..DRAWABLES_IN_FLIGHT {
+            let count = drawables_in_flight();
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
                 let Some(drawable) =
                     make_drawable(gpu, receiver, width, height, pixel_format, format)
                 else {
@@ -490,6 +501,12 @@ pub(crate) fn drawable_is_submitted_for_test(drawable: Id) -> bool {
         .iter()
         .flat_map(|cache| &cache.slots)
         .any(|slot| slot.drawable == drawable as usize && slot.state == SlotState::Submitted)
+}
+
+/// Wait up to `timeout` for a drawable to come back to its ring.
+pub(crate) fn wait_returned(timeout: std::time::Duration) {
+    let cache = CACHE.0.lock().expect("drawable cache");
+    drop(CACHE.1.wait_timeout(cache, timeout).expect("drawable cache"));
 }
 
 /// Return a vended or submitted slot to its layer's ring.
