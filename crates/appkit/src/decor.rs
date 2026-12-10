@@ -177,7 +177,8 @@ pub(crate) struct Facts {
 
 /// The height of chrome above a window's content, in points. A full-size
 /// content window's content reaches up under its titlebar, so only the menu
-/// strip is above it.
+/// strip is above it; under the host's titlebar the content starts above the
+/// SDL window, and this is negative.
 pub(crate) fn inset_for(
     config: Config,
     titled: bool,
@@ -186,7 +187,17 @@ pub(crate) fn inset_for(
     full_size: bool,
 ) -> f64 {
     match titled && !fullscreen {
-        true => chrome_height(config, panel, false, full_size),
+        true => chrome_height(config, panel, false, full_size) - hidden_titlebar_height(config, full_size),
+        false => 0.0,
+    }
+}
+
+/// The rows at the top of a full-size content window's content that are out of sight under
+/// the host's titlebar: what a guest draws there hides under the titlebar on a Mac, and the
+/// host's is outside the SDL window.
+fn hidden_titlebar_height(config: Config, full_size: bool) -> f64 {
+    match config.decorations == Decorations::Server && full_size {
+        true => f64::from(theme().titlebar_height),
         false => 0.0,
     }
 }
@@ -213,6 +224,15 @@ fn strip_menus(config: Config, revealed: bool, full_size: bool) -> bool {
         MenuPlacement::Strip => true,
         MenuPlacement::Titlebar => full_size,
         MenuPlacement::Hidden => false,
+    }
+}
+
+/// The height of the titlebar over the top of a full-size content window's content, whoever
+/// draws it.
+pub(crate) fn covering_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
+    match titled && !fullscreen {
+        true => overlaid_titlebar_height(config, titled, fullscreen) + hidden_titlebar_height(config, true),
+        false => 0.0,
     }
 }
 
@@ -2379,6 +2399,14 @@ mod tests {
         assert_eq!(overlaid_titlebar_height(client, true, false), titlebar);
         let server = Config::parse(Some("server"), Some("titlebar"));
         assert_eq!(overlaid_titlebar_height(server, true, false), 0.0);
+        // The host's titlebar stands over the same rows, which then start above the window.
+        assert_eq!(covering_titlebar_height(server, true, false), titlebar);
+        assert_eq!(covering_titlebar_height(client, true, false), titlebar);
+        assert_eq!(covering_titlebar_height(server, true, true), 0.0, "full screen");
+        let server_bare = Config::parse(Some("server"), Some("none"));
+        assert_eq!(inset_for(server_bare, true, false, false, true), -titlebar);
+        assert_eq!(inset_for(server_bare, true, false, true, true), 0.0, "full screen");
+        assert_eq!(inset_for(server_bare, true, false, false, false), 0.0);
     }
 
     /// The reveal slides in and out over `REVEAL_SECONDS`, may turn back
