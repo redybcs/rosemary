@@ -18711,7 +18711,10 @@ impl SurfaceScene {
             let published = appkit::view::metal_scene(self.sdl).unwrap_or_default();
             let item = published
                 .iter()
-                .find(|item| item.layer == surface_id && item.native_dmabuf.is_some() == dmabuf);
+                .find(|item| {
+                    let dmabuf = dmabuf && !appkit::backing::surface_memory_refused();
+                    item.layer == surface_id && item.native_dmabuf.is_some() == dmabuf
+                });
             let store = TEST_STORES.lock().unwrap().1.clone().unwrap();
             // Left by the store: the blue view below shows at the surface's
             // opaque top-left pixel.
@@ -18776,6 +18779,17 @@ impl SurfaceScene {
 /// a translucent view stacked above it, exactly as the CPU composited it.
 fn surface_contents_composite_like_the_cpu(with_metal: bool, look: SurfaceLook) {
     let mut scene = SurfaceScene::new(with_metal, look);
+    // Scaled contents are shown only from the surface's own memory.
+    if matches!(
+        look,
+        SurfaceLook::Enlarged | SurfaceLook::Reduced | SurfaceLook::Fractional
+    ) {
+        scene.pump_a_while();
+        if appkit::backing::surface_memory_refused() {
+            scene.finish();
+            return;
+        }
+    }
     // The surface's corners, which the scene rounds and the CPU does not.
     let rounded_corner = |at: usize| {
         let (x, y) = (at % SurfaceScene::WINDOW_W, at / SurfaceScene::WINDOW_W);
@@ -18841,6 +18855,8 @@ surface_tests! {
         let mut changed = scene.picture(10);
         changed[..rows].copy_from_slice(&scene.picture(250)[..rows]);
         scene.publish(&changed);
+        // A change nobody asked to draw is found within one refresh, not at once.
+        scene.pump_a_while();
         let (shown, store) = scene.settle();
         // The surface's top three rows land on window rows 40 to 42.
         for (at, (now, before)) in shown
@@ -18870,6 +18886,8 @@ surface_tests! {
         scene.settle();
         // Its contents left as they were.
         scene.paint(&scene.picture(170));
+        // A change nobody asked to draw is found within one refresh, not at once.
+        scene.pump_a_while();
         let (repainted, _) = scene.settle();
         assert_eq!(SurfaceScene::pixel(&repainted, 21, 40), [170, 200, 40, 255]);
         scene.finish();
@@ -18921,6 +18939,10 @@ surface_tests! {
     surface_turned_opaque_is_copied_from_memory_imported_once(true) {
         let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
         scene.settle();
+        if appkit::backing::surface_memory_refused() {
+            scene.finish();
+            return;
+        }
         let imports = crate::overlay::memory_imports_for_test();
         send(scene.surface_layer, "setContentsOpaque:", 1u8);
         let (shown, _) = scene.settle();

@@ -284,8 +284,19 @@ fn release_gone(buffers: &mut Vec<SurfaceBuffer>) {
 }
 
 /// An IOSurface's memory as a buffer the GPU copies from, its bytes laid out
-/// as `surface` says.
+/// as `surface` says. A device which cannot have it is not asked again: its
+/// answer is the same for every surface, and a toolkit makes many.
 pub(crate) fn surface_buffer(
+    gpu: &'static Gpu,
+    surface: &Arc<iosurface::GpuMemory>,
+) -> Result<vk::Buffer, ImportMakeError> {
+    import_surface(gpu, surface).map_err(|error| {
+        appkit::backing::refuse_surface_memory();
+        ImportMakeError::unsupported(error.reason)
+    })
+}
+
+fn import_surface(
     gpu: &'static Gpu,
     surface: &Arc<iosurface::GpuMemory>,
 ) -> Result<vk::Buffer, ImportMakeError> {
@@ -297,13 +308,6 @@ pub(crate) fn surface_buffer(
     }
     let mut buffers = SURFACE_BUFFERS.lock().expect("surface buffers");
     release_gone(&mut buffers);
-    // Not the injected refusal above: a real one speaks for the device.
-    let refused = |error: ImportMakeError| {
-        if error.kind == ImportFailureKind::UnsupportedProducer {
-            appkit::backing::refuse_surface_memory();
-        }
-        error
-    };
     if let Some(found) = buffers.iter().find(|entry| {
         std::ptr::eq(entry.gpu, gpu) && std::ptr::eq(entry.memory_of.as_ptr(), Arc::as_ptr(surface))
     }) {
@@ -312,8 +316,7 @@ pub(crate) fn surface_buffer(
     let support = gpu
         .dmabuf
         .as_ref()
-        .ok_or_else(|| ImportMakeError::unsupported("the device cannot import dma-bufs"))
-        .map_err(refused)?;
+        .ok_or_else(|| ImportMakeError::unsupported("the device cannot import dma-bufs"))?;
     let size = surface.offset + surface.bytes_per_row * u64::from(surface.height);
     let mut external = vk::ExternalMemoryBufferCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -331,8 +334,11 @@ pub(crate) fn surface_buffer(
     });
     // SAFETY: the buffer was just created by this device.
     let requirements = unsafe { device.get_buffer_memory_requirements(*buffer) };
-    let memory = import_memory(gpu, support, surface.dma_buf.as_fd(), requirements, None)
-        .map_err(refused)?;
+    let memory = import_memory(gpu, support, surface.dma_buf.as_fd(), requirements, None,
+        // The CPU writes it again and again: through any other memory the device
+        // may go on reading what it cached of the first picture.
+        vk::MemoryPropertyFlags::HOST_COHERENT,
+    )?;
     // SAFETY: a fresh, unbound buffer and memory from this device.
     unsafe { device.bind_buffer_memory(*buffer, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindBufferMemory for a dma-buf", error))?;
@@ -354,6 +360,7 @@ fn import_memory(
     fd: BorrowedFd<'_>,
     requirements: vk::MemoryRequirements,
     dedicated_to: Option<vk::Image>,
+    wanted: vk::MemoryPropertyFlags,
 ) -> Result<gpu::Guard<vk::DeviceMemory, impl FnOnce(vk::DeviceMemory) + use<>>, ImportMakeError> {
     // The import takes a descriptor of its own, which it owns on success.
     let fd = fd
@@ -370,11 +377,9 @@ fn import_memory(
     }
     .map_err(|error| vk_import_error("vkGetMemoryFdPropertiesKHR", error))?;
     let types = requirements.memory_type_bits & accepted.memory_type_bits;
-    if types == 0 {
-        return Err(ImportMakeError::unsupported(
-            "no memory type both the dma-buf and what it backs allow",
-        ));
-    }
+    let memory_type = gpu.memory_type(types, wanted).ok_or_else(|| {
+        ImportMakeError::unsupported("no memory type both the dma-buf and what it backs allow")
+    })?;
     let mut import = vk::ImportMemoryFdInfoKHR::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
         .fd(fd.as_raw_fd());
@@ -382,7 +387,7 @@ fn import_memory(
         dedicated_to.map(|image| vk::MemoryDedicatedAllocateInfo::default().image(image));
     let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
-        .memory_type_index(types.trailing_zeros())
+        .memory_type_index(memory_type)
         .push_next(&mut import);
     if let Some(dedicated) = dedicated.as_mut() {
         allocate = allocate.push_next(dedicated);
@@ -575,7 +580,7 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
     });
     // SAFETY: the image was just created by this device.
     let requirements = unsafe { device.get_image_memory_requirements(*image) };
-    let memory = import_memory(gpu, support, first.fd.as_fd(), requirements, Some(*image))?;
+    let memory = import_memory(gpu, support, first.fd.as_fd(), requirements, Some(*image), vk::MemoryPropertyFlags::empty())?;
     // SAFETY: fresh, unbound image and memory from this device.
     unsafe { device.bind_image_memory(*image, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindImageMemory for a dma-buf", error))?;

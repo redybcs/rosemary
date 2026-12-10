@@ -1094,13 +1094,17 @@ pub fn refuse_surface_memory() {
     SURFACE_MEMORY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn surface_memory_refused() -> bool {
+    SURFACE_MEMORY_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `surface`'s memory as a dma-buf the GPU copies its pixels out of, its
 /// alpha ignored when `opaque`.
 pub(crate) fn surface_dmabuf(
     surface: corefoundation::base::CFTypeRef,
     opaque: bool,
 ) -> Option<std::sync::Arc<Dmabuf>> {
-    if SURFACE_MEMORY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+    if surface_memory_refused() {
         return None;
     }
     let dmabufs = iosurface::gpu_picture(surface, |memory| {
