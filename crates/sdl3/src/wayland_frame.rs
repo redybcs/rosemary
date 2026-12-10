@@ -99,6 +99,9 @@ struct Band {
     reroute: Reroute,
     /// The compositor tiles the window against at least one edge.
     tiled: bool,
+    /// [`Mode::Framed`]: the window geometry is the frame's (libdecor sets its own), never
+    /// set here.
+    framed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,6 +157,9 @@ pub enum Mode {
     Inert,
     /// Resizes the window from its edges.
     Active,
+    /// No band: the desktop frames and resizes the window. Its resizes are still followed,
+    /// so the last frame is stretched through them as with a band.
+    Framed,
 }
 
 /// Puts `window`'s band, `reach` logical pixels wide, in `mode`. Video thread only, as
@@ -215,6 +221,7 @@ pub fn update(window: Window, mode: Mode, reach: i32) {
         slot.insert(band);
     }
     let band = state.bands.get_mut(&(window as usize)).expect("band inserted");
+    band.framed |= mode == Mode::Framed;
     if size.is_some() {
         band.geometry = size;
     }
@@ -257,7 +264,7 @@ pub fn update(window: Window, mode: Mode, reach: i32) {
         }
         Reroute::Idle | Reroute::Dropped => {}
     }
-    let target = size.filter(|_| wanted).map(|size| (size, reach, mode == Mode::Active));
+    let target = size.filter(|_| wanted && !band.framed).map(|size| (size, reach, mode == Mode::Active));
     if band.shown == target {
         return;
     }
@@ -309,19 +316,21 @@ fn set_geometry(c: &Client, band: &mut Band) -> bool {
     let Some((width, height)) = band.geometry.filter(|size| band.geometry_set != Some(*size)) else {
         return false;
     };
-    // SAFETY: SDL's live xdg_surface.
-    unsafe {
-        (c.marshal)(
-            band.xdg_surface as Proxy,
-            XDG_SURFACE_SET_WINDOW_GEOMETRY,
-            std::ptr::null(),
-            1,
-            0,
-            0i32,
-            0i32,
-            width,
-            height,
-        );
+    if !band.framed {
+        // SAFETY: SDL's live xdg_surface.
+        unsafe {
+            (c.marshal)(
+                band.xdg_surface as Proxy,
+                XDG_SURFACE_SET_WINDOW_GEOMETRY,
+                std::ptr::null(),
+                1,
+                0,
+                0i32,
+                0i32,
+                width,
+                height,
+            );
+        }
     }
     band.geometry_set = band.geometry;
     true
@@ -569,6 +578,7 @@ unsafe fn create(c: &Client, rt: &Runtime, parent: Proxy, xdg_surface: Proxy, xd
             resizing: None,
             reroute: Reroute::Idle,
             tiled: false,
+            framed: false,
         })
     }
 }

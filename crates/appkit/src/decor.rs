@@ -800,13 +800,9 @@ pub(crate) fn pump() {
             let sdl = facts.sdl as sdl3::Window;
             let maximized = sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0;
             use sdl3::wayland_frame::Mode;
-            let mode = match config.decorations == Decorations::Client
-                && facts.titled
-                && facts.resizable
-                && facts.shown
-                && !facts.fullscreen
-            {
+            let mode = match facts.titled && facts.resizable && facts.shown && !facts.fullscreen {
                 false => Mode::Hidden,
+                true if config.decorations == Decorations::Server => Mode::Framed,
                 true if maximized || sdl3::wayland_frame::tiled(sdl) => Mode::Inert,
                 true => Mode::Active,
             };
