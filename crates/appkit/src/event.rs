@@ -53,7 +53,14 @@ fn hold_same_batch_release(
     event: sdl3::video::Event,
     pressed: &mut Vec<(u32, u32)>,
 ) -> Option<sdl3::video::Event> {
-    let sdl3::video::Event::Key { window, scancode, down, repeat, .. } = event else {
+    let sdl3::video::Event::Key {
+        window,
+        scancode,
+        down,
+        repeat,
+        ..
+    } = event
+    else {
         return Some(event);
     };
     let mut held = HELD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -63,7 +70,10 @@ fn hold_same_batch_release(
         .any(|e| matches!(e, sdl3::video::Event::Key { window: w, scancode: s, .. } if (*w, *s) == (window, scancode)));
     if key_held || (!down && pressed.contains(&(window, scancode))) {
         if tracing() && !key_held {
-            eprintln!("rosemary: input: {:.1}ms key {scancode} released in the batch that pressed it; held for a frame", trace_ms());
+            eprintln!(
+                "rosemary: input: {:.1}ms key {scancode} released in the batch that pressed it; held for a frame",
+                trace_ms()
+            );
         }
         held.push(event);
         FRAME_SINCE_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1099,7 +1109,10 @@ pub(crate) fn key_withheld(event: &sdl3::video::Event) {
         return;
     };
     if tracing() {
-        eprintln!("rosemary: input: {:.1}ms withheld key scancode {scancode} down {down}", trace_ms());
+        eprintln!(
+            "rosemary: input: {:.1}ms withheld key scancode {scancode} down {down}",
+            trace_ms()
+        );
     }
     if matches!(
         crate::keymap::edit_chord_step(scancode, modifiers, down),
@@ -1637,9 +1650,14 @@ pub fn route(window: Id, event: Id) {
         // SAFETY: a live object this runtime allocated.
         let class = unsafe { objc::object::class_of(responder) };
         let key = match kind {
-            kind::KEY_DOWN | kind::KEY_UP | kind::FLAGS_CHANGED => nsevent::fields_of(event).map_or_else(String::new, |f| {
-                format!(", key {:#04x}{}", f.key_code, if f.repeat { " repeat" } else { "" })
-            }),
+            kind::KEY_DOWN | kind::KEY_UP | kind::FLAGS_CHANGED => nsevent::fields_of(event)
+                .map_or_else(String::new, |f| {
+                    format!(
+                        ", key {:#04x}{}",
+                        f.key_code,
+                        if f.repeat { " repeat" } else { "" }
+                    )
+                }),
             _ => String::new(),
         };
         eprintln!(
@@ -2070,7 +2088,11 @@ pub(crate) fn tracing() -> bool {
 /// whatever buffers the program's own log.
 pub(crate) fn trace_ms() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0
 }
 
 fn post(id: u32, name: &str) {
@@ -2902,7 +2924,14 @@ mod held_key_tests {
     use sdl3::video::Event;
 
     fn key(scancode: u32, down: bool) -> Event {
-        Event::Key { window: 1, scancode, key: 0, modifiers: 0, down, repeat: false }
+        Event::Key {
+            window: 1,
+            scancode,
+            key: 0,
+            modifiers: 0,
+            down,
+            repeat: false,
+        }
     }
 
     #[test]

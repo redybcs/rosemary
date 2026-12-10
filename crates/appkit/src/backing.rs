@@ -2615,7 +2615,11 @@ pub(crate) fn live_metal_occlusion(
                 })
                 .filter(|rect| !rect.is_empty())
                 .collect();
-            covered.extend(chrome.map(|chrome| chrome.intersection(&metal)).filter(|rect| !rect.is_empty()));
+            covered.extend(
+                chrome
+                    .map(|chrome| chrome.intersection(&metal))
+                    .filter(|rect| !rect.is_empty()),
+            );
             (layer.layer, covered)
         })
         .collect()
