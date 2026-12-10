@@ -32,7 +32,11 @@ pub(super) unsafe extern "C" fn dispatch_threads(
 /// `receiver` is an encoder of this crate's.
 unsafe fn dispatch(receiver: Id, extent: MtlSize, per_group: MtlSize, grid: Grid) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| record_dispatch(encoder, extent, per_group, grid));
+}
+
+fn record_dispatch(encoder: &mut Encoder, extent: MtlSize, per_group: MtlSize, grid: Grid) {
     if encoder.kind != Kind::Compute || encoder.compute_pipeline.is_null() {
         return;
     }
@@ -111,10 +115,11 @@ unsafe fn dispatch(receiver: Id, extent: MtlSize, per_group: MtlSize, grid: Grid
 /// inside a Vulkan render pass, where this runtime records none.
 pub(super) unsafe extern "C" fn memory_barrier(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
-        encoder.ordered.set(Ordered::DispatchesOwed);
-    }
+    unsafe { EncoderHandle::of(receiver) }.call(|encoder| {
+        if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
+            encoder.ordered.set(Ordered::DispatchesOwed);
+        }
+    });
 }
 
 impl Encoder {
