@@ -41,6 +41,15 @@ impl State {
     }
 }
 
+/// The namespace this process's pids belong to, where the host has them: two
+/// processes in different ones cannot name each other.
+pub fn namespace() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return Some(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata("/proc/self/ns/pid").ok()?));
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// One process's record: what `kinfo_proc` is built from.
 #[derive(Clone, Debug, Default)]
 pub struct Process {
