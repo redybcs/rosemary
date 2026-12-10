@@ -11,7 +11,8 @@
 , libglvnd
 , vulkan-loader
 , openal
-, wpewebkit
+  # Not in nixpkgs yet (NixOS/nixpkgs#449108); picked up once it is, or from an overlay.
+, wpewebkit ? null
 , libxkbcommon
 , ffmpeg
 , wayland
@@ -30,12 +31,12 @@ let
       libglvnd
       vulkan-loader
       openal
-      wpewebkit
       libxkbcommon
       wayland
       # libavcodec and libavutil, opened by soname for video.
       ffmpeg
-    ];
+    ]
+    ++ lib.optional (stdenv.hostPlatform.isLinux && wpewebkit != null) wpewebkit;
 
   # WPE WebKit's media pipelines. GStreamer looks for plugins only in its own
   # store path (core elements) unless told otherwise, and the web process

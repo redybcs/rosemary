@@ -116,14 +116,14 @@
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.libglvnd
               pkgs.vulkan-loader
-              # webkit: loaded with dlopen, so it has to be on the library path.
-              pkgs.wpewebkit
               # webkit: the compositor WPE WebKit's views are shown in.
               pkgs.libxkbcommon
               # NSStatusItem: SDL's tray dlopens an AppIndicator and GTK 3.
               pkgs.libayatana-appindicator
               pkgs.gtk3
-            ];
+            ]
+            # webkit: loaded with dlopen, so it has to be on the library path.
+            ++ lib.optional (pkgs ? wpewebkit) pkgs.wpewebkit;
         in {
           default = pkgs.mkShell {
             packages = [
