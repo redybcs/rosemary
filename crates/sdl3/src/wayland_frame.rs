@@ -840,7 +840,7 @@ struct WlArray {
 /// that state to itself. libwayland has no call to replace a proxy's listener, so the
 /// implementation slot of `struct wl_object` is swapped - only after checking that it
 /// holds exactly what `wl_proxy_get_listener` reports, and every event still reaches SDL.
-unsafe fn watch_configure(c: &Client, xdg_toplevel: Proxy) {
+pub(crate) unsafe fn watch_configure(c: &Client, xdg_toplevel: Proxy) {
     // SAFETY: a live proxy; `wl_object` is { interface, implementation, id }, so the
     // listener sits one pointer in, which the comparison below confirms before any write.
     unsafe {
@@ -916,6 +916,7 @@ unsafe extern "C" fn configure(data: *mut c_void, toplevel: Proxy, width: i32, h
     if ended {
         commit_final_size(toplevel);
     }
+    crate::wayland_present::configured(toplevel as usize);
 }
 
 /// Commits SDL's surface at the size a resize ended at, as soon as SDL has taken it. The

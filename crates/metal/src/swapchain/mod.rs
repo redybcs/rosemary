@@ -429,9 +429,14 @@ struct QueuePresent {
 impl QueuePresent {
     fn present(&self, gpu: &Gpu) -> Result<bool, vk::Result> {
         crate::stats::count(crate::stats::Counter::QueuePresentCalls);
-        crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
+        let presented = crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
             gpu.present(self.handle, self.window as sdl3::Window, self.index, self.semaphore, self.fence)
-        })
+        });
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if presented.is_ok() {
+            sdl3::wayland_present::presented(self.window as sdl3::Window);
+        }
+        presented
     }
 }
 

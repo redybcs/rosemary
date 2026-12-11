@@ -232,7 +232,15 @@ struct Present {
     applied: Option<((i32, i32), (i32, i32))>,
     /// The Vulkan surface made on it, which owns it.
     vulkan: u64,
+    /// SDL's `xdg_toplevel`, whose configures commit the parent.
+    toplevel: usize,
+    /// Whether a frame has been presented. The parent gets its placeholder only then,
+    /// so the window is not mapped empty and seen through before the first frame.
+    framed: bool,
 }
+
+/// Presents that have not shown their first frame, so [`presented`] costs nothing after.
+static UNFRAMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Default)]
 struct State {
@@ -332,9 +340,16 @@ pub(crate) fn create(window: Window) -> Option<(*mut c_void, *mut c_void)> {
             parent_buffer: 0,
             applied: None,
             vulkan: 0,
+            toplevel: video::wayland_xdg(window).map_or(0, |(_, toplevel)| toplevel as usize),
+            framed: false,
         }
     };
+    if present.toplevel != 0 {
+        // SAFETY: SDL's live toplevel; the watch forwards every event to SDL.
+        unsafe { crate::wayland_frame::watch_configure(c, present.toplevel as Proxy) };
+    }
     drop(_commits);
+    UNFRAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let made = (display, present.surface as *mut c_void);
     STATE
         .lock()
@@ -398,6 +413,48 @@ pub fn owns(window: Window) -> bool {
 
 /// Keeps every present surface's size, and its parent's buffer, in step with its window.
 /// Called from the event pump, on the video thread.
+/// A frame was presented to `window`: from now on its parent carries the placeholder
+/// that maps the window. Called from the presenting thread; the next service does it.
+pub fn presented(window: Window) {
+    if UNFRAMED.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(present) = locked.as_mut().and_then(|state| state.presents.get_mut(&(window as usize)))
+        && !present.framed
+    {
+        present.framed = true;
+        UNFRAMED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// SDL acknowledged a configure of `toplevel`. SDL applies a new size only in the frame
+/// callback that follows a commit of its surface, and with frames presented elsewhere
+/// nothing else commits it: without this, a window un-maximized by the desktop kept its
+/// maximized size. The caller holds the commit lock.
+pub(crate) fn configured(toplevel: usize) {
+    let Some(c) = client() else {
+        return;
+    };
+    let parents: Vec<usize> = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|state| {
+            state
+                .presents
+                .values()
+                .filter(|present| present.toplevel == toplevel && present.parent_buffer != 0)
+                .map(|present| present.parent)
+                .collect()
+        })
+        .unwrap_or_default();
+    for parent in parents {
+        // SAFETY: SDL's live surface, which already holds this module's placeholder.
+        unsafe { (c.marshal)(parent as Proxy, SURFACE_COMMIT, std::ptr::null(), 1, 0) };
+    }
+}
+
 pub fn service() {
     if !video::is_video_thread() {
         return;
@@ -432,6 +489,9 @@ fn service_window(window: Window) {
         let Some(present) = state.presents.get_mut(&(window as usize)) else {
             return;
         };
+        if !present.framed {
+            return;
+        }
         if !shown {
             present.applied = None;
             return;
@@ -534,6 +594,9 @@ unsafe fn transparent_buffer(rt: &Runtime, size: (i32, i32)) -> Option<Proxy> {
 }
 
 fn destroy(present: Present) {
+    if !present.framed {
+        UNFRAMED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let Some(c) = client() else {
         return;
     };
