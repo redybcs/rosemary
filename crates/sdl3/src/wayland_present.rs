@@ -421,7 +421,7 @@ fn service_window(window: Window) {
     // or was taken away by hiding it, is a protocol error.
     let shown = video::window_flags(window) & video::flags::HIDDEN == 0;
     let sizes = video::window_size(window).zip(video::window_size_in_pixels(window));
-    let (rt, viewport, parent, display, old_buffer, logical, pixels) = {
+    let (rt, viewport, child, parent, display, old_buffer, logical, pixels) = {
         let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = locked.as_mut() else {
             return;
@@ -443,7 +443,7 @@ fn service_window(window: Window) {
         if !valid || present.applied == Some((logical, pixels)) {
             return;
         }
-        (rt, present.viewport, present.parent, present.display, present.parent_buffer, logical, pixels)
+        (rt, present.viewport, present.surface, present.parent, present.display, present.parent_buffer, logical, pixels)
     };
     // SAFETY: requests on this module's live proxies.
     let Some(buffer) = (unsafe { transparent_buffer(&rt, pixels) }) else {
@@ -453,8 +453,12 @@ fn service_window(window: Window) {
         let _commits = crate::compositor::guard();
         // SAFETY: requests on this module's live proxies and SDL's live surface.
         unsafe {
-            // Takes effect with the child's next commit, which its next present makes.
+            // Committed at once, not left to the child's next present: while the desktop
+            // resizes the window nothing is presented, and the child would hold the
+            // window at its old size, which the desktop then puts it back to. The last
+            // frame is stretched to the new size meanwhile.
             (c.marshal)(viewport as Proxy, VIEWPORT_SET_DESTINATION, std::ptr::null(), 1, 0, logical.0, logical.1);
+            (c.marshal)(child as Proxy, SURFACE_COMMIT, std::ptr::null(), 1, 0);
             (c.marshal)(parent as Proxy, SURFACE_ATTACH, std::ptr::null(), 1, 0, buffer, 0i32, 0i32);
             (c.marshal)(
                 parent as Proxy,
