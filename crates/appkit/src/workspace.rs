@@ -117,20 +117,35 @@ unsafe extern "C" fn open_url(_receiver: Id, _sel: Sel, url: Id) -> u8 {
     u8::from(sdl3::open_url(&target))
 }
 
-unsafe extern "C" fn open_file(_receiver: Id, _sel: Sel, path: Id) -> u8 {
+/// A guest path from an `NSString`, if there is one.
+fn guest_path(path: Id) -> Option<String> {
     if path.is_null() {
-        return 0;
+        return None;
     }
     // SAFETY: an `NSString`.
     let bytes = unsafe { foundation::string::bytes(path) };
-    let Ok(guest) = std::str::from_utf8(&bytes) else {
-        return 0;
-    };
+    String::from_utf8(bytes).ok().filter(|path| !path.is_empty())
+}
+
+unsafe extern "C" fn open_file(_receiver: Id, _sel: Sel, path: Id) -> u8 {
+    guest_path(path).is_some_and(|guest| open_guest_path(&guest)).into()
+}
+
+/// `-[NSWorkspace selectFile:inFileViewerRootedAtPath:]`: the desktop's file manager
+/// opens the file's folder, or the root when no file is given.
+unsafe extern "C" fn select_file(_receiver: Id, _sel: Sel, path: Id, root: Id) -> u8 {
+    let folder = guest_path(path)
+        .map(|file| std::path::Path::new(&file).parent().map_or(file.clone(), |p| p.to_string_lossy().into_owned()))
+        .or_else(|| guest_path(root));
+    folder.is_some_and(|folder| open_guest_path(&folder)).into()
+}
+
+fn open_guest_path(guest: &str) -> bool {
     let host = prefix::ns::host_path(guest);
     let url = corefoundation::url::new_file_url(&host.to_string_lossy(), host.is_dir());
     let text = unsafe { corefoundation::url::as_url(url) }.map(|u| u.text.clone());
     unsafe { corefoundation::api::CFRelease(url) };
-    text.is_some_and(|text| sdl3::open_url(&text)).into()
+    text.is_some_and(|text| sdl3::open_url(&text))
 }
 
 unsafe extern "C" fn open_file_with(receiver: Id, sel: Sel, path: Id, _application: Id) -> u8 {
@@ -746,6 +761,7 @@ pub(crate) fn install() {
         "accessibilityDisplayShouldInvertColors" => display_option_off, c"c16@0:8";
         "openFile:" => open_file, c"c24@0:8@16";
         "openFile:withApplication:" => open_file_with, c"c32@0:8@16@24";
+        "selectFile:inFileViewerRootedAtPath:" => select_file, c"c32@0:8@16@24";
         "notificationCenter" => notification_center, c"@16@0:8";
         "frontmostApplication" => frontmost_application, c"@16@0:8";
         "runningApplications" => workspace_running_applications, c"@16@0:8";
@@ -825,6 +841,7 @@ mod tests {
         crate::bootstrap();
         let class = objc::class::lookup(c"NSWorkspace").unwrap();
         assert!(class.method(objc::sel::get("openURL:")).is_some());
+        assert!(class.method(objc::sel::get("selectFile:inFileViewerRootedAtPath:")).is_some());
 
         let web = corefoundation::url::new("https://example.com/a?b=c");
         let contents = unsafe { corefoundation::url::as_url(web) }.unwrap();
