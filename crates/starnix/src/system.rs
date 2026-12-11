@@ -40,8 +40,24 @@ pub fn page_size() -> u64 {
     (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
 }
 
+/// How long a memory reading is reused: programs poll it every frame, and each
+/// fresh one reads and parses a file such as `/proc/meminfo`.
+const MEMORY_READING_LIFETIME: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub fn memory() -> Memory {
-    sys::memory()
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Memory)>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((taken, memory)) = *last
+        && taken.elapsed() < MEMORY_READING_LIFETIME
+    {
+        return memory;
+    }
+    let memory = sys::memory();
+    *last = Some((std::time::Instant::now(), memory));
+    memory
 }
 
 pub fn cpu_ticks() -> CpuTicks {

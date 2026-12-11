@@ -218,6 +218,9 @@ pub unsafe extern "C" fn wake(operation: u32, addr: *mut c_void, _wake_value: u6
     let count = if all { WakeCount::All } else { WakeCount::One };
     // SAFETY: validated above and guaranteed readable by the caller.
     let word = unsafe { AtomicU32::from_ptr(addr.cast()) };
+    if !wait_word::may_have_waiters(word, scope) {
+        return fail(operation, libc::ENOENT);
+    }
     match unsafe { wait_word::wake_u32(word, count, scope) } {
         Ok(0) => fail(operation, libc::ENOENT),
         Ok(_) => 0,
