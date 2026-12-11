@@ -394,21 +394,22 @@ fn set_geometry(c: &Client, band: &mut Band) -> bool {
     let Some((width, height)) = band.geometry.filter(|size| band.geometry_set != Some(*size)) else {
         return false;
     };
-    if !band.framed {
-        // SAFETY: SDL's live xdg_surface.
-        unsafe {
-            (c.marshal)(
-                band.xdg_surface as Proxy,
-                XDG_SURFACE_SET_WINDOW_GEOMETRY,
-                std::ptr::null(),
-                1,
-                0,
-                0i32,
-                0i32,
-                width,
-                height,
-            );
-        }
+    // Also under the desktop's own title bar: without a geometry the desktop measures every
+    // surface of the window, the presentation one included, and only when SDL's surface
+    // changes size - an un-maximize measured it before it shrank and kept the maximized size.
+    // SAFETY: SDL's live xdg_surface.
+    unsafe {
+        (c.marshal)(
+            band.xdg_surface as Proxy,
+            XDG_SURFACE_SET_WINDOW_GEOMETRY,
+            std::ptr::null(),
+            1,
+            0,
+            0i32,
+            0i32,
+            width,
+            height,
+        );
     }
     band.geometry_set = band.geometry;
     true
