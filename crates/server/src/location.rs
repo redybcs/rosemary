@@ -71,7 +71,12 @@ pub fn directory_for(domain: Option<&Path>) -> PathBuf {
         Some(meta) => format!("server-{:x}-{:x}", meta.dev(), meta.ino()),
         None => "server-host".to_string(),
     };
-    runtime_directory().join(leaf)
+    // Sandboxes can share a runtime directory, but a server only knows the
+    // pids of its own namespace.
+    runtime_directory().join(match starnix::process::namespace() {
+        Some(namespace) => format!("{leaf}-{namespace:x}"),
+        None => leaf,
+    })
 }
 
 pub fn socket_in(directory: &Path) -> PathBuf {
