@@ -1720,8 +1720,16 @@ mod remembered {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct Saved {
         pub mode: Mode,
-        pub width: i32,
-        pub height: i32,
+        /// The normal (not maximized) size; unknown for a window never seen normal.
+        pub size: Option<(i32, i32)>,
+    }
+
+    /// A size that covers the display's usable width or height is the desktop's
+    /// maximized size, not a normal one: remembered as normal, every un-maximize
+    /// (where the desktop lets the window choose) came back maximized-sized.
+    fn normal_size(size: (i32, i32)) -> Option<(i32, i32)> {
+        let usable = sdl3::video::display_usable_bounds(sdl3::video::primary_display()).filter(|u| u.w > 0 && u.h > 0);
+        (size.0 > 0 && size.1 > 0 && usable.is_none_or(|u| size.0 < u.w && size.1 < u.h)).then_some(size)
     }
 
     /// The window being remembered, once one has been made.
@@ -1744,9 +1752,9 @@ mod remembered {
             "fullscreen" => Mode::Fullscreen,
             _ => return None,
         };
-        let width = words.next()?.parse().ok().filter(|w: &i32| *w > 0)?;
-        let height = words.next()?.parse().ok().filter(|h: &i32| *h > 0)?;
-        Some(Saved { mode, width, height })
+        let width = words.next().and_then(|w| w.parse().ok());
+        let height = words.next().and_then(|h| h.parse().ok());
+        Some(Saved { mode, size: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0) })
     }
 
     /// What the file says, read once.
@@ -1754,7 +1762,10 @@ mod remembered {
         let path = path()?;
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         if current.is_none() {
-            *current = std::fs::read_to_string(path).ok().as_deref().and_then(parse);
+            *current = std::fs::read_to_string(path).ok().as_deref().and_then(parse).map(|saved| Saved {
+                size: saved.size.and_then(normal_size),
+                ..saved
+            });
         }
         *current
     }
@@ -1766,15 +1777,16 @@ mod remembered {
             return;
         };
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        let (width, height) = match (mode, *current) {
-            (Mode::Normal, _) | (_, None) => size,
-            (_, Some(previous)) => (previous.width, previous.height),
+        let size = match mode {
+            Mode::Normal => match normal_size(size) {
+                Some(size) => Some(size),
+                // Still the maximized size, while the desktop un-maximizes it.
+                None => return,
+            },
+            _ => current.and_then(|c| c.size),
         };
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        let next = Saved { mode, width, height };
-        if current.is_some_and(|c| c.mode == next.mode && c.width == width && c.height == height) {
+        let next = Saved { mode, size };
+        if current.is_some_and(|c| c.mode == next.mode && c.size == next.size) {
             return;
         }
         *current = Some(next);
@@ -1784,7 +1796,11 @@ mod remembered {
             Mode::Fullscreen => "fullscreen",
         };
         let temporary = path.with_extension("new");
-        if std::fs::write(&temporary, format!("{word} {width} {height}\n")).is_ok() {
+        let line = match size {
+            Some((width, height)) => format!("{word} {width} {height}\n"),
+            None => format!("{word}\n"),
+        };
+        if std::fs::write(&temporary, line).is_ok() {
             let _ = std::fs::rename(&temporary, path);
         }
     }
@@ -1800,9 +1816,10 @@ mod remembered {
         #[test]
         fn a_saved_line_reads_back() {
             let saved = parse("maximized 1600 900\n").unwrap();
-            assert_eq!((saved.mode, saved.width, saved.height), (Mode::Maximized, 1600, 900));
+            assert_eq!((saved.mode, saved.size), (Mode::Maximized, Some((1600, 900))));
             assert!(parse("tiny 0 0").is_none());
-            assert!(parse("normal -5 10").is_none());
+            assert_eq!(parse("normal -5 10").unwrap().size, None);
+            assert_eq!(parse("maximized\n").unwrap().size, None);
         }
     }
 }
@@ -1824,10 +1841,10 @@ fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<NSSize> {
     remembered::WINDOW
         .compare_exchange(0, receiver as usize, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
         .ok()?;
-    let saved = remembered::saved()?;
+    let (width, height) = remembered::saved()?.size?;
     Some(NSSize {
-        width: f64::from(saved.width),
-        height: f64::from(saved.height),
+        width: f64::from(width),
+        height: f64::from(height),
     })
 }
 
