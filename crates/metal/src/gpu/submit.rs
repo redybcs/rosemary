@@ -423,6 +423,7 @@ impl Gpu {
     pub fn present(
         &self,
         swapchain: vk::SwapchainKHR,
+        window: sdl3::Window,
         image: u32,
         wait: vk::Semaphore,
         fence: Option<vk::Fence>,
@@ -449,7 +450,7 @@ impl Gpu {
             info = info.push_next(&mut fence_info);
         }
         let lock_timer = crate::stats::timer();
-        let _commits = sdl3::compositor::guard();
+        let _commits = sdl3::compositor::guard_for_present(window);
         let _wsi = self.wsi.lock().expect("Vulkan WSI");
         let queue = self.lock_queue();
         crate::stats::finish_timer(crate::stats::Counter::QueuePresentLockMicros, lock_timer);

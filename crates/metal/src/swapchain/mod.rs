@@ -419,6 +419,7 @@ enum SubmittedPresent {
 /// A submitted frame's `vkQueuePresentKHR`.
 #[derive(Clone, Copy)]
 struct QueuePresent {
+    window: usize,
     handle: vk::SwapchainKHR,
     index: u32,
     semaphore: vk::Semaphore,
@@ -429,7 +430,7 @@ impl QueuePresent {
     fn present(&self, gpu: &Gpu) -> Result<bool, vk::Result> {
         crate::stats::count(crate::stats::Counter::QueuePresentCalls);
         crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
-            gpu.present(self.handle, self.index, self.semaphore, self.fence)
+            gpu.present(self.handle, self.window as sdl3::Window, self.index, self.semaphore, self.fence)
         })
     }
 }
@@ -6002,6 +6003,7 @@ impl Swapchain {
         self.frame = self.frame.wrapping_add(1);
 
         Ok(SubmittedPresent::Queue(QueuePresent {
+            window: self.window,
             handle: self.handle,
             index,
             semaphore: blitted,
