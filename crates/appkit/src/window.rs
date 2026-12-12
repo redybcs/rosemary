@@ -1736,6 +1736,9 @@ mod remembered {
     pub(super) static WINDOW: AtomicUsize = AtomicUsize::new(0);
     /// Whether its saved mode has been put back yet.
     pub(super) static RESTORED: AtomicBool = AtomicBool::new(false);
+    /// The window opened at the maximized or full-screen size, so the first time it is made
+    /// normal it still has that size rather than the remembered one.
+    pub(super) static OPENED_WHOLE: AtomicBool = AtomicBool::new(false);
     static CURRENT: Mutex<Option<Saved>> = Mutex::new(None);
 
     fn path() -> Option<&'static std::path::Path> {
@@ -1833,7 +1836,10 @@ pub fn is_remembered_window(sdl: sdl3::Window) -> bool {
 
 /// The saved content size for the window being made, when it is the first
 /// one worth remembering.
-fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<NSSize> {
+/// The remembered size of the window, and whether it is the whole frame (a maximized or
+/// full-screen window, opened at the display's size so the guest lays out at the size it will
+/// have rather than resizing a moment after showing) or only the content.
+fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<(NSSize, bool)> {
     let wanted = style::TITLED | style::RESIZABLE;
     if style_mask & wanted != wanted {
         return None;
@@ -1841,11 +1847,26 @@ fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<NSSize> {
     remembered::WINDOW
         .compare_exchange(0, receiver as usize, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
         .ok()?;
-    let (width, height) = remembered::saved()?.size?;
-    Some(NSSize {
-        width: f64::from(width),
-        height: f64::from(height),
-    })
+    let saved = remembered::saved()?;
+    let display = sdl3::video::primary_display();
+    let whole = match saved.mode {
+        remembered::Mode::Normal => None,
+        remembered::Mode::Maximized => sdl3::video::display_usable_bounds(display),
+        remembered::Mode::Fullscreen => sdl3::video::display_bounds(display),
+    }
+    .filter(|b| b.w > 0 && b.h > 0);
+    if let Some(bounds) = whole {
+        remembered::OPENED_WHOLE.store(true, std::sync::atomic::Ordering::Release);
+        return Some((NSSize { width: f64::from(bounds.w), height: f64::from(bounds.h) }, true));
+    }
+    let (width, height) = saved.size?;
+    Some((
+        NSSize {
+            width: f64::from(width),
+            height: f64::from(height),
+        },
+        false,
+    ))
 }
 
 /// `ROSEMARY_WINDOW_ASPECT=W:H`, the width over height every titled, resizable
@@ -1910,6 +1931,15 @@ pub(crate) fn remember_state(receiver: Id) {
     if flags & (sdl3::video::flags::MINIMIZED | sdl3::video::flags::HIDDEN) != 0 {
         return;
     }
+    let normal = flags & (sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MAXIMIZED) == 0;
+    // Made normal for the first time after opening at the display's size: it takes the
+    // remembered normal size instead of staying as large as the display.
+    if normal && remembered::OPENED_WHOLE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if let Some((width, height)) = remembered::saved().and_then(|s| s.size) {
+            sdl3::video::set_window_size(window.sdl, width, height + window.inset.round() as i32);
+            return;
+        }
+    }
     let mode = if flags & sdl3::video::flags::FULLSCREEN != 0 {
         remembered::Mode::Fullscreen
     } else if flags & sdl3::video::flags::MAXIMIZED != 0 {
@@ -1947,14 +1977,23 @@ unsafe extern "C" fn init_with_content_rect(
     crate::globalmenu::prepare();
     let window = window_of(receiver);
     window.style_mask = style_mask;
-    let rect = match adopt_remembered(receiver, style_mask) {
-        Some(size) => NSRect { size, ..rect },
+    let adopted = adopt_remembered(receiver, style_mask);
+    let rect = match adopted {
+        Some((size, _)) => NSRect { size, ..rect },
         None => rect,
     };
     // The content rectangle grows upwards by the chrome, as a Mac's frame
     // rectangle does: the SDL window is the whole frame.
     let inset = inset_of(receiver, style_mask, false);
     window.inset = inset;
+    // A whole-display size is the frame's, so the chrome comes out of the content.
+    let rect = match adopted {
+        Some((size, true)) => NSRect {
+            size: NSSize { height: (size.height - inset).max(1.0), ..size },
+            ..rect
+        },
+        _ => rect,
+    };
     let content_size = rect.size;
     let rect = frame_for_content(rect, inset);
     window.requested = rect;
