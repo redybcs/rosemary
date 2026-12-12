@@ -1728,8 +1728,10 @@ mod remembered {
     /// maximized size, not a normal one: remembered as normal, every un-maximize
     /// (where the desktop lets the window choose) came back maximized-sized.
     fn normal_size(size: (i32, i32)) -> Option<(i32, i32)> {
-        let usable = sdl3::video::display_usable_bounds(sdl3::video::primary_display()).filter(|u| u.w > 0 && u.h > 0);
-        (size.0 > 0 && size.1 > 0 && usable.is_none_or(|u| size.0 < u.w && size.1 < u.h)).then_some(size)
+        let usable = sdl3::video::display_usable_bounds(sdl3::video::primary_display())
+            .filter(|u| u.w > 0 && u.h > 0);
+        (size.0 > 0 && size.1 > 0 && usable.is_none_or(|u| size.0 < u.w && size.1 < u.h))
+            .then_some(size)
     }
 
     /// The window being remembered, once one has been made.
@@ -1757,7 +1759,10 @@ mod remembered {
         };
         let width = words.next().and_then(|w| w.parse().ok());
         let height = words.next().and_then(|h| h.parse().ok());
-        Some(Saved { mode, size: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0) })
+        Some(Saved {
+            mode,
+            size: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0),
+        })
     }
 
     /// What the file says, read once.
@@ -1765,10 +1770,14 @@ mod remembered {
         let path = path()?;
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         if current.is_none() {
-            *current = std::fs::read_to_string(path).ok().as_deref().and_then(parse).map(|saved| Saved {
-                size: saved.size.and_then(normal_size),
-                ..saved
-            });
+            *current = std::fs::read_to_string(path)
+                .ok()
+                .as_deref()
+                .and_then(parse)
+                .map(|saved| Saved {
+                    size: saved.size.and_then(normal_size),
+                    ..saved
+                });
         }
         *current
     }
@@ -1819,7 +1828,10 @@ mod remembered {
         #[test]
         fn a_saved_line_reads_back() {
             let saved = parse("maximized 1600 900\n").unwrap();
-            assert_eq!((saved.mode, saved.size), (Mode::Maximized, Some((1600, 900))));
+            assert_eq!(
+                (saved.mode, saved.size),
+                (Mode::Maximized, Some((1600, 900)))
+            );
             assert!(parse("tiny 0 0").is_none());
             assert_eq!(parse("normal -5 10").unwrap().size, None);
             assert_eq!(parse("maximized\n").unwrap().size, None);
@@ -1862,7 +1874,13 @@ fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<(NSSize, bool)> {
     .filter(|b| b.w > 0 && b.h > 0);
     if let Some(bounds) = whole {
         remembered::OPENED_WHOLE.store(true, std::sync::atomic::Ordering::Release);
-        return Some((NSSize { width: f64::from(bounds.w), height: f64::from(bounds.h) }, true));
+        return Some((
+            NSSize {
+                width: f64::from(bounds.w),
+                height: f64::from(bounds.h),
+            },
+            true,
+        ));
     }
     let (width, height) = saved.size?;
     Some((
@@ -2001,7 +2019,10 @@ unsafe extern "C" fn init_with_content_rect(
     // A whole-display size is the frame's, so the chrome comes out of the content.
     let rect = match adopted {
         Some((size, true)) => NSRect {
-            size: NSSize { height: (size.height - inset).max(1.0), ..size },
+            size: NSSize {
+                height: (size.height - inset).max(1.0),
+                ..size
+            },
             ..rect
         },
         _ => rect,
