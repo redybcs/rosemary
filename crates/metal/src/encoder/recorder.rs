@@ -132,6 +132,9 @@ pub(super) struct DrawIndexed {
 
 impl Op {
     /// Run one op on the encoder it was called on.
+    // Inlined so an op made and run on the guest's own thread folds to the
+    // call it names instead of a match over every op.
+    #[inline(always)]
     fn run(self, encoder: &mut Encoder) {
         match self {
             Op::Begin { .. } | Op::BeginRender(_) | Op::BeginParallel(_) => {
