@@ -1720,14 +1720,25 @@ mod remembered {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct Saved {
         pub mode: Mode,
-        pub width: i32,
-        pub height: i32,
+        /// The normal (not maximized) size; unknown for a window never seen normal.
+        pub size: Option<(i32, i32)>,
+    }
+
+    /// A size that covers the display's usable width or height is the desktop's
+    /// maximized size, not a normal one: remembered as normal, every un-maximize
+    /// (where the desktop lets the window choose) came back maximized-sized.
+    fn normal_size(size: (i32, i32)) -> Option<(i32, i32)> {
+        let usable = sdl3::video::display_usable_bounds(sdl3::video::primary_display()).filter(|u| u.w > 0 && u.h > 0);
+        (size.0 > 0 && size.1 > 0 && usable.is_none_or(|u| size.0 < u.w && size.1 < u.h)).then_some(size)
     }
 
     /// The window being remembered, once one has been made.
     pub(super) static WINDOW: AtomicUsize = AtomicUsize::new(0);
     /// Whether its saved mode has been put back yet.
     pub(super) static RESTORED: AtomicBool = AtomicBool::new(false);
+    /// The window opened at the maximized or full-screen size, so the first time it is made
+    /// normal it still has that size rather than the remembered one.
+    pub(super) static OPENED_WHOLE: AtomicBool = AtomicBool::new(false);
     static CURRENT: Mutex<Option<Saved>> = Mutex::new(None);
 
     fn path() -> Option<&'static std::path::Path> {
@@ -1744,13 +1755,9 @@ mod remembered {
             "fullscreen" => Mode::Fullscreen,
             _ => return None,
         };
-        let width = words.next()?.parse().ok().filter(|w: &i32| *w > 0)?;
-        let height = words.next()?.parse().ok().filter(|h: &i32| *h > 0)?;
-        Some(Saved {
-            mode,
-            width,
-            height,
-        })
+        let width = words.next().and_then(|w| w.parse().ok());
+        let height = words.next().and_then(|h| h.parse().ok());
+        Some(Saved { mode, size: width.zip(height).filter(|(w, h)| *w > 0 && *h > 0) })
     }
 
     /// What the file says, read once.
@@ -1758,10 +1765,10 @@ mod remembered {
         let path = path()?;
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         if current.is_none() {
-            *current = std::fs::read_to_string(path)
-                .ok()
-                .as_deref()
-                .and_then(parse);
+            *current = std::fs::read_to_string(path).ok().as_deref().and_then(parse).map(|saved| Saved {
+                size: saved.size.and_then(normal_size),
+                ..saved
+            });
         }
         *current
     }
@@ -1773,19 +1780,16 @@ mod remembered {
             return;
         };
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        let (width, height) = match (mode, *current) {
-            (Mode::Normal, _) | (_, None) => size,
-            (_, Some(previous)) => (previous.width, previous.height),
+        let size = match mode {
+            Mode::Normal => match normal_size(size) {
+                Some(size) => Some(size),
+                // Still the maximized size, while the desktop un-maximizes it.
+                None => return,
+            },
+            _ => current.and_then(|c| c.size),
         };
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        let next = Saved {
-            mode,
-            width,
-            height,
-        };
-        if current.is_some_and(|c| c.mode == next.mode && c.width == width && c.height == height) {
+        let next = Saved { mode, size };
+        if current.is_some_and(|c| c.mode == next.mode && c.size == next.size) {
             return;
         }
         *current = Some(next);
@@ -1795,7 +1799,11 @@ mod remembered {
             Mode::Fullscreen => "fullscreen",
         };
         let temporary = path.with_extension("new");
-        if std::fs::write(&temporary, format!("{word} {width} {height}\n")).is_ok() {
+        let line = match size {
+            Some((width, height)) => format!("{word} {width} {height}\n"),
+            None => format!("{word}\n"),
+        };
+        if std::fs::write(&temporary, line).is_ok() {
             let _ = std::fs::rename(&temporary, path);
         }
     }
@@ -1811,12 +1819,10 @@ mod remembered {
         #[test]
         fn a_saved_line_reads_back() {
             let saved = parse("maximized 1600 900\n").unwrap();
-            assert_eq!(
-                (saved.mode, saved.width, saved.height),
-                (Mode::Maximized, 1600, 900)
-            );
+            assert_eq!((saved.mode, saved.size), (Mode::Maximized, Some((1600, 900))));
             assert!(parse("tiny 0 0").is_none());
-            assert!(parse("normal -5 10").is_none());
+            assert_eq!(parse("normal -5 10").unwrap().size, None);
+            assert_eq!(parse("maximized\n").unwrap().size, None);
         }
     }
 }
@@ -1830,7 +1836,10 @@ pub fn is_remembered_window(sdl: sdl3::Window) -> bool {
 
 /// The saved content size for the window being made, when it is the first
 /// one worth remembering.
-fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<NSSize> {
+/// The remembered size of the window, and whether it is the whole frame (a maximized or
+/// full-screen window, opened at the display's size so the guest lays out at the size it will
+/// have rather than resizing a moment after showing) or only the content.
+fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<(NSSize, bool)> {
     let wanted = style::TITLED | style::RESIZABLE;
     if style_mask & wanted != wanted {
         return None;
@@ -1844,10 +1853,25 @@ fn adopt_remembered(receiver: Id, style_mask: usize) -> Option<NSSize> {
         )
         .ok()?;
     let saved = remembered::saved()?;
-    Some(NSSize {
-        width: f64::from(saved.width),
-        height: f64::from(saved.height),
-    })
+    let display = sdl3::video::primary_display();
+    let whole = match saved.mode {
+        remembered::Mode::Normal => None,
+        remembered::Mode::Maximized => sdl3::video::display_usable_bounds(display),
+        remembered::Mode::Fullscreen => sdl3::video::display_bounds(display),
+    }
+    .filter(|b| b.w > 0 && b.h > 0);
+    if let Some(bounds) = whole {
+        remembered::OPENED_WHOLE.store(true, std::sync::atomic::Ordering::Release);
+        return Some((NSSize { width: f64::from(bounds.w), height: f64::from(bounds.h) }, true));
+    }
+    let (width, height) = saved.size?;
+    Some((
+        NSSize {
+            width: f64::from(width),
+            height: f64::from(height),
+        },
+        false,
+    ))
 }
 
 /// `ROSEMARY_WINDOW_ASPECT=W:H`, the width over height every titled, resizable
@@ -1919,6 +1943,15 @@ pub(crate) fn remember_state(receiver: Id) {
     if flags & (sdl3::video::flags::MINIMIZED | sdl3::video::flags::HIDDEN) != 0 {
         return;
     }
+    let normal = flags & (sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MAXIMIZED) == 0;
+    // Made normal for the first time after opening at the display's size: it takes the
+    // remembered normal size instead of staying as large as the display.
+    if normal && remembered::OPENED_WHOLE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if let Some((width, height)) = remembered::saved().and_then(|s| s.size) {
+            sdl3::video::set_window_size(window.sdl, width, height + window.inset.round() as i32);
+            return;
+        }
+    }
     let mode = if flags & sdl3::video::flags::FULLSCREEN != 0 {
         remembered::Mode::Fullscreen
     } else if flags & sdl3::video::flags::MAXIMIZED != 0 {
@@ -1956,14 +1989,23 @@ unsafe extern "C" fn init_with_content_rect(
     crate::globalmenu::prepare();
     let window = window_of(receiver);
     window.style_mask = style_mask;
-    let rect = match adopt_remembered(receiver, style_mask) {
-        Some(size) => NSRect { size, ..rect },
+    let adopted = adopt_remembered(receiver, style_mask);
+    let rect = match adopted {
+        Some((size, _)) => NSRect { size, ..rect },
         None => rect,
     };
     // The content rectangle grows upwards by the chrome, as a Mac's frame
     // rectangle does: the SDL window is the whole frame.
     let inset = inset_of(receiver, style_mask, false);
     window.inset = inset;
+    // A whole-display size is the frame's, so the chrome comes out of the content.
+    let rect = match adopted {
+        Some((size, true)) => NSRect {
+            size: NSSize { height: (size.height - inset).max(1.0), ..size },
+            ..rect
+        },
+        _ => rect,
+    };
     let content_size = rect.size;
     let rect = frame_for_content(rect, inset);
     window.requested = rect;

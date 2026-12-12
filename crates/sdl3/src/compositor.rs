@@ -52,6 +52,17 @@ pub fn guard() -> Guard {
     Guard { _held: held }
 }
 
+/// The lock for a present to `window`: none when its frames go to Rosemary's own
+/// surface, which SDL never commits, so that present cannot race SDL's commits.
+pub fn guard_for_present(window: crate::Window) -> Option<Guard> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if crate::wayland_present::owns(window) {
+        return None;
+    }
+    let _ = window;
+    Some(guard())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

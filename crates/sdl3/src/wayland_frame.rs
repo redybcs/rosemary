@@ -394,21 +394,22 @@ fn set_geometry(c: &Client, band: &mut Band) -> bool {
     let Some((width, height)) = band.geometry.filter(|size| band.geometry_set != Some(*size)) else {
         return false;
     };
-    if !band.framed {
-        // SAFETY: SDL's live xdg_surface.
-        unsafe {
-            (c.marshal)(
-                band.xdg_surface as Proxy,
-                XDG_SURFACE_SET_WINDOW_GEOMETRY,
-                std::ptr::null(),
-                1,
-                0,
-                0i32,
-                0i32,
-                width,
-                height,
-            );
-        }
+    // Also under the desktop's own title bar: without a geometry the desktop measures every
+    // surface of the window, the presentation one included, and only when SDL's surface
+    // changes size - an un-maximize measured it before it shrank and kept the maximized size.
+    // SAFETY: SDL's live xdg_surface.
+    unsafe {
+        (c.marshal)(
+            band.xdg_surface as Proxy,
+            XDG_SURFACE_SET_WINDOW_GEOMETRY,
+            std::ptr::null(),
+            1,
+            0,
+            0i32,
+            0i32,
+            width,
+            height,
+        );
     }
     band.geometry_set = band.geometry;
     true
@@ -840,7 +841,7 @@ struct WlArray {
 /// that state to itself. libwayland has no call to replace a proxy's listener, so the
 /// implementation slot of `struct wl_object` is swapped - only after checking that it
 /// holds exactly what `wl_proxy_get_listener` reports, and every event still reaches SDL.
-unsafe fn watch_configure(c: &Client, xdg_toplevel: Proxy) {
+pub(crate) unsafe fn watch_configure(c: &Client, xdg_toplevel: Proxy) {
     // SAFETY: a live proxy; `wl_object` is { interface, implementation, id }, so the
     // listener sits one pointer in, which the comparison below confirms before any write.
     unsafe {
@@ -916,6 +917,7 @@ unsafe extern "C" fn configure(data: *mut c_void, toplevel: Proxy, width: i32, h
     if ended {
         commit_final_size(toplevel);
     }
+    crate::wayland_present::configured(toplevel as usize);
 }
 
 /// Commits SDL's surface at the size a resize ended at, as soon as SDL has taken it. The

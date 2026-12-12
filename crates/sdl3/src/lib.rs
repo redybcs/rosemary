@@ -20,6 +20,8 @@ pub mod wayland_frame;
 pub mod x11_frame;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_present;
 pub mod x11_mask;
 
 pub mod init {
@@ -322,6 +324,7 @@ struct Api {
     SDL_Vulkan_CreateSurface:
         Option<unsafe extern "C" fn(Window, *mut c_void, *const c_void, *mut u64) -> bool>,
     SDL_Vulkan_DestroySurface: Option<unsafe extern "C" fn(*mut c_void, u64, *const c_void)>,
+    SDL_Vulkan_GetVkGetInstanceProcAddr: Option<unsafe extern "C" fn() -> *mut c_void>,
 
     SDL_GL_LoadLibrary: Option<unsafe extern "C" fn(*const c_char) -> bool>,
     SDL_GL_CreateContext: Option<unsafe extern "C" fn(Window) -> GlContext>,
@@ -580,6 +583,7 @@ fn api() -> Option<&'static Api> {
             SDL_Vulkan_UnloadLibrary,
             SDL_Vulkan_CreateSurface,
             SDL_Vulkan_DestroySurface,
+            SDL_Vulkan_GetVkGetInstanceProcAddr,
             SDL_GL_LoadLibrary,
             SDL_GL_CreateContext,
             SDL_IsMainThread,
@@ -3131,6 +3135,8 @@ pub mod video {
             if !super::is_video_thread() {
                 return;
             }
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            crate::wayland_present::service();
             let (pending, destroyed) = {
                 let mut q = SURFACES.lock().expect("SDL Vulkan surfaces");
                 q.active_initializers.retain(|_, tokens| {
@@ -3376,16 +3382,38 @@ pub mod video {
                 }
             }
             let mut surface = 0u64;
-            // SAFETY: a window this crate created, a live instance handle from
-            // the caller, the default allocator, and an out parameter which
-            // lives across the call.
-            let made = unsafe {
-                create(
-                    window,
-                    instance as *mut c_void,
-                    std::ptr::null(),
-                    &raw mut surface,
-                )
+            // On Wayland, a sub-surface of Rosemary's own, so presents never wait on SDL.
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let own = crate::wayland_present::create(window).and_then(|(display, child)| {
+                match create_wayland_surface(instance, display, child) {
+                    Some(made) => {
+                        crate::wayland_present::adopt(window, made);
+                        Some(made)
+                    }
+                    None => {
+                        crate::wayland_present::abandon(window);
+                        None
+                    }
+                }
+            });
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let own: Option<u64> = None;
+            let made = match own {
+                Some(made) => {
+                    surface = made;
+                    true
+                }
+                // SAFETY: a window this crate created, a live instance handle from
+                // the caller, the default allocator, and an out parameter which
+                // lives across the call.
+                None => unsafe {
+                    create(
+                        window,
+                        instance as *mut c_void,
+                        std::ptr::null(),
+                        &raw mut surface,
+                    )
+                },
             };
             // SDL sets SDL_WINDOW_VULKAN before its backend is asked to
             // create a VkSurface. A backend failure does not undo conversion.
@@ -3409,6 +3437,49 @@ pub mod video {
                 }
             }
             Some(surface)
+        }
+
+        /// A Vulkan surface on `wl_surface`, made through the loader SDL loaded.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn create_wayland_surface(instance: u64, display: *mut c_void, wl_surface: *mut c_void) -> Option<u64> {
+            #[repr(C)]
+            struct WaylandSurfaceCreateInfo {
+                s_type: u32,
+                p_next: *const c_void,
+                flags: u32,
+                display: *mut c_void,
+                surface: *mut c_void,
+            }
+            const STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
+            const SUCCESS: i32 = 0;
+            type GetInstanceProcAddr = unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *mut c_void;
+            type CreateWaylandSurface =
+                unsafe extern "C" fn(*mut c_void, *const WaylandSurfaceCreateInfo, *const c_void, *mut u64) -> i32;
+            let loader = super::api()?.SDL_Vulkan_GetVkGetInstanceProcAddr?;
+            // SAFETY: SDL hands back the loaded loader's vkGetInstanceProcAddr, and the
+            // instance enables VK_KHR_wayland_surface whenever the host offers it.
+            unsafe {
+                let get = loader();
+                if get.is_null() {
+                    return None;
+                }
+                let get: GetInstanceProcAddr = std::mem::transmute(get);
+                let create = get(instance as *mut c_void, c"vkCreateWaylandSurfaceKHR".as_ptr());
+                if create.is_null() {
+                    return None;
+                }
+                let create: CreateWaylandSurface = std::mem::transmute(create);
+                let info = WaylandSurfaceCreateInfo {
+                    s_type: STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                    p_next: std::ptr::null(),
+                    flags: 0,
+                    display,
+                    surface: wl_surface,
+                };
+                let mut surface = 0u64;
+                (create(instance as *mut c_void, &info, std::ptr::null(), &mut surface) == SUCCESS && surface != 0)
+                    .then_some(surface)
+            }
         }
 
         pub fn destroy_surface(instance: u64, surface: u64) {
@@ -3454,6 +3525,8 @@ pub mod video {
             // SAFETY: a surface this module made from that instance, with
             // nothing left depending on it.
             unsafe { destroy(instance as *mut c_void, surface, std::ptr::null()) };
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            crate::wayland_present::forget_vulkan(surface);
         }
     }
 

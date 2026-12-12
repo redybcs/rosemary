@@ -218,7 +218,8 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
     for object in crate::resource::take_modified(command.gpu) {
         // SAFETY: the reference taken when the buffer was marked.
         let body = unsafe { object::body::<Buffer>(object) };
-        if let Some((device, start, end)) = body.take_stale() {
+        let (device, stale) = body.take_stale().expect("only managed buffers are marked");
+        for &(start, end) in stale.as_slice() {
             let length = end - start;
             match command.reserve_snapshot(length) {
                 Some((buffer, at, target)) => {
