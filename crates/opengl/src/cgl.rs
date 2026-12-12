@@ -236,7 +236,7 @@ fn memory_bytes() -> Option<i32> {
         return Some(bytes);
     }
     match LAST.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => memory_from_sysfs(),
+        0 => memory_from_sysfs().or_else(memory_from_system),
         bytes => Some(bytes),
     }
 }
@@ -259,6 +259,24 @@ fn memory_from_sysfs() -> Option<i32> {
 }
 
 /// The current context's driver, through a vendor extension.
+/// A GPU that names no memory of its own (Intel's integrated ones under i915 and crocus) shares
+/// the system's: its total, as the kernel counts it.
+fn memory_from_system() -> Option<i32> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kilobytes: u64 = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(i32::try_from(kilobytes.saturating_mul(1024)).unwrap_or(i32::MAX))
+}
+
 fn memory_from_driver() -> Option<i32> {
     /// `GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX`, in kilobytes.
     const NVX_DEDICATED_VIDMEM: u32 = 0x9047;

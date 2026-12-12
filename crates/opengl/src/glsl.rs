@@ -74,7 +74,7 @@ pub unsafe extern "C" fn shader_source(
     }
     // SAFETY: the guest's own arguments, read as `glShaderSource` defines them.
     let before = unsafe { joined(count, strings, lengths) };
-    let after = rewrite(&before);
+    let after = rewrite(&before, has_gpu_shader5());
     dump(shader, &before, &after);
 
     let length = after.len() as i32;
@@ -131,11 +131,43 @@ fn blank_directives(source: &str, extension: &str) -> String {
 /// Only when it is unused, so a shader that really does want the feature is
 /// still refused by the driver, naming the extension - which is a far better
 /// report than one about a `bindable` keyword nothing explained.
-fn rewrite(source: &str) -> String {
-    if !source.contains(BINDABLE_UNIFORM) || declares_a_bindable_uniform(source) {
-        return source.to_string();
+const GPU_SHADER5: &str = "GL_ARB_gpu_shader5";
+
+fn has_gpu_shader5() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| sdl3::video::gl_extension_supported(c"GL_ARB_gpu_shader5"))
+}
+
+/// The `#version` number of `source`, from its first line.
+fn version_of(source: &str) -> Option<u32> {
+    let rest = source.trim_start().strip_prefix("#version")?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// Roblox writes constant lookups as `CB3[(index & 63u) * 1 + 0]`, an unsigned index times a
+/// signed literal. Apple's compiler converts it; GLSL before 4.00 has no int-to-uint conversion,
+/// so Mesa refuses the terrain and grass shaders. GL_ARB_gpu_shader5 adds exactly that
+/// conversion. A `#line` keeps the driver's line numbers those of the source; before GLSL 3.30
+/// it names the line it is on, from then the one after it.
+fn allow_uint_conversion(source: &str) -> Option<String> {
+    let version = version_of(source).filter(|v| *v < 400)?;
+    if source.contains(GPU_SHADER5) {
+        return None;
     }
-    blank_directives(source, BINDABLE_UNIFORM)
+    let line = if version < 330 { 1 } else { 2 };
+    let (first, rest) = source.trim_start().split_once('\n')?;
+    Some(format!("{first}\n#extension {GPU_SHADER5} : enable\n#line {line}\n{rest}"))
+}
+
+fn rewrite(source: &str, gpu_shader5: bool) -> String {
+    let source = match gpu_shader5 {
+        true => allow_uint_conversion(source).map_or(std::borrow::Cow::Borrowed(source), std::borrow::Cow::Owned),
+        false => std::borrow::Cow::Borrowed(source),
+    };
+    if !source.contains(BINDABLE_UNIFORM) || declares_a_bindable_uniform(&source) {
+        return source.into_owned();
+    }
+    blank_directives(&source, BINDABLE_UNIFORM)
 }
 
 #[cfg(test)]
@@ -145,11 +177,26 @@ mod tests {
     /// The case every shader in the program that prompted this is in: the
     /// declarations are already plain uniforms and the directive is left over.
     #[test]
+    fn an_old_shader_gets_uint_conversion_with_its_line_numbers() {
+        let source = "#version 150\nuniform vec4 CB3[64];\nvoid main() {}\n";
+        let rewritten = rewrite(source, true);
+        assert_eq!(
+            rewritten,
+            "#version 150\n#extension GL_ARB_gpu_shader5 : enable\n#line 1\nuniform vec4 CB3[64];\nvoid main() {}\n"
+        );
+        assert_eq!(rewrite(source, false), source, "not without the driver's extension");
+        let modern = "#version 410 core\nvoid main() {}\n";
+        assert_eq!(rewrite(modern, true), modern, "4.00 and later convert already");
+        let unversioned = "void main() {}\n";
+        assert_eq!(rewrite(unversioned, true), unversioned);
+    }
+
+    #[test]
     fn a_vestigial_require_is_dropped() {
         let source = "#version 120\n\
                       #extension GL_EXT_bindable_uniform : require\n\
                       /*ndabl*/uniform vec4 PConstFloat[224];\n";
-        let rewritten = rewrite(source);
+        let rewritten = rewrite(source, false);
         assert!(!rewritten.contains(BINDABLE_UNIFORM), "{rewritten}");
         assert!(rewritten.contains("uniform vec4 PConstFloat[224];"));
     }
@@ -161,8 +208,8 @@ mod tests {
         let source = "#version 120\n\
                       #extension GL_EXT_bindable_uniform : require\n\
                       uniform vec4 a;\n";
-        assert_eq!(rewrite(source).lines().count(), source.lines().count());
-        assert_eq!(rewrite(source).lines().nth(2), Some("uniform vec4 a;"));
+        assert_eq!(rewrite(source, false).lines().count(), source.lines().count());
+        assert_eq!(rewrite(source, false).lines().nth(2), Some("uniform vec4 a;"));
     }
 
     /// A shader that really uses the feature keeps its directive, so the driver
@@ -171,13 +218,13 @@ mod tests {
     fn a_shader_that_uses_the_feature_is_left_alone() {
         let source = "#extension GL_EXT_bindable_uniform : require\n\
                       bindable uniform vec4 PConstFloat[224];\n";
-        assert_eq!(rewrite(source), source);
+        assert_eq!(rewrite(source, false), source);
     }
 
     /// Nothing else is touched.
     #[test]
     fn another_extension_is_not_dropped() {
         let source = "#extension GL_ARB_shader_texture_lod : require\nuniform vec4 a;\n";
-        assert_eq!(rewrite(source), source);
+        assert_eq!(rewrite(source, false), source);
     }
 }
