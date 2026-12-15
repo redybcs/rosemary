@@ -28,10 +28,15 @@ pub(crate) struct Mirror {
 const STALE_RANGES: usize = 8;
 
 /// Byte ranges as `start..end`, none of which touch, in no order.
+///
+/// The count leads, beside the lock that holds it, so that the usual buffer
+/// with one range touches one cache line, not three: a game marks hundreds of
+/// buffers a frame, each of them cold.
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub(crate) struct StaleRanges {
-    ranges: [(u64, u64); STALE_RANGES],
     len: usize,
+    ranges: [(u64, u64); STALE_RANGES],
 }
 
 impl StaleRanges {
