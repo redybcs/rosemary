@@ -94,13 +94,25 @@ fn record_synchronize_resource(encoder: &mut Encoder, resource: Id) {
         Operand::Buffer(device, 0, length),
         Operand::Buffer(host, offset, length),
     );
-    // SAFETY: recording into this command buffer.
+    // Hazard tracking orders images only; a shader's earlier write to this
+    // buffer needs its own barrier. Commit already makes the copy host visible.
+    let written = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
     encoder.record_named("blit synchronizeResource", || unsafe {
-        command
-            .gpu
-            .device
-            .cmd_copy_buffer(command.command_buffer, device, host, &[region]);
+        let gpu = &command.gpu.device;
+        gpu.cmd_pipeline_barrier(
+            command.command_buffer,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[written],
+            &[],
+            &[],
+        );
+        gpu.cmd_copy_buffer(command.command_buffer, device, host, &[region]);
     });
+    super::hazards::count_barrier();
 }
 
 pub(super) unsafe extern "C" fn copy_buffer_to_buffer(

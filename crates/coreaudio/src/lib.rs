@@ -5,12 +5,14 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+mod aac;
 mod capture;
 mod converter;
 mod foreign;
 mod format;
 mod hal;
 pub mod mixer;
+mod pace;
 mod render;
 mod status;
 mod stream;
@@ -202,6 +204,10 @@ pub struct Unit {
     pub(crate) capture: sdl3::AudioStream,
     pub(crate) captured: Vec<u8>,
     pub(crate) recorded: u64,
+    /// The most SDL has recorded at once, and which opening of `capture`
+    /// the pacing thread delivers for.
+    pub(crate) capture_burst: usize,
+    pub(crate) capture_epoch: u64,
     /// Buffers for an element 1 render whose list brought none.
     pub(crate) lent: Vec<u8>,
 }
@@ -324,6 +330,8 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         capture: std::ptr::null_mut(),
         captured: Vec::new(),
         recorded: 0,
+        capture_burst: 0,
+        capture_epoch: 0,
         lent: Vec::new(),
     }));
     let handle = Arc::as_ptr(&unit) as *mut c_void;
