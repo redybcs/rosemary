@@ -6206,7 +6206,11 @@ fn acquire_wait(rate: f32) -> Duration {
     Duration::from_secs_f32(1.0 / rate)
 }
 
-/// The refresh rate of `window`'s display, or a common one until it is known.
+/// The refresh rate assumed for a display that has not said its own.
+pub(crate) const COMMON_REFRESH_RATE: f32 = 60.0;
+/// The slowest refresh rate believed, so a bogus answer cannot stretch waits.
+const SLOWEST_REFRESH_RATE: f32 = 30.0;
+
 /// How long a size may hold during a resize before the resize is taken as over.
 const RESIZE_GIVE_UP: Duration = Duration::from_secs(10);
 
@@ -6240,10 +6244,11 @@ fn interactive_resize(window: sdl3::Window, size_seen: &mut Option<(vk::Extent2D
     }
 }
 
-fn window_refresh_rate(window: sdl3::Window) -> f32 {
+/// The refresh rate of `window`'s display, or a common one until it is known.
+pub(crate) fn window_refresh_rate(window: sdl3::Window) -> f32 {
     sdl3::video::cached_window_refresh_rate(window)
-        .unwrap_or(60.0)
-        .max(30.0)
+        .unwrap_or(COMMON_REFRESH_RATE)
+        .max(SLOWEST_REFRESH_RATE)
 }
 
 fn classify_compositor_acquire(outcome: Result<(u32, bool), vk::Result>) -> CompositorAcquire {

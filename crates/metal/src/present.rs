@@ -124,6 +124,44 @@ enum SlotState {
 struct CachedSlot {
     drawable: usize,
     state: SlotState,
+    /// Under display sync, when the frame after this one has replaced it on
+    /// screen; until then Core Animation does not hand it out again.
+    reusable_at: Option<std::time::Instant>,
+}
+
+/// `ROSEMARY_METAL_DISPLAY_SYNC`: honour `CAMetalLayer.displaySyncEnabled`,
+/// one frame per refresh of the display. Off by default, so a guest that
+/// leaves the flag at its default YES still renders as fast as it can.
+fn display_sync() -> bool {
+    #[static_init::dynamic]
+    static ON: bool =
+        std::env::var_os("ROSEMARY_METAL_DISPLAY_SYNC").is_some_and(|value| value != "0");
+    *ON
+}
+
+/// How a ring's frames are paced to its display, while it is.
+#[derive(Clone, Copy)]
+struct Pacing {
+    refresh: std::time::Duration,
+    /// When the latest frame submitted goes on screen.
+    shown: Option<std::time::Instant>,
+}
+
+impl Pacing {
+    /// When a frame submitted `now` goes on screen: the refresh after the
+    /// one before it, or at once if the display has nothing waiting.
+    ///
+    /// FIXME (ACCURACY): frames are spaced one refresh apart from the first,
+    /// not aligned to the display's actual vertical blank.
+    fn schedule(&mut self, now: std::time::Instant) -> std::time::Instant {
+        let shown = self
+            .shown
+            .map(|previous| previous + self.refresh)
+            .filter(|&next| next > now)
+            .unwrap_or(now);
+        self.shown = Some(shown);
+        shown
+    }
 }
 
 impl CachedSlot {
@@ -138,6 +176,11 @@ impl CachedSlot {
     fn complete(&mut self) {
         self.state = SlotState::Available;
     }
+
+    /// Whether `nextDrawable` may hand this slot out at `now`.
+    fn vendable(&self, now: std::time::Instant) -> bool {
+        self.state == SlotState::Available && self.reusable_at.is_none_or(|at| at <= now)
+    }
 }
 
 /// The drawable ring a layer currently vends, remade when its description
@@ -149,6 +192,8 @@ struct Cached {
     pixel_format: u64,
     stale: bool,
     slots: Vec<CachedSlot>,
+    /// Set while the layer asks for display sync and Rosemary honours it.
+    pacing: Option<Pacing>,
 }
 
 type DrawableCache = (std::sync::Mutex<Vec<Cached>>, std::sync::Condvar);
@@ -219,6 +264,13 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         ));
         return std::ptr::null_mut();
     }
+    // Read before the cache is locked: either may run guest code.
+    let refresh = (display_sync() && send_flag(receiver, "displaySyncEnabled") != 0).then(|| {
+        let rate = layer_frame(receiver)
+            .map(|frame| crate::swapchain::window_refresh_rate(frame.window))
+            .unwrap_or(crate::swapchain::COMMON_REFRESH_RATE);
+        std::time::Duration::from_secs_f32(1.0 / rate)
+    });
     // Before the cache is locked, which finishing a copied source needs.
     crate::swapchain::retire_copied();
     retire_stale(&mut CACHE.0.lock().expect("drawable cache")).release();
@@ -251,6 +303,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
                 slots.push(CachedSlot {
                     drawable: drawable as usize,
                     state: SlotState::Available,
+                    reusable_at: None,
                 });
             }
             cache.push(Cached {
@@ -260,10 +313,21 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
                 pixel_format,
                 stale: false,
                 slots,
+                pacing: None,
             });
             cache.len() - 1
         }
     };
+    let entry = &mut cache[at];
+    entry.pacing = refresh.map(|refresh| Pacing {
+        refresh,
+        shown: entry.pacing.and_then(|pacing| pacing.shown),
+    });
+    if entry.pacing.is_none() {
+        for slot in &mut entry.slots {
+            slot.reusable_at = None;
+        }
+    }
 
     let matches = |entry: &Cached| {
         !entry.stale
@@ -343,18 +407,33 @@ fn vend<'a>(
         // Looked up again each time round: the lock is given up below, and
         // the ring may have been retired meanwhile.
         let entry = cache.iter_mut().find(|entry| matches(entry))?;
-        if let Some(slot) = entry
-            .slots
-            .iter_mut()
-            .find(|slot| slot.state == SlotState::Available)
-        {
+        let now = std::time::Instant::now();
+        if let Some(slot) = entry.slots.iter_mut().find(|slot| slot.vendable(now)) {
             slot.state = SlotState::Vended;
+            slot.reusable_at = None;
             crate::stats::count(crate::stats::Counter::DrawableVended);
             let drawable = slot.drawable;
             return Some((cache, drawable));
         }
+        // A free slot whose frame is still on screen comes back by itself
+        // once the next one replaces it; nothing else has to happen first.
+        let on_screen = entry
+            .slots
+            .iter()
+            .filter(|slot| slot.state == SlotState::Available)
+            .filter_map(|slot| slot.reusable_at)
+            .min();
+        if let Some(at) = on_screen {
+            let until = deadline.map_or(at, |deadline| at.min(deadline));
+            drop(cache);
+            std::thread::sleep(until.saturating_duration_since(now));
+            cache = pair.0.lock().expect("drawable cache");
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return None;
+            }
+            continue;
+        }
         crate::stats::count(crate::stats::Counter::DrawablePressure);
-        let now = std::time::Instant::now();
         if deadline.is_some_and(|deadline| now >= deadline) {
             return None;
         }
@@ -526,14 +605,28 @@ fn forget_layer(layer: Id) {
 /// the same drawable is ignored rather than creating two owners of one image.
 pub(crate) fn submit(drawable: Id) -> bool {
     let mut cache = CACHE.0.lock().expect("drawable cache");
-    let Some(slot) = cache
-        .iter_mut()
-        .flat_map(|entry| entry.slots.iter_mut())
-        .find(|slot| slot.drawable == drawable as usize)
-    else {
+    let Some(entry) = cache.iter_mut().find(|entry| {
+        entry
+            .slots
+            .iter()
+            .any(|slot| slot.drawable == drawable as usize)
+    }) else {
         return false;
     };
-    slot.submit()
+    let pacing = &mut entry.pacing;
+    let slot = entry
+        .slots
+        .iter_mut()
+        .find(|slot| slot.drawable == drawable as usize)
+        .expect("the entry holds the drawable");
+    if !slot.submit() {
+        return false;
+    }
+    if let Some(pacing) = pacing {
+        let shown = pacing.schedule(std::time::Instant::now());
+        slot.reusable_at = Some(shown + pacing.refresh);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -3427,6 +3520,7 @@ mod drawable_pool_tests {
         let mut slot = CachedSlot {
             drawable: 1,
             state: SlotState::Vended,
+            reusable_at: None,
         };
         assert!(slot.submit());
         assert_eq!(slot.state, SlotState::Submitted);
@@ -3440,6 +3534,7 @@ mod drawable_pool_tests {
         let mut slot = CachedSlot {
             drawable: 1,
             state: SlotState::Submitted,
+            reusable_at: None,
         };
         assert!(!slot.submit());
         assert_eq!(slot.state, SlotState::Submitted);
@@ -3458,9 +3553,82 @@ mod drawable_pool_tests {
             slots: vec![CachedSlot {
                 drawable: 1,
                 state: SlotState::Submitted,
+                reusable_at: None,
             }],
+            pacing: None,
         };
         (std::sync::Mutex::new(vec![ring]), std::sync::Condvar::new())
+    }
+
+    /// A ring whose one slot is free but still on screen until `at`.
+    fn ring_on_screen_until(at: std::time::Instant) -> DrawableCache {
+        let pair = full_ring();
+        {
+            let mut ring = pair.0.lock().unwrap();
+            let slot = &mut ring[0].slots[0];
+            slot.state = SlotState::Available;
+            slot.reusable_at = Some(at);
+        }
+        pair
+    }
+
+    const REFRESH: std::time::Duration = std::time::Duration::from_millis(10);
+
+    #[test]
+    fn display_sync_shows_frames_one_refresh_apart() {
+        let mut pacing = Pacing {
+            refresh: REFRESH,
+            shown: None,
+        };
+        let now = std::time::Instant::now();
+        assert_eq!(pacing.schedule(now), now);
+        assert_eq!(pacing.schedule(now), now + REFRESH);
+        assert_eq!(pacing.schedule(now), now + 2 * REFRESH);
+    }
+
+    #[test]
+    fn display_sync_shows_a_frame_at_once_on_an_idle_display() {
+        let mut pacing = Pacing {
+            refresh: REFRESH,
+            shown: None,
+        };
+        let start = std::time::Instant::now();
+        pacing.schedule(start);
+        let later = start + 5 * REFRESH;
+        assert_eq!(pacing.schedule(later), later);
+    }
+
+    #[test]
+    fn next_drawable_waits_for_a_frame_still_on_screen() {
+        let at = std::time::Instant::now() + 3 * REFRESH;
+        let pair = ring_on_screen_until(at);
+        let vended = vend(
+            &pair,
+            pair.0.lock().unwrap(),
+            ring_of_layer_7,
+            &mut Retired::default(),
+            |_delay| false,
+            NEVER,
+            None,
+        );
+        assert!(std::time::Instant::now() >= at);
+        assert_eq!(vended.map(|(_, drawable)| drawable), Some(1));
+    }
+
+    #[test]
+    fn next_drawable_on_screen_wait_honours_the_timeout() {
+        let pair = ring_on_screen_until(std::time::Instant::now() + NEVER);
+        let deadline = std::time::Instant::now() + REFRESH;
+        let vended = vend(
+            &pair,
+            pair.0.lock().unwrap(),
+            ring_of_layer_7,
+            &mut Retired::default(),
+            |_delay| false,
+            NEVER,
+            Some(deadline),
+        );
+        assert!(vended.is_none());
     }
 
     fn ring_of_layer_7(entry: &Cached) -> bool {
