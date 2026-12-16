@@ -434,7 +434,13 @@ impl QueuePresent {
     fn present(&self, gpu: &Gpu) -> Result<bool, vk::Result> {
         crate::stats::count(crate::stats::Counter::QueuePresentCalls);
         let presented = crate::stats::timed(crate::stats::Counter::QueuePresentMicros, || {
-            gpu.present(self.handle, self.window as sdl3::Window, self.index, self.semaphore, self.fence)
+            gpu.present(
+                self.handle,
+                self.window as sdl3::Window,
+                self.index,
+                self.semaphore,
+                self.fence,
+            )
         });
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if presented.is_ok() {
@@ -1660,7 +1666,9 @@ fn present_impl(
         // During an interactive resize nothing is presented and nothing rebuilt: the
         // compositor stretches the last frame to each new size, and the swapchain is
         // rebuilt once, when the resize ends.
-        if !swapchain.retired && interactive_resize(window as sdl3::Window, &mut swapchain.size_seen, extent) {
+        if !swapchain.retired
+            && interactive_resize(window as sdl3::Window, &mut swapchain.size_seen, extent)
+        {
             // The frame is dropped, not deferred: a deferred drawable is kept for a retry and
             // never handed back, so a program drawing on its main thread would run out of
             // drawables and stop pumping events, and the resize would stall with it.
@@ -3814,7 +3822,9 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if sdl3::wayland_frame::resizing(window as sdl3::Window) {
             drop(state);
-            std::thread::park_timeout(Duration::from_secs_f64(1.0 / f64::from(window_refresh_rate(window as sdl3::Window))));
+            std::thread::park_timeout(Duration::from_secs_f64(
+                1.0 / f64::from(window_refresh_rate(window as sdl3::Window)),
+            ));
             continue;
         }
         if state.scene_restore_pending {
@@ -5354,12 +5364,19 @@ impl Swapchain {
             // refuses the outdated extent before the driver sees the call, so the old
             // swapchain is not retired, and destroying it as if it were waits forever on
             // a fence of the layer's. Ask again with the size the window has now.
-            let resized = if frame_generation_layer() && error == vk::Result::ERROR_INITIALIZATION_FAILED {
+            let resized = if frame_generation_layer()
+                && error == vk::Result::ERROR_INITIALIZATION_FAILED
+            {
                 // SAFETY: a physical device and a surface of this instance's.
-                unsafe { surface_api.get_physical_device_surface_capabilities(self.gpu.physical, self.surface) }
-                    .ok()
-                    .map(|now| now.current_extent)
-                    .filter(|now| now.width != u32::MAX && now.width > 0 && now.height > 0 && *now != extent)
+                unsafe {
+                    surface_api
+                        .get_physical_device_surface_capabilities(self.gpu.physical, self.surface)
+                }
+                .ok()
+                .map(|now| now.current_extent)
+                .filter(|now| {
+                    now.width != u32::MAX && now.width > 0 && now.height > 0 && *now != extent
+                })
             } else {
                 None
             };
@@ -6216,7 +6233,11 @@ const RESIZE_GIVE_UP: Duration = Duration::from_secs(10);
 
 /// Whether `window` is in an interactive resize, keeping `size_seen` as the newest size
 /// and when it came.
-fn interactive_resize(window: sdl3::Window, size_seen: &mut Option<(vk::Extent2D, Instant)>, extent: vk::Extent2D) -> bool {
+fn interactive_resize(
+    window: sdl3::Window,
+    size_seen: &mut Option<(vk::Extent2D, Instant)>,
+    extent: vk::Extent2D,
+) -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         if !sdl3::wayland_frame::resizing(window) {

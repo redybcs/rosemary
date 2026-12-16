@@ -18799,12 +18799,10 @@ impl SurfaceScene {
         loop {
             appkit::event::pump(std::ptr::null_mut());
             let published = appkit::view::metal_scene(self.sdl).unwrap_or_default();
-            let item = published
-                .iter()
-                .find(|item| {
-                    let dmabuf = dmabuf && !appkit::backing::surface_memory_refused();
-                    item.layer == surface_id && item.native_dmabuf.is_some() == dmabuf
-                });
+            let item = published.iter().find(|item| {
+                let dmabuf = dmabuf && !appkit::backing::surface_memory_refused();
+                item.layer == surface_id && item.native_dmabuf.is_some() == dmabuf
+            });
             let store = TEST_STORES.lock().unwrap().1.clone().unwrap();
             // Left by the store: the blue view below shows at the surface's
             // opaque top-left pixel.

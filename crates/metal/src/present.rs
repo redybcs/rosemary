@@ -215,7 +215,8 @@ fn pace() {
     };
     let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(wait) = last.and_then(|at| {
-        (at + std::time::Duration::from_secs_f64(interval)).checked_duration_since(std::time::Instant::now())
+        (at + std::time::Duration::from_secs_f64(interval))
+            .checked_duration_since(std::time::Instant::now())
     }) {
         std::thread::sleep(wait);
     }
@@ -643,7 +644,12 @@ pub(crate) fn drawable_is_submitted_for_test(drawable: Id) -> bool {
 /// Wait up to `timeout` for a drawable to come back to its ring.
 pub(crate) fn wait_returned(timeout: std::time::Duration) {
     let cache = CACHE.0.lock().expect("drawable cache");
-    drop(CACHE.1.wait_timeout(cache, timeout).expect("drawable cache"));
+    drop(
+        CACHE
+            .1
+            .wait_timeout(cache, timeout)
+            .expect("drawable cache"),
+    );
 }
 
 #[cfg(test)]
@@ -3097,8 +3103,11 @@ pub(crate) fn present_store_synchronous(
     // A store drawn for another window size is stale: presenting it would rebuild the
     // swapchain to that size, and the Metal frames at the window's real size would rebuild
     // it back, once per frame until the store is redrawn. It waits for that redraw.
-    let window_pixels = sdl3::video::presentation_window(window).map(|snapshot| snapshot.pixel_size);
-    if window_pixels.is_some_and(|(w, h)| (w.max(0) as u32, h.max(0) as u32) != (store.width, store.height)) {
+    let window_pixels =
+        sdl3::video::presentation_window(window).map(|snapshot| snapshot.pixel_size);
+    if window_pixels
+        .is_some_and(|(w, h)| (w.max(0) as u32, h.max(0) as u32) != (store.width, store.height))
+    {
         return Deferred;
     }
     let frame = appkit::view::Frame {
