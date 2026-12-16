@@ -1667,10 +1667,6 @@ pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
     }
     match machish::image::MachObject::parse_any(bytes, spec) {
         Ok(obj) if obj.restricts_dyld_environment() => {
-            if insertion_forced() {
-                eprintln!("rosemary: inserting into a hardened or restricted image: forced");
-                return requested;
-            }
             eprintln!(
                 "rosemary: DYLD_INSERT_LIBRARIES ignored: the image is hardened or restricted"
             );
@@ -1678,13 +1674,6 @@ pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
         }
         _ => requested,
     }
-}
-
-/// `ROSEMARY_DYLD_INSERT_FORCE=1` in the host's environment: insert into an
-/// image dyld would refuse to. Never read from the guest's environment, so a
-/// guest cannot lift its own restriction.
-fn insertion_forced() -> bool {
-    std::env::var("ROSEMARY_DYLD_INSERT_FORCE").is_ok_and(|v| v == "1")
 }
 
 /// A source that searches the guest's `DYLD_LIBRARY_PATH` before anything else
@@ -1909,22 +1898,8 @@ fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
     let objc = machish::resolve::OBJC_RUNTIME_PREFIXES
         .iter()
         .any(|prefix| mangled.starts_with(prefix));
-    if let Some(addr) = objc.then(|| crate::objc::host::symbol(name)).flatten() {
-        return Some(remember_native_symbol(addr, name, None));
-    }
-    // Last, so nothing a library of the program's own defines can displace what
-    // this runtime answers: a global search covers those libraries too, the
-    // ones inserted ahead of the program among them.
-    program_image_symbol(mangled)
-}
-
-/// `mangled` (the Mach-O spelling) in the dylibs the executable was linked with.
-fn program_image_symbol(mangled: &str) -> Option<u64> {
-    let images = PROGRAM_IMAGES.get()?;
-    images
-        .iter()
-        .find_map(|image| image.resolve(images, mangled, 0))
-        .map(|resolved| resolved.addr)
+    let addr = objc.then(|| crate::objc::host::symbol(name)).flatten()?;
+    Some(remember_native_symbol(addr, name, None))
 }
 
 /// `mangled` as a flat import binds it, through [`HostProviders::chain`].

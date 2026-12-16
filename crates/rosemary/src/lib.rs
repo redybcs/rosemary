@@ -32,7 +32,6 @@ pub mod fork;
 pub mod fxsave;
 pub mod heapcheck;
 pub mod host;
-pub mod hostbridge;
 pub mod interp;
 pub mod interpose;
 pub mod iret;
