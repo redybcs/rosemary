@@ -402,6 +402,8 @@ fn bootstrap() {
             "addScheduledHandler:" => add_command_handler, c"v24@0:8@?16";
             "status" => command_status, c"Q16@0:8";
             "presentDrawable:" => layer::present_drawable, c"v24@0:8@16";
+            "presentDrawable:atTime:" => present_drawable_timed, c"v32@0:8@16d24";
+            "presentDrawable:afterMinimumDuration:" => present_drawable_timed, c"v32@0:8@16d24";
             "blitCommandEncoder" => blit::new_blit_encoder, c"@16@0:8";
             "computeCommandEncoder" => compute::new_compute_encoder, c"@16@0:8";
             "renderCommandEncoderWithDescriptor:" => render::new_render_encoder, c"@24@0:8@16";
@@ -553,6 +555,14 @@ unsafe extern "C" fn device_registry_id(receiver: Id, _sel: Sel) -> u64 {
         )
     }
 }
+/// `-presentDrawable:atTime:` and `-presentDrawable:afterMinimumDuration:`,
+/// which ProMotion-aware games use to pace frames. Presented at once, like the
+/// untimed form; dropping them would never hand the drawable back to its ring.
+unsafe extern "C" fn present_drawable_timed(receiver: Id, sel: Sel, drawable: Id, _when: f64) {
+    // SAFETY: same receiver and drawable the untimed form takes.
+    unsafe { layer::present_drawable(receiver, sel, drawable) }
+}
+
 unsafe extern "C" fn device_working_set(receiver: Id, _sel: Sel) -> u64 {
     let _pool = HostPool::new();
     unsafe {
