@@ -68,7 +68,7 @@ pub use memory::Fill;
 pub use placement::Placement;
 pub use submit::{Batch, Commit, EventSignal};
 use trace::dump_spirv;
-pub use trace::{milestone, report_once, trace, trace_once};
+pub use trace::{milestone, report, report_once, trace, trace_once};
 
 type DescriptorLayoutKey = (Vec<(u32, vk::DescriptorType)>, vk::ShaderStageFlags, bool);
 type DescriptorLayouts = HashMap<DescriptorLayoutKey, vk::DescriptorSetLayout>;

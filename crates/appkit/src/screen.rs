@@ -2021,6 +2021,12 @@ pub fn mouse_is_associated() -> bool {
     ASSOCIATED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether the program holds the pointer for relative motion, either by
+/// disassociating it or by warping it back to one point after every move.
+pub fn pointer_is_captured() -> bool {
+    !mouse_is_associated() || recentring()
+}
+
 /// The last warp asked for while no window had the keyboard. A click on a
 /// window reaches the program before the window has the keyboard, and a game
 /// warps to its centre on that click: the warp is made when the keyboard

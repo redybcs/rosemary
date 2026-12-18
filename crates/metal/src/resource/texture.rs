@@ -329,6 +329,7 @@ pub(super) unsafe extern "C" fn descriptor_swizzle(receiver: Id, _sel: Sel) -> S
 /// Wrap an existing image as a Metal texture, for presentation, whose images
 /// are created and destroyed by the layer rather than by `-newTexture...`.
 pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format: u64) -> Id {
+    crate::latewarp::note_drawable(image.image);
     let descriptor = TextureDescriptor {
         texture_type: 2,
         pixel_format,

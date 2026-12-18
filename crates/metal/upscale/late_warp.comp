@@ -1,0 +1,244 @@
+#version 450
+// ROSEMARY_LATE_WARP: re-aim a rendered scene by the mouse motion made after
+// its camera was set. Each output pixel's ray in the turned camera is traced
+// back to the source pixel whose depth puts it there: in this frame, or where
+// this frame never saw it, in the frame warped before it.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D scene;
+layout(binding = 1, rgba16f) uniform writeonly image2D warped;
+layout(binding = 2, std430) readonly buffer Depth { float depth[]; };
+// The pointer odometer as this frame's warp latched it, in fixed point.
+layout(binding = 3, std430) readonly buffer Mouse { uint mouse[2]; };
+layout(binding = 4) uniform sampler2D history;
+layout(binding = 5, std430) readonly buffer HistoryDepth { float history_depth[]; };
+
+layout(push_constant) uniform Params {
+    // The camera's basis in world space: right, up and back (it looks down -back).
+    vec4 right;
+    vec4 up;
+    vec4 back;
+    // x, y focal scales, near plane, distance to the point the camera orbits.
+    vec4 lens;
+    // Radians of yaw and pitch per odometer unit, and the pitch limit.
+    vec4 gain;
+    // The odometer when the camera was set, and the image size.
+    uvec4 base;
+    // The previous frame's camera: right (w is 1 when there is one), back,
+    // and its position less this frame's. Its up is back x right.
+    vec4 history_right;
+    vec4 history_back;
+    vec4 history_offset;
+    // Odometer steps the turn is predicted to add before the frame is shown.
+    vec4 ahead;
+} p;
+
+const int STEPS = 6;
+// A solve this close to its target, in pixels, found a surface that lands there.
+const float CONVERGED = 0.75;
+// Neighbouring texels whose distances differ by more than this share no
+// surface, and blending them draws one object's colour over another.
+const float EDGE = 0.1;
+// Pixels turned in from beyond the frame show the frame as it was drawn there,
+// dithered into the warped picture across a band this wide, in pixels.
+const float BAND = 16.0;
+
+// The turned camera, and how far the orbit moved it.
+struct Turned {
+    vec3 r;
+    vec3 u;
+    vec3 b;
+    vec3 moved;
+};
+
+// A frame to read from: its camera, and where that camera stood relative to
+// the one this frame was drawn from.
+struct Source {
+    bool past;
+    vec3 r;
+    vec3 u;
+    vec3 b;
+    vec3 offset;
+};
+
+vec3 to_world(vec3 v, vec3 r, vec3 u, vec3 b) {
+    return r * v.x + u * v.y + b * v.z;
+}
+
+vec3 to_view(vec3 w, vec3 r, vec3 u, vec3 b) {
+    return vec3(dot(r, w), dot(u, w), dot(b, w));
+}
+
+// A view direction or point onto normalized device coordinates; `ok` is
+// false for one at or behind the camera.
+vec2 project(vec3 v, out bool ok) {
+    ok = v.z < -1e-5;
+    return vec2(p.lens.x * v.x, p.lens.y * v.y) / max(-v.z, 1e-5);
+}
+
+vec2 uv_of(vec2 ndc) {
+    return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+bool inside(vec2 ndc) {
+    return all(lessThanEqual(abs(ndc), vec2(1.0)));
+}
+
+// Keep a texel inside the frame, reflecting it back in.
+ivec2 mirror(ivec2 texel) {
+    ivec2 size = ivec2(p.base.zw);
+    texel = mix(texel, -texel - 1, lessThan(texel, ivec2(0)));
+    texel = mix(texel, 2 * size - texel - 1, greaterThanEqual(texel, size));
+    return clamp(texel, ivec2(0), size - 1);
+}
+
+// Reversed infinite Z: a stored depth is near / distance, zero at the sky.
+float texel_depth(bool past, ivec2 texel) {
+    texel = mirror(texel);
+    int at = texel.y * int(p.base.z) + texel.x;
+    return past ? history_depth[at] : depth[at];
+}
+
+float stored_depth(bool past, vec2 ndc) {
+    return texel_depth(past, ivec2(floor(uv_of(ndc) * vec2(p.base.zw))));
+}
+
+// A frame's colour at `from`: filtered within a surface, but across an edge
+// only the texel of the surface the solve chose.
+vec4 shade(bool past, vec2 from) {
+    vec2 uv = uv_of(from);
+    vec2 at = uv * vec2(p.base.zw) - 0.5;
+    ivec2 corner = ivec2(floor(at));
+    ivec2 texels[4] = ivec2[4](corner, corner + ivec2(1, 0), corner + ivec2(0, 1), corner + ivec2(1, 1));
+    float depths[4];
+    float lo = 1e9, hi = 0.0;
+    for (int i = 0; i < 4; i++) {
+        depths[i] = texel_depth(past, texels[i]);
+        lo = min(lo, depths[i]);
+        hi = max(hi, depths[i]);
+    }
+    if (hi - lo <= EDGE * hi) {
+        return past ? textureLod(history, uv, 0.0) : textureLod(scene, uv, 0.0);
+    }
+    float wanted = stored_depth(past, from);
+    int best = 0;
+    for (int i = 1; i < 4; i++) {
+        if (abs(depths[i] - wanted) < abs(depths[best] - wanted)) {
+            best = i;
+        }
+    }
+    ivec2 texel = mirror(texels[best]);
+    return past ? texelFetch(history, texel, 0) : texelFetch(scene, texel, 0);
+}
+
+// Walk from `seed` to the point of `s` whose surface lands on `target` in
+// the turned camera; `miss` is how far, in pixels, the last step still was.
+vec2 solve(Source s, vec2 target, vec2 seed, Turned t, out float miss) {
+    vec2 half_size = vec2(p.base.zw) * 0.5;
+    vec2 from = seed;
+    miss = 1e9;
+    for (int i = 0; i < STEPS; i++) {
+        vec3 dir = to_world(vec3(from.x / p.lens.x, from.y / p.lens.y, -1.0), s.r, s.u, s.b);
+        // A point a distance along `dir` from its camera, seen from the turned
+        // one and scaled by that distance: depth / near is its inverse.
+        vec3 seen = dir + stored_depth(s.past, from) / p.lens.z * (s.offset - t.moved);
+        bool ok;
+        vec2 lands = project(to_view(seen, t.r, t.u, t.b), ok);
+        if (!ok) {
+            break;
+        }
+        vec2 error = target - lands;
+        miss = length(error * half_size);
+        from += error;
+    }
+    return from;
+}
+
+// Solve `s` from two seeds, where the sky would come from and where the
+// pixel already is. `hit` when a surface the frame saw lands on `target`;
+// otherwise the farther of the two, the one a hidden pixel lay behind.
+vec2 find(Source s, vec2 target, Turned t, out bool hit) {
+    vec3 ray = vec3(target.x / p.lens.x, target.y / p.lens.y, -1.0);
+    bool ok;
+    vec2 far_seed = project(to_view(to_world(ray, t.r, t.u, t.b), s.r, s.u, s.b), ok);
+    if (!ok) {
+        far_seed = target;
+    }
+    float miss_a, miss_b;
+    vec2 a = solve(s, target, far_seed, t, miss_a);
+    vec2 b = solve(s, target, target, t, miss_b);
+    float depth_a = stored_depth(s.past, a), depth_b = stored_depth(s.past, b);
+    bool hit_a = miss_a < CONVERGED && inside(a);
+    bool hit_b = miss_b < CONVERGED && inside(b);
+    hit = hit_a || hit_b;
+    if (hit_a && hit_b) {
+        // Two surfaces land here: the nearer hides the other.
+        return depth_a >= depth_b ? a : b;
+    }
+    if (hit) {
+        return hit_a ? a : b;
+    }
+    return depth_a <= depth_b ? a : b;
+}
+
+void main() {
+    ivec2 size = ivec2(p.base.zw);
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, size))) {
+        return;
+    }
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    // Wrapping odometer differences are exact as integers before they are not.
+    float dx = float(int(mouse[0] - p.base.x)) + p.ahead.x;
+    float dy = float(int(mouse[1] - p.base.y)) + p.ahead.y;
+    if (dx == 0.0 && dy == 0.0) {
+        imageStore(warped, at, textureLod(scene, uv, 0.0));
+        return;
+    }
+
+    vec3 r0 = p.right.xyz, u0 = p.up.xyz, b0 = p.back.xyz;
+    float yaw = p.gain.x * dx;
+    float pitch0 = asin(clamp(-b0.y, -1.0, 1.0));
+    float pitch = clamp(pitch0 + p.gain.y * dy, -p.gain.z, p.gain.z) - pitch0;
+    // Yaw turns about world up, pitch about the turned camera's right.
+    float cy = cos(yaw), sy = sin(yaw);
+    mat3 turn = mat3(cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy);
+    vec3 u = turn * u0;
+    vec3 f = turn * -b0;
+    float cp = cos(pitch), sp = sin(pitch);
+    Turned t;
+    t.r = turn * r0;
+    t.u = u * cp - f * sp;
+    t.b = -(f * cp + u * sp);
+    // An orbiting camera moves with its turn: it stays `lens.w` behind its pivot.
+    t.moved = p.lens.w * (t.b - b0);
+
+    vec2 target = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    Source now = Source(false, r0, u0, b0, vec3(0.0));
+    bool hit;
+    vec2 from = find(now, target, t, hit);
+    if (!hit && p.history_right.w > 0.0) {
+        vec3 hr = p.history_right.xyz, hb = p.history_back.xyz;
+        Source before = Source(true, hr, cross(hb, hr), hb, p.history_offset.xyz);
+        bool seen;
+        vec2 past = find(before, target, t, seen);
+        if (seen) {
+            imageStore(warped, at, shade(true, past));
+            return;
+        }
+    }
+    if (!inside(from)) {
+        // Nothing was drawn there. As Reflex 2 does, show what was drawn at
+        // this spot, dithered with the warped picture's edge where they meet.
+        float beyond = max(abs(from.x) - 1.0, abs(from.y) - 1.0) * float(max(size.x, size.y)) * 0.5;
+        float noise = fract(52.9829189 * fract(dot(vec2(at), vec2(0.06711056, 0.00583715))));
+        if (noise >= beyond / BAND) {
+            imageStore(warped, at, shade(false, clamp(from, vec2(-1.0), vec2(1.0))));
+        } else {
+            imageStore(warped, at, textureLod(scene, uv, 0.0));
+        }
+        return;
+    }
+    imageStore(warped, at, shade(false, from));
+}

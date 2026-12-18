@@ -12,6 +12,7 @@ mod gpu;
 mod hash;
 mod heap;
 mod latency;
+mod latewarp;
 mod library;
 #[cfg(target_os = "macos")]
 mod native;

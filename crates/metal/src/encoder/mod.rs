@@ -357,6 +357,10 @@ pub(crate) struct Encoder {
     /// slot was last given, for a later `-setBufferOffset:`.
     capture_constants: Vec<crate::capture::Constants>,
     capture_buffers: Vec<((usize, usize), Id)>,
+    /// `ROSEMARY_LATE_WARP`: the pass being recorded, if it may be a scene,
+    /// and the buffer at its vertex slot 0, where its camera would be.
+    late_warp: Option<crate::latewarp::Candidate>,
+    late_warp_buffer: Id,
     /// Where the pass being recorded writes its visibility results.
     visibility: Option<VisibilityTarget>,
     /// The pipeline variant the last draw or dispatch used, with the state

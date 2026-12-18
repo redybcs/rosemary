@@ -284,6 +284,15 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         ));
         return std::ptr::null_mut();
     }
+    if crate::latewarp::enabled()
+        && let Some(frame) = layer_frame(receiver)
+    {
+        // The display's own rate: `ROSEMARY_SCREEN_REFRESH_RATE` may lift
+        // the one the program sees far above it.
+        if let Some(rate) = sdl3::video::cached_window_host_refresh_rate(frame.window) {
+            crate::latewarp::note_refresh_rate(rate);
+        }
+    }
     // Read before the cache is locked: either may run guest code.
     let refresh = (display_sync() && send_flag(receiver, "displaySyncEnabled") != 0).then(|| {
         let rate = layer_frame(receiver)

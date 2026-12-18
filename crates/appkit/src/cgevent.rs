@@ -277,8 +277,19 @@ pub unsafe extern "C" fn CGEventPost(_tap: u32, event: CFTypeRef) {
 /// Pointer motion since `CGGetLastMouseDelta` last read it, in whole points.
 static DELTA: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
 
+/// Told of each host relative motion as it arrives, before any frame reads it.
+static MOTION_OBSERVER: std::sync::OnceLock<fn(f32, f32)> = std::sync::OnceLock::new();
+
+/// Have `observer` told of every relative motion. Only the first one is kept.
+pub fn observe_mouse_motion(observer: fn(f32, f32)) {
+    let _ = MOTION_OBSERVER.set(observer);
+}
+
 /// Record a host motion event's relative movement.
 pub fn note_mouse_delta(dx: f32, dy: f32) {
+    if let Some(observer) = MOTION_OBSERVER.get() {
+        observer(dx, dy);
+    }
     let mut delta = DELTA.lock().unwrap_or_else(|e| e.into_inner());
     delta.0 += dx;
     delta.1 += dy;

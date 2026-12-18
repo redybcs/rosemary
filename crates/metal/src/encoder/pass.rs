@@ -1210,6 +1210,12 @@ pub(crate) fn begin_render_pass(
 ) {
     let command = encoder.command();
     let gpu = command.gpu;
+    if crate::latewarp::enabled() && !secondary {
+        crate::latewarp::before_pass(gpu, command.command_buffer, descriptor);
+        encoder.late_warp = crate::latewarp::candidate(descriptor);
+        encoder.late_warp_buffer = std::ptr::null_mut();
+    }
+    let command = encoder.command();
 
     let attachments = match gather_attachments(gpu, descriptor) {
         Ok(attachments) => attachments,

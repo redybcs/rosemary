@@ -279,6 +279,10 @@ impl Encoder {
     }
 
     pub(super) fn set_buffer(&mut self, stage: usize, index: usize, buffer: Id, offset: u64) {
+        if self.late_warp.is_some() && (stage, index) == (VERTEX, 0) {
+            self.late_warp_buffer = buffer;
+            self.look_for_camera(offset);
+        }
         if self.captures_constants() {
             self.capture_buffers
                 .retain(|(slot, _)| *slot != (stage, index));
@@ -304,6 +308,9 @@ impl Encoder {
     }
 
     pub(super) fn set_buffer_offset(&mut self, stage: usize, index: usize, offset: u64) {
+        if self.late_warp.is_some() && (stage, index) == (VERTEX, 0) {
+            self.look_for_camera(offset);
+        }
         if self.captures_constants()
             && let Some(&(_, buffer)) = self
                 .capture_buffers
@@ -351,6 +358,34 @@ impl Encoder {
         if self.capture_pass.is_some() {
             self.note_capture_read(stage, index, texture);
         }
+    }
+
+    /// `ROSEMARY_LATE_WARP`: look for a camera at `offset` of the buffer at
+    /// vertex slot 0, as the host sees it now.
+    fn look_for_camera(&mut self, offset: u64) {
+        let buffer = self.late_warp_buffer;
+        let Some(candidate) = self.late_warp.as_mut().filter(|c| c.wants_camera()) else {
+            return;
+        };
+        if buffer.is_null() {
+            return;
+        }
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let inner = &unsafe { object::body_ref::<Buffer>(buffer) }.inner;
+        let length = crate::latewarp::CAMERA_BYTES as u64;
+        if inner.contents.is_null()
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > inner.length)
+        {
+            return;
+        }
+        // SAFETY: the mapping covers `inner.length` bytes, and the camera's
+        // bytes end within it.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(inner.contents.add(offset as usize), length as usize)
+        };
+        candidate.look(bytes);
     }
 
     /// Whether this pass is captured and has a depth target: a 3D pass, whose

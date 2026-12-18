@@ -42,6 +42,8 @@ impl Encoder {
             capture_reads: Vec::new(),
             capture_constants: Vec::new(),
             capture_buffers: Vec::new(),
+            late_warp: None,
+            late_warp_buffer: std::ptr::null_mut(),
             visibility: None,
             render_variant: None,
             variant_stale: true,
@@ -164,6 +166,10 @@ impl Encoder {
             let reads = std::mem::take(&mut encoder.capture_reads);
             let constants = std::mem::take(&mut encoder.capture_constants);
             encoder.capture_buffers.clear();
+            encoder.late_warp_buffer = std::ptr::null_mut();
+            if let Some(candidate) = encoder.late_warp.take() {
+                crate::latewarp::scene_ended(candidate);
+            }
             if let Some(pass) = encoder.capture_pass.take() {
                 crate::capture::log_pass(pass, &targets, &reads, &super::state::STAGE_NAMES);
                 crate::capture::write_constants(pass, &constants);

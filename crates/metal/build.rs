@@ -1,6 +1,7 @@
 //! The presentation upscalers: their compute shaders, compiled to SPIR-V with
 //! glslc, and RAVU-Zoom's two trained weight tables, converted from the mpv
-//! hook they ship in to the half floats the shader samples.
+//! hook they ship in to the half floats the shader samples. Also the late
+//! warp's shader, which lives beside them.
 //!
 //! glslc is required: a build without it would ship without the upscalers and
 //! quietly fall back to a linear blit, so it fails instead.
@@ -14,12 +15,13 @@ const SHADERS: [(&str, &str, &[&str]); 3] = [
     ("sharpen.comp", "sharpen.spv", &[]),
 ];
 const HOOK: &str = "ravu-zoom-ar-r2-rgb.hook";
+const LATE_WARP: (&str, &str, &[&str]) = ("late_warp.comp", "late_warp.spv", &[]);
 
 fn main() {
     let source = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("upscale");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=GLSLC");
-    for (file, _, _) in SHADERS {
+    for &(file, _, _) in SHADERS.iter().chain([&LATE_WARP]) {
         println!("cargo:rerun-if-changed={}", source.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", source.join(HOOK).display());
@@ -54,11 +56,16 @@ fn main() {
         };
     }
     std::fs::write(out.join("upscale.rs"), module).unwrap();
+    std::fs::write(
+        out.join("late_warp.rs"),
+        "pub static LATE_WARP: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/late_warp.spv\"));\n",
+    )
+    .unwrap();
 }
 
 fn compile_shaders(source: &Path, out: &Path) -> bool {
     let glslc = std::env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
-    for (file, spv, defines) in SHADERS {
+    for &(file, spv, defines) in SHADERS.iter().chain([&LATE_WARP]) {
         let status = Command::new(&glslc)
             .args(["-fshader-stage=compute", "--target-env=vulkan1.1", "-O"])
             .args(defines)

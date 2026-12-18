@@ -56,6 +56,11 @@ pub fn trace(message: impl std::fmt::Display) {
 /// Report a failure the guest is about to see, once per message, whether or
 /// not tracing is on: a program handed nil often crashes on it with nothing
 /// else to say why.
+/// Print `message` whether or not tracing is on, every time.
+pub fn report(message: impl std::fmt::Display) {
+    eprintln!("rosemary: Metal: {message}");
+}
+
 pub fn report_once(message: impl std::fmt::Display) {
     use std::sync::Mutex;
     static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
