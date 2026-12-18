@@ -8,6 +8,8 @@ pub(super) const COMPUTE: usize = 0;
 pub(super) const VERTEX: usize = 1;
 
 pub(super) const FRAGMENT: usize = 2;
+/// Each stage's name, by its index above, for diagnostics.
+pub(super) const STAGE_NAMES: [&str; 3] = ["kernel", "vertex", "fragment"];
 
 pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
     // SAFETY: an encoder of this crate's.
@@ -77,6 +79,12 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
         offset: copy.1,
         length: length as u32,
     });
+    if crate::capture::enabled() {
+        let bytes = source.to_vec();
+        encoder.emit(Op::Call(Box::new(move |encoder| {
+            encoder.note_capture_constants(STAGE, index as usize, 0, 0, bytes);
+        })));
+    }
 }
 
 pub(super) unsafe extern "C" fn set_buffer_offset<const STAGE: usize>(
@@ -271,6 +279,14 @@ impl Encoder {
     }
 
     pub(super) fn set_buffer(&mut self, stage: usize, index: usize, buffer: Id, offset: u64) {
+        if self.captures_constants() {
+            self.capture_buffers
+                .retain(|(slot, _)| *slot != (stage, index));
+            if !buffer.is_null() {
+                self.capture_buffers.push(((stage, index), buffer));
+                self.snapshot_buffer(stage, index, buffer, offset);
+            }
+        }
         self.dirty.insert(Table::Buffers, stage, index);
         self.buffers[stage][index] = if buffer.is_null() {
             BufferBinding::default()
@@ -288,6 +304,14 @@ impl Encoder {
     }
 
     pub(super) fn set_buffer_offset(&mut self, stage: usize, index: usize, offset: u64) {
+        if self.captures_constants()
+            && let Some(&(_, buffer)) = self
+                .capture_buffers
+                .iter()
+                .find(|(slot, _)| *slot == (stage, index))
+        {
+            self.snapshot_buffer(stage, index, buffer, offset);
+        }
         self.dirty.insert(Table::Buffers, stage, index);
         let slot = &mut self.buffers[stage][index];
         slot.offset = offset;
@@ -324,6 +348,90 @@ impl Encoder {
             self.dirty.insert(Table::Textures, stage, index);
         }
         self.note_read(texture);
+        if self.capture_pass.is_some() {
+            self.note_capture_read(stage, index, texture);
+        }
+    }
+
+    /// Whether this pass is captured and has a depth target: a 3D pass, whose
+    /// constants may hold its camera.
+    fn captures_constants(&self) -> bool {
+        self.capture_pass.is_some() && self.capture_targets.iter().any(|t| t.role == "d")
+    }
+
+    /// Keep a window of a bound buffer's CPU-visible bytes from `offset`.
+    fn snapshot_buffer(&mut self, stage: usize, index: usize, buffer: Id, offset: u64) {
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let inner = &unsafe { object::body_ref::<Buffer>(buffer) }.inner;
+        if inner.contents.is_null() || offset >= inner.length {
+            return;
+        }
+        let length = (inner.length - offset).min(crate::capture::CONSTANTS_WINDOW) as usize;
+        // SAFETY: the mapping covers `inner.length` bytes, and the window
+        // ends within it.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(inner.contents.add(offset as usize), length) };
+        self.note_capture_constants(stage, index, buffer as u64, offset, bytes.to_vec());
+    }
+
+    /// Record constants for `passNNNN-constants.bin`, once per slot and content.
+    pub(super) fn note_capture_constants(
+        &mut self,
+        stage: usize,
+        index: usize,
+        buffer: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) {
+        if !self.captures_constants() {
+            return;
+        }
+        let known = self
+            .capture_constants
+            .iter()
+            .any(|seen| (seen.stage, seen.index) == (stage, index) && seen.bytes == bytes);
+        if !known {
+            self.capture_constants.push(crate::capture::Constants {
+                stage,
+                index,
+                buffer,
+                offset,
+                bytes,
+            });
+        }
+    }
+
+    /// Remember a texture a captured pass binds, by the image it sees into.
+    fn note_capture_read(&mut self, stage: usize, index: usize, texture: Id) {
+        let mut root = texture;
+        while !root.is_null() {
+            // SAFETY: only textures of this crate's are bound, and a view
+            // retains the texture it sees into.
+            let body = unsafe { object::body_ref::<Texture>(root) };
+            if body.parent.is_null() {
+                break;
+            }
+            root = body.parent;
+        }
+        if root.is_null() {
+            return;
+        }
+        // SAFETY: as above.
+        let image = &unsafe { object::body_ref::<Texture>(root) }.image;
+        let read = crate::capture::Read {
+            stage,
+            index,
+            image: image.image,
+            width: image.width,
+            height: image.height,
+            format: image.format,
+        };
+        let known = self.capture_reads.iter().any(|seen| {
+            (seen.stage, seen.index, seen.image) == (read.stage, read.index, read.image)
+        });
+        if !known {
+            self.capture_reads.push(read);
+        }
     }
 
     pub(super) fn set_sampler(&mut self, stage: usize, index: usize, sampler: Id) {

@@ -351,6 +351,12 @@ pub(crate) struct Encoder {
     /// and the ordinal the capture of this pass is named by.
     capture_targets: Vec<crate::capture::Target>,
     capture_pass: Option<u64>,
+    /// The textures a captured pass binds for reading, for `passes.log`.
+    capture_reads: Vec<crate::capture::Read>,
+    /// The constants a captured pass with depth binds, and the buffer each
+    /// slot was last given, for a later `-setBufferOffset:`.
+    capture_constants: Vec<crate::capture::Constants>,
+    capture_buffers: Vec<((usize, usize), Id)>,
     /// Where the pass being recorded writes its visibility results.
     visibility: Option<VisibilityTarget>,
     /// The pipeline variant the last draw or dispatch used, with the state

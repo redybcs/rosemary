@@ -45,6 +45,32 @@ pub(crate) struct Target {
     pub role: String,
 }
 
+/// A texture a captured pass binds for reading, by the image it sees into.
+pub(crate) struct Read {
+    /// The encoder's stage table, as `crate::encoder` numbers them.
+    pub stage: usize,
+    pub index: usize,
+    pub image: vk::Image,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+}
+
+/// Constant data a captured pass binds: `setBytes:` copies, and a window of
+/// a bound buffer's CPU-visible contents from its offset. Read back as
+/// records of `passNNNN-constants.bin`; see [`write_constants`].
+pub(crate) struct Constants {
+    pub stage: usize,
+    pub index: usize,
+    /// The `MTLBuffer` it came from, or zero for `setBytes:`.
+    pub buffer: u64,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// The most of a bound buffer one record keeps, Metal's `setBytes:` limit.
+pub(crate) const CONSTANTS_WINDOW: u64 = 4096;
+
 #[inline(always)]
 fn directory() -> Option<&'static std::path::Path> {
     #[dynamic]
@@ -157,6 +183,72 @@ pub(crate) fn record(
             target.format
         ),
     })
+}
+
+/// Append one line naming a captured pass's attachments and the textures it
+/// read to `passes.log`, so which pass samples which can be followed by the
+/// image ids the capture files carry.
+pub(crate) fn log_pass(pass: u64, targets: &[Target], reads: &[Read], stage_names: &[&str]) {
+    use std::io::Write;
+    let Some(directory) = directory() else {
+        return;
+    };
+    let mut line = format!("pass{pass:04}");
+    for target in targets {
+        line += &format!(
+            " {}=img{:x}:{}x{}:{:?}",
+            target.role,
+            ash::vk::Handle::as_raw(target.image),
+            target.width,
+            target.height,
+            target.format
+        );
+    }
+    line += " reads";
+    for read in reads {
+        let stage = stage_names.get(read.stage).copied().unwrap_or("?");
+        line += &format!(
+            " {stage}{}=img{:x}:{}x{}:{:?}",
+            read.index,
+            ash::vk::Handle::as_raw(read.image),
+            read.width,
+            read.height,
+            read.format
+        );
+    }
+    line.push('\n');
+    let _ = std::fs::create_dir_all(directory);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("passes.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Write a captured pass's constants, in the order they were bound, as
+/// little-endian records: stage `u8`, a zero `u8`, index `u16`, length `u32`,
+/// buffer `u64`, offset `u64`, then the bytes.
+pub(crate) fn write_constants(pass: u64, constants: &[Constants]) {
+    let Some(directory) = directory() else {
+        return;
+    };
+    if constants.is_empty() {
+        return;
+    }
+    let mut out = Vec::new();
+    for record in constants {
+        out.push(record.stage as u8);
+        out.push(0);
+        out.extend_from_slice(&(record.index as u16).to_le_bytes());
+        out.extend_from_slice(&(record.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&record.buffer.to_le_bytes());
+        out.extend_from_slice(&record.offset.to_le_bytes());
+        out.extend_from_slice(&record.bytes);
+    }
+    let _ = std::fs::create_dir_all(directory);
+    let _ = std::fs::write(directory.join(format!("pass{pass:04}-constants.bin")), out);
 }
 
 /// Hand completed capture buffers to the filesystem worker. Retirement must

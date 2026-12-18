@@ -39,6 +39,9 @@ impl Encoder {
             pending_depth_stencil_bridges: Vec::new(),
             capture_targets: Vec::new(),
             capture_pass: None,
+            capture_reads: Vec::new(),
+            capture_constants: Vec::new(),
+            capture_buffers: Vec::new(),
             visibility: None,
             render_variant: None,
             variant_stale: true,
@@ -158,7 +161,12 @@ impl Encoder {
             // Captures write buffers.
             encoder.writes_elsewhere |= encoder.capture_pass.is_some();
             let targets = std::mem::take(&mut encoder.capture_targets);
+            let reads = std::mem::take(&mut encoder.capture_reads);
+            let constants = std::mem::take(&mut encoder.capture_constants);
+            encoder.capture_buffers.clear();
             if let Some(pass) = encoder.capture_pass.take() {
+                crate::capture::log_pass(pass, &targets, &reads, &super::state::STAGE_NAMES);
+                crate::capture::write_constants(pass, &constants);
                 for target in &targets {
                     if let Some(capture) = crate::capture::record(
                         command.gpu,
