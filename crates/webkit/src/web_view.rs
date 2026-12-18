@@ -52,6 +52,9 @@ struct View {
     custom_user_agent: Option<String>,
     /// `-pageZoom`, the scale of the whole page.
     page_zoom: f64,
+    /// `-allowsLinkPreview`. Previews open from a Force Touch, which no host
+    /// input here produces, so the value only reads back.
+    allows_link_preview: bool,
     /// Set for a view the bridge shows, which has no `page`.
     bridged: Option<bridged::Page>,
 }
@@ -1012,6 +1015,14 @@ unsafe extern "C" fn set_page_zoom(receiver: Id, _sel: Sel, zoom: f64) {
     }
 }
 
+unsafe extern "C" fn allows_link_preview(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(with_object(receiver, |v| v.allows_link_preview).unwrap_or(true))
+}
+
+unsafe extern "C" fn set_allows_link_preview(receiver: Id, _sel: Sel, allows: u8) {
+    with_object(receiver, |v| v.allows_link_preview = allows != 0);
+}
+
 /// `agent` as WPE WebKit accepts it for the `User-Agent` header.
 ///
 /// WPE WebKit refuses a user agent that is not a list of `product/version`
@@ -1265,6 +1276,7 @@ unsafe extern "C" fn init_with_frame_configuration(
             cursor: None,
             custom_user_agent: None,
             page_zoom: DEFAULT_PAGE_ZOOM,
+            allows_link_preview: true,
             bridged: bridge.map(|_| bridged::Page::default()),
         })
     });
@@ -2240,6 +2252,8 @@ pub fn install() {
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
         "pageZoom" => page_zoom, c"d16@0:8";
         "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
+        "allowsLinkPreview" => allows_link_preview, c"c16@0:8";
+        "setAllowsLinkPreview:" => set_allows_link_preview, c"v20@0:8c16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
         "acceptsFirstResponder" => yes, c"c16@0:8";
         "becomeFirstResponder" => become_first_responder, c"c16@0:8";

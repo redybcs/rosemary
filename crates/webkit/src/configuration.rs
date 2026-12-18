@@ -15,6 +15,10 @@ pub struct Configuration {
     data_store: usize,
     preferences: usize,
     pub application_name: Option<String>,
+    /// `WKAudiovisualMediaTypes`; macOS defaults to none, iOS to all.
+    // FIXME (ACCURACY): stored only. WPE WebKit's autoplay policy is left at
+    // its default, which lets media play without a gesture, as this default does.
+    media_types_requiring_user_action: u64,
 }
 
 #[derive(Clone)]
@@ -300,6 +304,18 @@ unsafe extern "C" fn application_name(receiver: Id, _sel: Sel) -> Id {
     match unsafe { configuration(receiver) }.and_then(|c| c.application_name.clone()) {
         Some(name) => engine::string(&name),
         None => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn media_types_requiring_user_action(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a configuration.
+    unsafe { configuration(receiver) }.map_or(0, |c| c.media_types_requiring_user_action)
+}
+
+unsafe extern "C" fn set_media_types_requiring_user_action(receiver: Id, _sel: Sel, types: u64) {
+    // SAFETY: a configuration.
+    if let Some(c) = unsafe { configuration(receiver) } {
+        c.media_types_requiring_user_action = types;
     }
 }
 
@@ -690,6 +706,8 @@ pub fn install() {
         "setPreferences:" => set_preferences, c"v24@0:8@16";
         "applicationNameForUserAgent" => application_name, c"@16@0:8";
         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
+        "mediaTypesRequiringUserActionForPlayback" => media_types_requiring_user_action, c"Q16@0:8";
+        "setMediaTypesRequiringUserActionForPlayback:" => set_media_types_requiring_user_action, c"v24@0:8Q16";
     });
 
     let controller = controller_class();
