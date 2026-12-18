@@ -22,6 +22,8 @@ pub mod x11_frame;
 pub mod wayland_mask;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_present;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_overlay;
 pub mod x11_mask;
 
 pub mod init {
@@ -2691,6 +2693,13 @@ pub mod video {
                 super::claim_video_thread();
                 settle_x11_scale();
                 apply_presence(presence());
+                if let Some(name) = DISPLAY_NAME
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                {
+                    apply_display_name(name);
+                }
             }
         }
         *up
@@ -2835,6 +2844,29 @@ pub mod video {
         if *up {
             apply_presence(presence);
         }
+    }
+
+    static DISPLAY_NAME: std::sync::Mutex<Option<std::ffi::CString>> = std::sync::Mutex::new(None);
+
+    /// Name the process as the host lists it - in the Dock, the menu bar and
+    /// Activity Monitor - now if video is up and when it comes up otherwise.
+    ///
+    /// Not part of [`super::set_app_metadata`], which SDL reads for itself: on
+    /// macOS the host's list of applications belongs to LaunchServices, which
+    /// SDL never tells.
+    pub fn set_display_name(name: &std::ffi::CStr) {
+        let up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
+        *DISPLAY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
+        if *up {
+            apply_display_name(name);
+        }
+    }
+
+    fn apply_display_name(name: &std::ffi::CStr) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_display_name(name);
+        #[cfg(not(target_os = "macos"))]
+        let _ = name;
     }
 
     fn apply_presence(presence: Presence) {
