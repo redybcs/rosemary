@@ -148,17 +148,33 @@ fn notification_class() -> &'static Class {
 /// `name` is text rather than an `NSString` because every caller here has text:
 /// the constants are `&'static str` in this crate and in AppKit.
 pub fn make(name: &str, object: Id, user_info: Id) -> Id {
+    objc::arc::autorelease(create(name, object, user_info))
+}
+
+/// [`make`], owned by the caller.
+fn create(name: &str, object: Id, user_info: Id) -> Id {
     crate::bootstrap();
     // SAFETY: `Notification` is the layout `notification_class` was registered
     // with, and its first field is the `isa`.
     let n = unsafe { corefoundation::base::allocate::<Notification>(notification_class()) };
     // SAFETY: freshly allocated, and every field is written before it is read.
     unsafe {
-        (*n).name = objc::arc::retain(crate::string::from_str(name));
+        (*n).name = crate::string::from_str(name);
         (*n).object = objc::arc::retain(object);
         (*n).user_info = objc::arc::retain(user_info);
     }
-    objc::arc::autorelease(n as Id)
+    n as Id
+}
+
+/// `-dealloc`. A subclass may keep its state anywhere, so only the fields of
+/// this crate's own layout are released.
+unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+    if let Some(n) = own_fields(receiver) {
+        for field in [n.name, n.object, n.user_info] {
+            objc::arc::release(field);
+        }
+    }
+    objc::arc::finalize(receiver);
 }
 
 /// Post `name` to every observer that asked for it.
@@ -197,13 +213,11 @@ fn post_to(center: Id, name: &str, object: Id, user_info: Id) {
              {center:p}"
         );
     }
-    deliver_to_all(
-        center,
-        make(name, object, user_info),
-        name,
-        object,
-        user_info,
-    );
+    // Released here and not by a pool: an object may post from its own
+    // `-dealloc`, and a pool would release it after it is freed.
+    let notification = create(name, object, user_info);
+    deliver_to_all(center, notification, name, object, user_info);
+    objc::arc::release(notification);
 }
 
 /// Hand `notification`, whose fields are `name`, `object` and `user_info`, to
@@ -833,6 +847,7 @@ pub(crate) fn install() {
         "name" => name, c"@16@0:8";
         "object" => object, c"@16@0:8";
         "userInfo" => user_info, c"@16@0:8";
+        "dealloc" => dealloc, c"v16@0:8";
     });
     class_methods!(notification, {
         "notificationWithName:object:" => notification_with_name, c"@32@0:8@16@24";
@@ -1105,6 +1120,25 @@ mod tests {
 
     unsafe extern "C" fn subclass_nil(_receiver: Id, _sel: Sel) -> Id {
         std::ptr::null_mut()
+    }
+
+    /// A posted notification must not keep its sender alive, or no window that
+    /// was ever shown could be freed.
+    #[test]
+    fn a_post_leaves_its_object_and_user_info_unretained() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSObject").expect("NSObject");
+        let object = objc::object::create_instance(class, 0);
+        let user_info = objc::object::create_instance(class, 0);
+        let pool = objc::arc::pool_push();
+        post("RosemaryReleasedNotification", object, user_info);
+        make("RosemaryReleasedNotification", object, user_info);
+        assert_eq!(objc::arc::retain_count(object), 2);
+        objc::arc::pool_pop(pool);
+        assert_eq!(objc::arc::retain_count(object), 1);
+        assert_eq!(objc::arc::retain_count(user_info), 1);
+        objc::arc::release(object);
+        objc::arc::release(user_info);
     }
 
     /// A subclass of `NSNotification` keeps its state where it likes and

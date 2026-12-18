@@ -261,6 +261,45 @@ mod tests {
         }
     }
 
+    /// A web view holds a web process, so one that outlives the window it was
+    /// closed with is an expensive leak.
+    #[test]
+    fn a_web_view_goes_with_the_window_that_showed_it() {
+        // SAFETY: as `web_view_is_a_view_that_keeps_its_configuration`.
+        unsafe { std::env::set_var("ROSEMARY_WEBKIT", "0") };
+        bootstrap();
+        let pool = objc::arc::pool_push();
+        let inner = objc::arc::pool_push();
+        let frame = foundation::geometry::NSRect {
+            origin: foundation::geometry::NSPoint { x: 0.0, y: 0.0 },
+            size: foundation::geometry::NSSize {
+                width: 30.0,
+                height: 40.0,
+            },
+        };
+        let make = |name| objc::object::create_instance(objc::class::lookup(name).unwrap(), 0);
+        let mut weak: Id = std::ptr::null_mut();
+        // SAFETY: each message is sent with its method's prototype.
+        unsafe {
+            let window = send!(make(c"NSWindow"), "initWithContentRect:styleMask:backing:defer:",
+                frame => foundation::geometry::NSRect, 0usize => usize, 2usize => usize,
+                0u8 => u8; Id);
+            let configuration = make(c"WKWebViewConfiguration");
+            let configuration = send!(configuration, "init"; Id);
+            let view = send!(make(c"WKWebView"), "initWithFrame:configuration:",
+                frame => foundation::geometry::NSRect, configuration => Id; Id);
+            objc::arc::store_weak(&mut weak, view);
+            send!(window, "setContentView:", view => Id; ());
+            objc::arc::release(configuration);
+            objc::arc::release(view);
+            objc::arc::release(window);
+        }
+        objc::arc::pool_pop(inner);
+        assert!(weak.is_null(), "the web view outlived its window");
+        objc::arc::destroy_weak(&mut weak);
+        objc::arc::pool_pop(pool);
+    }
+
     #[test]
     fn user_scripts_keep_their_source_and_injection_point() {
         bootstrap();
