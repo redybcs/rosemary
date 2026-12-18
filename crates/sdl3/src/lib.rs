@@ -5344,6 +5344,29 @@ pub mod video {
             .and_then(|rates| rates.get(&(window as usize)).copied().flatten())
     }
 
+    /// The rate each window's display really refreshes at, which
+    /// `ROSEMARY_SCREEN_REFRESH_RATE` does not replace: when a frame is shown.
+    static WINDOW_HOST_REFRESH_RATES: std::sync::Mutex<
+        Option<std::collections::HashMap<usize, Option<f32>>>,
+    > = std::sync::Mutex::new(None);
+
+    pub fn cached_window_host_refresh_rate(window: Window) -> Option<f32> {
+        WINDOW_HOST_REFRESH_RATES
+            .lock()
+            .expect("window host refresh rates")
+            .as_ref()
+            .and_then(|rates| rates.get(&(window as usize)).copied().flatten())
+    }
+
+    fn publish_host_rates(windows: &[Window], rates: Vec<(usize, Option<f32>)>) {
+        let mut cache = WINDOW_HOST_REFRESH_RATES
+            .lock()
+            .expect("window host refresh rates");
+        let cache = cache.get_or_insert_with(std::collections::HashMap::new);
+        cache.retain(|key, _| windows.iter().any(|window| *key == *window as usize));
+        cache.extend(rates);
+    }
+
     /// Called only by the AppKit pump on the main video thread. Query newly
     /// created windows once, not every 250ms: SDL display queries can block
     /// an entire guest frame, especially when many windows are present.
@@ -5364,15 +5387,20 @@ pub mod video {
                 })
                 .collect()
         };
-        let new_rates: Vec<(usize, Option<f32>)> = unknown
+        let host_rates: Vec<(usize, Option<f32>)> = unknown
             .into_iter()
             .map(|window| {
                 let rate = display_for_window(window)
-                    .and_then(display_refresh_rate)
+                    .and_then(host_display_refresh_rate)
                     .filter(|rate| rate.is_finite() && *rate > 0.0);
                 (window as usize, rate)
             })
             .collect();
+        let new_rates: Vec<(usize, Option<f32>)> = host_rates
+            .iter()
+            .map(|&(window, rate)| (window, refresh_rate_override().or(rate)))
+            .collect();
+        publish_host_rates(windows, host_rates);
         let mut cache = WINDOW_REFRESH_RATES.lock().expect("window refresh rates");
         let cache = cache.get_or_insert_with(std::collections::HashMap::new);
         cache.retain(|key, _| windows.iter().any(|window| *key == *window as usize));
@@ -5396,11 +5424,17 @@ pub mod video {
                 let rate = display.and_then(|id| {
                     *by_display
                         .entry(id)
-                        .or_insert_with(|| display_refresh_rate(id))
+                        .or_insert_with(|| host_display_refresh_rate(id))
                 });
                 (window as usize, rate)
             })
             .collect();
+        let host_rates = results.clone();
+        let results: Vec<_> = results
+            .into_iter()
+            .map(|(window, rate)| (window, refresh_rate_override().or(rate)))
+            .collect();
+        publish_host_rates(windows, host_rates);
         let mut cache = WINDOW_REFRESH_RATES.lock().expect("window refresh rates");
         let cache = cache.get_or_insert_with(std::collections::HashMap::new);
         cache.retain(|key, _| windows.iter().any(|window| *key == *window as usize));
@@ -5795,9 +5829,11 @@ pub mod video {
     ///
     /// `ROSEMARY_SCREEN_REFRESH_RATE` replaces it for every display.
     pub fn display_refresh_rate(display: u32) -> Option<f32> {
-        if let Some(rate) = refresh_rate_override() {
-            return Some(rate);
-        }
+        refresh_rate_override().or_else(|| host_display_refresh_rate(display))
+    }
+
+    /// The rate `display` really refreshes at, whatever the override says.
+    pub fn host_display_refresh_rate(display: u32) -> Option<f32> {
         let f = api()?.SDL_GetDesktopDisplayMode?;
         // SAFETY: a display id; the mode belongs to SDL and outlives the read.
         let mode = unsafe { f(display) };
