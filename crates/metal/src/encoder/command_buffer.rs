@@ -397,7 +397,12 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
         completed_handlers: std::mem::take(&mut handle.completed_handlers),
         presents: std::mem::take(&mut handle.presents),
     };
+    let presents = !packet.presents.is_empty();
+    let gpu = handle.gpu;
     handle.commit(receiver, packet);
+    if let Some(latency) = &gpu.latency {
+        latency.committed(&gpu.device, presents);
+    }
 }
 
 /// End the recording of a command buffer the guest committed, and submit it.

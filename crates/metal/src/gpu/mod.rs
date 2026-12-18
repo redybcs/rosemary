@@ -94,6 +94,8 @@ struct DeviceCapabilities {
     extended_dynamic_state: bool,
     dynamic_rendering: bool,
     dynamic_raster: bool,
+    /// `VK_KHR_present_id`'s feature, which Reflex's markers are keyed by.
+    present_id: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -213,6 +215,8 @@ pub struct Gpu {
     host_query_reset: bool,
     /// Whether the device has timeline semaphores, which `MTLEvent`s are.
     pub(crate) timeline_semaphores: bool,
+    /// Reflex pacing, when `ROSEMARY_REFLEX` asks for it and the device has it.
+    pub(crate) latency: Option<crate::latency::Latency>,
     /// Command pools, descriptor pools and upload chunks whose submission has
     /// retired, kept for the next command buffer. A game commits several
     /// command buffers a frame, and creating and destroying each one's pool,
@@ -500,6 +504,10 @@ fn create_device(
         vertex_attribute_instance_rate_divisor: capabilities.vertex_attribute_divisor.into(),
         ..Default::default()
     };
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR {
+        present_id: capabilities.present_id.into(),
+        ..Default::default()
+    };
     let mut swapchain_maintenance1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT {
         swapchain_maintenance1: capabilities.swapchain_maintenance1.into(),
         ..Default::default()
@@ -555,6 +563,9 @@ fn create_device(
     }
     if capabilities.dynamic_raster {
         create_info = create_info.push_next(&mut dynamic_raster);
+    }
+    if capabilities.present_id {
+        create_info = create_info.push_next(&mut present_id);
     }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
@@ -702,6 +713,22 @@ impl Gpu {
             };
         if swapchain_maintenance1 {
             enabled.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
+        }
+        let reflex = crate::latency::requested().filter(|_| {
+            presents && has(ash::nv::low_latency2::NAME) && has(ash::khr::present_id::NAME) && {
+                let mut feature = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut feature);
+                // SAFETY: the extension is advertised and both structures
+                // live across the query.
+                unsafe { instance.get_physical_device_features2(physical, &mut features) };
+                feature.present_id == vk::TRUE
+            }
+        });
+        if reflex.is_some() {
+            enabled.push(ash::nv::low_latency2::NAME.as_ptr());
+            enabled.push(ash::khr::present_id::NAME.as_ptr());
+        } else if crate::latency::requested().is_some() {
+            report_once("Reflex off: the device lacks VK_NV_low_latency2 or VK_KHR_present_id");
         }
         let metal_objects = presents && has(ash::ext::metal_objects::NAME);
         if metal_objects {
@@ -949,6 +976,7 @@ impl Gpu {
                 extended_dynamic_state,
                 dynamic_rendering,
                 dynamic_raster,
+                present_id: reflex.is_some(),
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -971,6 +999,17 @@ impl Gpu {
             support,
         });
         let swapchain_api = presents.then(|| ash::khr::swapchain::Device::new(instance, &device));
+        let latency = match reflex.filter(|_| timeline_semaphores) {
+            // SAFETY: both extensions and timeline semaphores were enabled above.
+            Some(mode) => match unsafe { crate::latency::Latency::new(instance, &device, mode) } {
+                Ok(latency) => Some(latency),
+                Err(reason) => {
+                    trace(reason);
+                    None
+                }
+            },
+            None => None,
+        };
         let metal_objects =
             metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
@@ -1053,6 +1092,7 @@ impl Gpu {
             dynamic_raster,
             host_query_reset,
             timeline_semaphores,
+            latency,
             contexts: Mutex::new(Vec::new()),
             secondaries: Mutex::new(Vec::new()),
             context_budget: ContextBudget::new(),

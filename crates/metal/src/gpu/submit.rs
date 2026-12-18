@@ -449,6 +449,17 @@ impl Gpu {
             fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
             info = info.push_next(&mut fence_info);
         }
+        let latency = self
+            .latency
+            .as_ref()
+            .and_then(|latency| Some((latency, latency.present_id(swapchain)?)));
+        let ids;
+        let mut id_info;
+        if let Some((_, id)) = latency {
+            ids = [id];
+            id_info = vk::PresentIdKHR::default().present_ids(&ids);
+            info = info.push_next(&mut id_info);
+        }
         let lock_timer = crate::stats::timer();
         let _commits = sdl3::compositor::guard_for_present(window);
         let _wsi = self.wsi.lock().expect("Vulkan WSI");
@@ -456,10 +467,16 @@ impl Gpu {
         crate::stats::finish_timer(crate::stats::Counter::QueuePresentLockMicros, lock_timer);
         // SAFETY: the queue is held exclusively, every borrowed slice lives
         // across the call, and the image was acquired from this swapchain.
+        if let Some((latency, id)) = latency {
+            latency.presenting(swapchain, id, false);
+        }
         let result =
             crate::stats::timed(crate::stats::Counter::QueuePresentDriverMicros, || unsafe {
                 api.queue_present(*queue, &info)
             });
+        if let Some((latency, id)) = latency {
+            latency.presenting(swapchain, id, true);
+        }
         if matches!(result, Err(vk::Result::ERROR_DEVICE_LOST)) {
             crate::swapchain::record_device_loss(self);
         }

@@ -5327,11 +5327,18 @@ impl Swapchain {
             } else {
                 self.handle
             });
+        let mut latency_info = crate::latency::Latency::swapchain_info();
+        if self.gpu.latency.is_some() {
+            info = info.push_next(&mut latency_info);
+        }
         // A prior attempt retired this handle, even if a later allocation
         // failed. The driver may reject an unrelated new swapchain while the
         // retired old one still occupies the native window. Rebuild called
         // idle() first, so it is safe to destroy this old handle now.
         if self.retired && self.handle != vk::SwapchainKHR::null() {
+            if let Some(latency) = &self.gpu.latency {
+                latency.forget(self.handle);
+            }
             unsafe { api.destroy_swapchain(self.handle, None) };
             self.handle = vk::SwapchainKHR::null();
         }
@@ -5491,7 +5498,13 @@ impl Swapchain {
         let blitted = blitted.take();
         let presented = presented.take();
         let old = std::mem::replace(&mut self.handle, handle.take());
+        if let Some(latency) = &self.gpu.latency {
+            latency.attach(self.handle);
+        }
         if old != vk::SwapchainKHR::null() {
+            if let Some(latency) = &self.gpu.latency {
+                latency.forget(old);
+            }
             // SAFETY: retired by the creation above, and every submission
             // touching its images has been waited for by the caller.
             unsafe { api.destroy_swapchain(old, None) };
@@ -6328,6 +6341,9 @@ impl Drop for Swapchain {
         if self.handle != vk::SwapchainKHR::null()
             && let Some(api) = self.gpu.swapchain_api()
         {
+            if let Some(latency) = &self.gpu.latency {
+                latency.forget(self.handle);
+            }
             // SAFETY: teardown has finished references to this swapchain.
             unsafe { api.destroy_swapchain(self.handle, None) };
         }
