@@ -2474,8 +2474,6 @@ fn replaced_texels_reach_the_next_command_buffer() {
     }
 }
 
-/// `-getBytes:` reads back what `-replaceRegion:` wrote, without a command
-/// buffer in between, and lays the rows out at the guest's stride.
 /// The slice-range copy moves whole levels, sized from the source.
 #[test]
 fn whole_levels_copy_between_textures() {
@@ -2498,7 +2496,10 @@ fn whole_levels_copy_between_textures() {
         usage: gpu::USAGE_SHADER_READ,
         swizzle: Default::default(),
     };
-    let (source, destination) = (resource::new_texture(gpu, descriptor()), resource::new_texture(gpu, descriptor()));
+    let (source, destination) = (
+        resource::new_texture(gpu, descriptor()),
+        resource::new_texture(gpu, descriptor()),
+    );
     let texels: Vec<u8> = (0..SIZE * SIZE * 4).map(|byte| (byte * 7) as u8).collect();
     unsafe { replace_region(source, [0, 0, SIZE, SIZE], &texels, SIZE * 4) };
 
@@ -2527,10 +2528,15 @@ fn whole_levels_copy_between_textures() {
         send_void(command, "waitUntilCompleted");
 
         let contents = object::body::<resource::Buffer>(readback).inner.contents;
-        assert_eq!(std::slice::from_raw_parts(contents, texels.len()), texels.as_slice());
+        assert_eq!(
+            std::slice::from_raw_parts(contents, texels.len()),
+            texels.as_slice()
+        );
     }
 }
 
+/// `-getBytes:` reads back what `-replaceRegion:` wrote, without a command
+/// buffer in between, and lays the rows out at the guest's stride.
 #[test]
 fn get_bytes_reads_back_replaced_texels() {
     isolate_metal_fixture!();
