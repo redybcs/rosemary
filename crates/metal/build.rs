@@ -16,6 +16,8 @@ const SHADERS: [(&str, &str, &[&str]); 3] = [
 ];
 const HOOK: &str = "ravu-zoom-ar-r2-rgb.hook";
 const LATE_WARP: (&str, &str, &[&str]) = ("late_warp.comp", "late_warp.spv", &[]);
+/// Included by `sgsr.comp`, and by appkit's OpenGL presentation pass.
+const SGSR_CORE: &str = "sgsr.glsl";
 
 fn main() {
     let source = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("upscale");
@@ -25,6 +27,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", source.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", source.join(HOOK).display());
+    println!("cargo:rerun-if-changed={}", source.join(SGSR_CORE).display());
 
     let available = compile_shaders(&source, &out) && write_tables(&source.join(HOOK), &out);
     if !available {

@@ -35,6 +35,9 @@ pub(super) unsafe extern "C" fn new_parallel_encoder(
     // SAFETY: a command buffer of this crate's.
     described.keep_resources(unsafe { CommandHandle::of(receiver) });
     let inner = EncoderHandle::vend(receiver, Op::BeginParallel(Box::new(described)));
+    if inner.is_null() {
+        return inner;
+    }
     objc::arc::autorelease(object::make(
         c"RosemaryMTLParallelRenderCommandEncoder",
         ParallelEncoder {
@@ -109,6 +112,10 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             concurrent: false,
         },
     );
+    if encoder.is_null() {
+        objc::arc::release(child);
+        return encoder;
+    }
     // SAFETY: the encoder just made.
     let sub = unsafe { EncoderHandle::of(encoder) }.here();
     sub.sub_encoder = true;
