@@ -17,8 +17,8 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::{Once, OnceLock};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Once, OnceLock};
 
 /// Ops handed over at a time. Large enough that the queue's lock is rare,
 /// small enough that the recorder starts while the guest is still encoding.
