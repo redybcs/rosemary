@@ -157,7 +157,7 @@ fn main() {
                 println!("harness: no drawable at frame {frame}");
             }
             if !drawable.is_null() {
-                if frame % 20 == 0 {
+                if frame.is_multiple_of(20) {
                     println!("harness: alive {frame}");
                 }
                 let texture = unsafe { send_id(drawable, objc::sel::get("texture")) };
