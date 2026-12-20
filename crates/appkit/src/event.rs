@@ -507,6 +507,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if !window::fullscreen_state_pending(object)
                 && !window::redundant_fullscreen_geometry(object, None)
             {
+                window::autosave_frame(object);
                 post(window, window::DID_MOVE);
             }
         }
@@ -554,6 +555,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if !window::fullscreen_state_pending(object)
                 && !window::redundant_fullscreen_geometry(object, Some((width, height)))
             {
+                window::autosave_frame(object);
                 post(window, window::DID_RESIZE);
             }
         }
