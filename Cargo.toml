@@ -21,6 +21,7 @@ objc = { path = "crates/objc" }
 prefix = { path = "crates/prefix" }
 corefoundation = { path = "crates/corefoundation" }
 foundation = { path = "crates/foundation" }
+control = { path = "crates/control" }
 sdl3 = { path = "crates/sdl3" }
 iokit = { path = "crates/iokit" }
 appkit = { path = "crates/appkit" }

@@ -1765,6 +1765,9 @@ pub unsafe extern "C" fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i3
 /// `window::global_position`), and only a pointer over one of the client's
 /// surfaces can be moved: [`sdl3::pointer::warp`].
 fn warp_physical(window: Option<sdl3::Window>, global: (f32, f32), local: (f32, f32)) -> bool {
+    if window.is_some_and(|window| sdl3::claim::warp(window, local.0, local.1)) {
+        return false;
+    }
     if sdl3::video::is_wayland() {
         return window
             .is_some_and(|window| sdl3::pointer::warp(window, local.0, local.1).is_some());
@@ -2251,6 +2254,7 @@ fn lock_relative_pointer(window: sdl3::Window, point: (f32, f32)) {
     // Recentring and edge holds also use relative mode while associated, and
     // the paths that end them never lift a lock: only disassociation gets one.
     if mouse_is_associated()
+        || sdl3::claim::claims(window)
         || sdl3::video::window_flags(window) & sdl3::video::flags::INPUT_FOCUS == 0
     {
         return;

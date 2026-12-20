@@ -76,6 +76,12 @@ pub(crate) fn enabled() -> bool {
     *ENABLED
 }
 
+/// Whether to look for scenes and their cameras: to warp them, or to tell a
+/// client of `ROSEMARY_CONTROL_SOCKET`.
+pub(crate) fn watching() -> bool {
+    enabled() || control::requested()
+}
+
 /// Odometer steps per unit of host relative motion: fixed point, so the
 /// shader's difference of two readings is exact and wraps cleanly.
 const ODOMETER_SCALE: f32 = 64.0;
@@ -217,6 +223,16 @@ impl Camera {
             fy,
             near: near_plane,
         })
+    }
+
+    /// As [`control`] tells its clients.
+    fn described(&self) -> control::frames::Camera {
+        control::frames::Camera {
+            position: self.position,
+            forward: self.back.map(|b| -b),
+            up: self.up,
+            vertical_fov: 2.0 * (1.0 / self.fy).atan(),
+        }
     }
 
     fn yaw(&self) -> f32 {
@@ -465,6 +481,8 @@ struct State {
     calibration: Calibration,
     pending: Option<(Scene, Sighting)>,
     drawables: Vec<vk::Image>,
+    /// The camera behind what each drawable holds, if it was recognized.
+    shown: Vec<(vk::Image, Camera)>,
     /// The size of the frames drawables last showed.
     frame_size: Option<(u32, u32)>,
     status: Status,
@@ -518,6 +536,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     },
     pending: None,
     drawables: Vec::new(),
+    shown: Vec::new(),
     frame_size: None,
     status: Status {
         since: None,
@@ -538,7 +557,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 /// A presentation image, which a pass that finishes a frame draws into.
 pub(crate) fn note_drawable(image: vk::Image) {
-    if !enabled() {
+    if !watching() {
         return;
     }
     let mut state = state();
@@ -546,6 +565,21 @@ pub(crate) fn note_drawable(image: vk::Image) {
         state.drawables.remove(0);
     }
     state.drawables.push(image);
+}
+
+/// Whether `image` is one [`note_drawable`] was told of.
+pub(crate) fn is_drawable(image: vk::Image) -> bool {
+    state().drawables.contains(&image)
+}
+
+/// The camera of the frame a drawable is about to show.
+pub(crate) fn take_camera(drawable: vk::Image) -> Option<control::frames::Camera> {
+    let mut state = state();
+    let at = state
+        .shown
+        .iter()
+        .position(|(image, _)| *image == drawable)?;
+    Some(state.shown.swap_remove(at).1.described())
 }
 
 /// A candidate's pass has ended: it is the scene to warp if it showed a camera.
@@ -1098,9 +1132,17 @@ pub(crate) fn before_pass(
             return;
         };
         state.status.drawable_passes += 1;
-        if (scene.width, scene.height) != (image.width, image.height)
-            || !appkit::screen::pointer_is_captured()
-        {
+        if (scene.width, scene.height) != (image.width, image.height) {
+            return;
+        }
+        if control::requested() {
+            let state = &mut *state;
+            state
+                .shown
+                .retain(|(shown, _)| *shown != image.image && state.drawables.contains(shown));
+            state.shown.push((image.image, sighting.camera));
+        }
+        if !enabled() || !appkit::screen::pointer_is_captured() {
             return;
         }
         let Some((yaw, pitch)) = state.calibration.gains() else {
@@ -1183,6 +1225,10 @@ mod tests {
         let vertical_fov = 2.0 * (1.0 / camera.fy).atan();
         assert!((vertical_fov.to_degrees() - 70.0).abs() < 0.5);
         assert!((camera.fy / camera.fx - 16.0 / 9.0).abs() < 1e-2);
+        let told = camera.described();
+        assert_eq!(told.position, [-36.5682, 23.6614, -376.9019]);
+        assert_eq!(told.forward, [0.9025, -0.0725, -0.4245]);
+        assert!((told.vertical_fov.to_degrees() - 70.0).abs() < 0.5);
     }
 
     #[test]

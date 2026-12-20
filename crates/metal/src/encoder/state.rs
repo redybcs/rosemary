@@ -279,6 +279,11 @@ impl Encoder {
     }
 
     pub(super) fn set_buffer(&mut self, stage: usize, index: usize, buffer: Id, offset: u64) {
+        if let Some(buffers) = &mut self.overlay_buffers
+            && stage == VERTEX
+        {
+            buffers[index] = (buffer, offset);
+        }
         if self.late_warp.is_some() && (stage, index) == (VERTEX, 0) {
             self.late_warp_buffer = buffer;
             self.look_for_camera(offset);
@@ -308,6 +313,11 @@ impl Encoder {
     }
 
     pub(super) fn set_buffer_offset(&mut self, stage: usize, index: usize, offset: u64) {
+        if let Some(buffers) = &mut self.overlay_buffers
+            && stage == VERTEX
+        {
+            buffers[index].1 = offset;
+        }
         if self.late_warp.is_some() && (stage, index) == (VERTEX, 0) {
             self.look_for_camera(offset);
         }

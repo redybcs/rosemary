@@ -103,6 +103,8 @@ struct Presentation {
     /// When this use was handed to its window, which its `presentedTime`
     /// reports once the window is done with it.
     shown: Option<f64>,
+    /// This use has been reported to [`crate::readout`].
+    reported: bool,
 }
 
 /// When a drawable may reach the screen.
@@ -225,12 +227,19 @@ static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 /// or the program's own loop: a drawable is handed out no sooner than the
 /// interval after the last. `ROSEMARY_SCREEN_REFRESH_RATE` sets one always, as
 /// a display at that rate would, and `ROSEMARY_BACKGROUND_FPS` one while no
-/// window has focus; the longer applies.
+/// window has focus, and a client of `ROSEMARY_CONTROL_SOCKET` one while it
+/// asks; the longest applies.
 fn pace() {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let background = appkit::event::background_interval().filter(|_| !appkit::event::has_focus());
     let refresh = sdl3::video::refresh_rate_override().map(|rate| 1.0 / f64::from(rate));
-    let Some(interval) = background.into_iter().chain(refresh).reduce(f64::max) else {
+    let asked = control::limit::interval().map(|interval| interval.as_secs_f64());
+    let Some(interval) = background
+        .into_iter()
+        .chain(refresh)
+        .chain(asked)
+        .reduce(f64::max)
+    else {
         return;
     };
     let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,6 +819,7 @@ fn run_presented_handlers(drawable: Id, presented: bool) {
             false => 0.0,
         };
         presentation.timing = None;
+        presentation.reported = false;
         std::mem::take(&mut presentation.handlers)
     };
     for block in handlers {
@@ -1089,6 +1099,32 @@ fn presenter_retry_delay(streak: u32, busy: bool) -> std::time::Duration {
     }
 }
 
+/// Report a drawable to [`crate::readout`], once for each use of it: a
+/// deferred one comes round again.
+fn report(drawable: Id) {
+    if !control::requested() || !object::is_kind(drawable, c"RosemaryCAMetalDrawable") {
+        return;
+    }
+    // SAFETY: a drawable of this crate's, checked above.
+    let described = unsafe { object::body::<Drawable>(drawable) };
+    let reported = std::mem::replace(
+        &mut described
+            .presentation
+            .lock()
+            .expect("drawable presentation")
+            .reported,
+        true,
+    );
+    if reported {
+        return;
+    }
+    // SAFETY: a drawable's texture is this crate's.
+    let texture = unsafe { object::body_ref::<Texture>(described.texture) };
+    if let Some(frame) = drawable_frame(described.layer, &texture.image) {
+        crate::readout::presented(described.gpu, described.texture, &texture.image, &frame);
+    }
+}
+
 fn present_worker(gpu: &'static Gpu) {
     ON_PRESENT_WORKER.set(true);
     let presenter = &gpu.presenter;
@@ -1116,6 +1152,7 @@ fn present_worker(gpu: &'static Gpu) {
             batch,
             |drawable| drawable_window(drawable as Id),
             |drawable| {
+                report(drawable as Id);
                 let result = enqueue_swapchain(drawable as Id);
                 match result {
                     PresentAttempt::Deferred => has_retry = true,

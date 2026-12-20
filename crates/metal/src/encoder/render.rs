@@ -206,6 +206,9 @@ impl Encoder {
         instances: u32,
         base_instance: u32,
     ) {
+        if self.overlay_buffers.is_some() && self.draws_hidden_overlay(first, count) {
+            return;
+        }
         let Some((device, command)) = self.prepare_draw(primitive, u64::from(base_instance)) else {
             return;
         };
@@ -213,6 +216,26 @@ impl Encoder {
         self.record(|| unsafe {
             device.cmd_draw(command, count, instances, first, base_instance);
         });
+    }
+
+    /// Tell [`control::overlay`] of a draw that is overlay text. `true` when
+    /// it is to be left out.
+    fn draws_hidden_overlay(&self, first: u32, count: u32) -> bool {
+        let Some(buffers) = &self.overlay_buffers else {
+            return false;
+        };
+        if self.render_pipeline.is_null() {
+            return false;
+        }
+        // SAFETY: only a pipeline of this crate's is ever set.
+        let pipeline =
+            unsafe { object::body_ref::<crate::pipeline::RenderPipeline>(self.render_pipeline) };
+        let Some(&(buffer, offset)) = crate::overlay_text::stream(pipeline, self.textures[FRAGMENT][0])
+            .and_then(|stream| buffers.get(stream))
+        else {
+            return false;
+        };
+        control::overlay::drawn(|| crate::overlay_text::glyphs(buffer, offset, first, count))
     }
 
     pub(super) fn draw_indexed(&mut self, draw: DrawIndexed) {

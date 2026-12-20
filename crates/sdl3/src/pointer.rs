@@ -35,6 +35,9 @@ struct Pin {
 /// already there, or either it or the point is off the window, where no
 /// compositor will put a pointer.
 pub fn warp(window: Window, x: f32, y: f32) -> Option<(f32, f32)> {
+    if crate::claim::warp(window, x, y) {
+        return None;
+    }
     let (_, surface) = video::wayland_surface(window)?;
     if !inside(window, (x, y)) {
         return None;

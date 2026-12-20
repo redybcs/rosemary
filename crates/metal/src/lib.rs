@@ -21,6 +21,8 @@ mod overlay;
 mod pipeline;
 mod present;
 mod profile;
+mod overlay_text;
+mod readout;
 mod resource;
 pub mod stats;
 mod submission;

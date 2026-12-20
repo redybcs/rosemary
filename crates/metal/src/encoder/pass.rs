@@ -1210,11 +1210,18 @@ pub(crate) fn begin_render_pass(
 ) {
     let command = encoder.command();
     let gpu = command.gpu;
-    if crate::latewarp::enabled() && !secondary {
+    if crate::latewarp::watching() && !secondary {
         crate::latewarp::before_pass(gpu, command.command_buffer, descriptor);
         encoder.late_warp = crate::latewarp::candidate(descriptor);
         encoder.late_warp_buffer = std::ptr::null_mut();
     }
+    let color = descriptor.colors[0].texture;
+    encoder.overlay_buffers = (control::overlay::wanted()
+        && !secondary
+        && !color.is_null()
+        // SAFETY: only textures of this crate's are attached.
+        && crate::latewarp::is_drawable(unsafe { object::body_ref::<Texture>(color) }.image.image))
+    .then(|| Box::new([(std::ptr::null_mut(), 0); SLOTS]));
     let command = encoder.command();
 
     let attachments = match gather_attachments(gpu, descriptor) {

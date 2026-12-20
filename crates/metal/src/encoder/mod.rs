@@ -361,6 +361,9 @@ pub(crate) struct Encoder {
     /// and the buffer at its vertex slot 0, where its camera would be.
     late_warp: Option<crate::latewarp::Candidate>,
     late_warp_buffer: Id,
+    /// The buffers at each vertex slot and their offsets, in a pass into a
+    /// drawable whose overlay text a control client wants.
+    overlay_buffers: Option<Box<[(Id, u64); SLOTS]>>,
     /// Where the pass being recorded writes its visibility results.
     visibility: Option<VisibilityTarget>,
     /// The pipeline variant the last draw or dispatch used, with the state

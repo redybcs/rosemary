@@ -295,6 +295,21 @@ pub(crate) struct RenderPipeline {
     pub profile_label: Option<std::sync::Arc<str>>,
 }
 
+impl RenderPipeline {
+    /// The vertex stream and its attributes, of a pipeline with only one.
+    pub fn vertex_input(
+        &self,
+    ) -> Option<(
+        &vk::VertexInputBindingDescription,
+        &[vk::VertexInputAttributeDescription],
+    )> {
+        match &self.bindings[..] {
+            [binding] => Some((binding, &self.attributes)),
+            _ => None,
+        }
+    }
+}
+
 /// `format` as `gpu` can fetch it from a vertex buffer.
 ///
 /// Many desktop drivers fetch no three-component 8- or 16-bit format (a

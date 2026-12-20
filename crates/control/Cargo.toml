@@ -1,0 +1,15 @@
+[package]
+name = "control"
+description = "A private socket through which another program sees and drives a running guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+appkit.workspace = true
+libc.workspace = true
+sdl3.workspace = true
+static_init.workspace = true
+
+[lints]
+workspace = true

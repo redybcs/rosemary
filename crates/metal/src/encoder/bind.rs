@@ -44,6 +44,7 @@ impl Encoder {
             capture_buffers: Vec::new(),
             late_warp: None,
             late_warp_buffer: std::ptr::null_mut(),
+            overlay_buffers: None,
             visibility: None,
             render_variant: None,
             variant_stale: true,
@@ -167,6 +168,7 @@ impl Encoder {
             let constants = std::mem::take(&mut encoder.capture_constants);
             encoder.capture_buffers.clear();
             encoder.late_warp_buffer = std::ptr::null_mut();
+            encoder.overlay_buffers = None;
             if let Some(candidate) = encoder.late_warp.take() {
                 crate::latewarp::scene_ended(candidate);
             }

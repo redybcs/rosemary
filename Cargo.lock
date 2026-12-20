@@ -765,6 +765,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "control"
+version = "0.6.1"
+dependencies = [
+ "appkit",
+ "libc",
+ "sdl3",
+ "static_init",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2338,6 +2348,7 @@ version = "0.6.1"
 dependencies = [
  "appkit",
  "ash",
+ "control",
  "corefoundation",
  "darwin",
  "exports",

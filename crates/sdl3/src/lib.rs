@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
+pub mod claim;
 #[cfg(target_os = "macos")]
 mod cocoa;
 pub mod compositor;
@@ -1893,6 +1894,7 @@ pub mod video {
     pub mod flags {
         pub const FULLSCREEN: u64 = 0x0000_0001;
         pub const OPENGL: u64 = 0x0000_0002;
+        pub const OCCLUDED: u64 = 0x0000_0004;
         pub const METAL: u64 = 0x2000_0000;
         pub const HIDDEN: u64 = 0x0000_0008;
         pub const BORDERLESS: u64 = 0x0000_0010;
@@ -1921,6 +1923,15 @@ pub mod video {
     /// asked for: SDL clears `OPENGL` and sets `VULKAN` on a window converted
     /// by `SDL_Vulkan_CreateSurface`.
     pub fn window_flags(window: Window) -> u64 {
+        let focus = match crate::claim::claims(window) {
+            true => flags::INPUT_FOCUS,
+            false => 0,
+        };
+        host_window_flags(window) | focus
+    }
+
+    /// [`window_flags`] as the host has them, whoever claims the input.
+    pub(crate) fn host_window_flags(window: Window) -> u64 {
         if let Some(flags) = crate::desktop::window_flags(window) {
             return flags;
         }
@@ -1978,6 +1989,8 @@ pub mod video {
         pub const SYSTEM_THEME_CHANGED: u32 = 0x108;
         pub const DISPLAY_DESKTOP_MODE_CHANGED: u32 = 0x155;
         pub const DISPLAY_CURRENT_MODE_CHANGED: u32 = 0x156;
+        /// `WINDOW_SHOWN` to `WINDOW_HDR_STATE_CHANGED`.
+        pub const WINDOWS: std::ops::RangeInclusive<u32> = 0x202..=0x21a;
         pub const WINDOW_EXPOSED: u32 = 0x204;
         pub const WINDOW_MOVED: u32 = 0x205;
         pub const WINDOW_RESIZED: u32 = 0x206;
@@ -2289,6 +2302,9 @@ pub mod video {
     pub fn poll() -> Option<Event> {
         let poll = api()?.SDL_PollEvent?;
         loop {
+            if let Some(event) = crate::claim::take() {
+                return Some(event);
+            }
             if let Some(event) = crate::desktop::take_event() {
                 return Some(event);
             }
@@ -2306,15 +2322,99 @@ pub mod video {
             if !polled {
                 return None;
             }
+            note_host_window(&raw);
             // An event about the desktop's host window is read back above as
             // the events it made for the windows on it.
-            if let Some(event) = crate::desktop::route(translate(&raw)) {
+            if let Some(event) = crate::desktop::route(translate(&raw))
+                && crate::claim::admits(&event)
+            {
                 return Some(event);
             }
         }
     }
 
+    /// What the host says of a window, whoever claims its input. `None` is
+    /// what the host does not say.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct HostWindow {
+        pub focused: Option<bool>,
+        pub minimized: Option<bool>,
+        /// Nothing of it is on screen: covered, on another workspace, or
+        /// minimized where the host does not tell these apart.
+        pub occluded: Option<bool>,
+    }
+
+    impl HostWindow {
+        fn of(flags: u64, wayland: bool, occlusion_reported: bool) -> Self {
+            let has = |flag| flags & flag != 0;
+            // A host that never reports something looks like one where it never
+            // happens: "no" is believed only of one known to say "yes".
+            let known = |yes: bool, reported: bool| (yes || reported).then_some(yes);
+            Self {
+                focused: Some(has(flags::INPUT_FOCUS)),
+                minimized: known(has(flags::MINIMIZED), !wayland),
+                occluded: known(has(flags::OCCLUDED), occlusion_reported),
+            }
+        }
+    }
+
+    static HOST_WINDOWS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+    static OCCLUSION_REPORTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Keep the host's flags of the window an event is about, for threads
+    /// that may not ask SDL.
+    fn note_host_window(raw: &super::Event) {
+        // SAFETY: every SDL event starts with its type.
+        let kind = unsafe { (&raw const *raw).cast::<u32>().read() };
+        if !event_type::WINDOWS.contains(&kind) {
+            return;
+        }
+        // SAFETY: a window event, by its type.
+        let id = unsafe { (&raw const *raw).cast::<WindowEvent>().read() }.window;
+        let window = window_from_id(id);
+        let flags = (!window.is_null()).then(|| host_window_flags(window));
+        if flags.is_some_and(|flags| flags & flags::OCCLUDED != 0) {
+            OCCLUSION_REPORTED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let mut windows = HOST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows.retain(|(known, _)| *known != id);
+        windows.extend(flags.map(|flags| (id, flags)));
+    }
+
+    /// The host's side of window `id`, as of its last event. Any thread.
+    pub fn host_window(id: u32) -> HostWindow {
+        let windows = HOST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        windows
+            .iter()
+            .find(|(known, _)| *known == id)
+            .map(|(_, flags)| {
+                let reported = OCCLUSION_REPORTED.load(std::sync::atomic::Ordering::Acquire);
+                HostWindow::of(*flags, host_is_wayland(), reported)
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    mod host_window_tests {
+        use super::*;
+
+        #[test]
+        fn a_host_that_never_reports_a_state_is_not_taken_to_deny_it() {
+            let quiet = HostWindow::of(flags::INPUT_FOCUS, true, false);
+            assert_eq!(quiet.focused, Some(true));
+            assert_eq!((quiet.minimized, quiet.occluded), (None, None));
+            let hidden = HostWindow::of(flags::OCCLUDED, true, true);
+            assert_eq!((hidden.focused, hidden.occluded), (Some(false), Some(true)));
+            let x11 = HostWindow::of(0, false, true);
+            assert_eq!((x11.minimized, x11.occluded), (Some(false), Some(false)));
+        }
+    }
+
     pub fn take_next_text() -> Option<String> {
+        if crate::claim::window().is_some() {
+            return crate::claim::take_text();
+        }
         if let Some(text) = crate::desktop::take_next_text() {
             return text;
         }
@@ -4325,7 +4425,11 @@ pub mod video {
     }
 
     window_call! {
-        raise_window => SDL_RaiseWindow, |window| crate::desktop::raise_window(window, true);
+        raise_window => SDL_RaiseWindow, |window| match crate::claim::claims(window) {
+            // It acts focused without taking the host's focus.
+            true => Some(true),
+            false => crate::desktop::raise_window(window, true),
+        };
         start_text_input => SDL_StartTextInput, crate::desktop::start_text_input;
         stop_text_input => SDL_StopTextInput, crate::desktop::stop_text_input;
         text_input_active => SDL_TextInputActive, crate::desktop::text_input_active;
@@ -6254,6 +6358,9 @@ pub fn set_cursor(cursor: Cursor) -> bool {
 
     /// Which modifier keys are held right now, as `SDL_Keymod` bits.
     pub fn keyboard_modifiers() -> u16 {
+        if let Some(modifiers) = crate::claim::modifiers() {
+            return modifiers;
+        }
         if let Some(modifiers) = crate::desktop::modifiers() {
             return modifiers;
         }
@@ -6265,6 +6372,9 @@ pub fn set_cursor(cursor: Cursor) -> bool {
     /// Whether the key at `scancode` is down, as SDL's keyboard state has it:
     /// what a focused window has been sent, cleared when focus leaves.
     pub fn key_down(scancode: u32) -> bool {
+        if let Some(down) = crate::claim::key_down(scancode) {
+            return down;
+        }
         if crate::desktop::active() {
             return false;
         }
@@ -6291,6 +6401,12 @@ pub fn set_cursor(cursor: Cursor) -> bool {
 
     /// The pointer in desktop coordinates, and which buttons are down.
     pub fn global_mouse_state() -> Option<(f32, f32, u32)> {
+        if let Some(window) = crate::claim::window()
+            && let Some((x, y, buttons)) = crate::claim::mouse_state()
+        {
+            let origin = window_position(window).unwrap_or((0, 0));
+            return Some((x + origin.0 as f32, y + origin.1 as f32, buttons));
+        }
         if let Some(state) = crate::desktop::global_mouse_state() {
             return Some(state);
         }
@@ -6303,6 +6419,9 @@ pub fn set_cursor(cursor: Cursor) -> bool {
 
     /// The window whose coordinate system `mouse_state` uses. Main thread only.
     pub fn mouse_focus() -> Option<Window> {
+        if let Some(window) = crate::claim::window() {
+            return Some(window);
+        }
         let f = api()?.SDL_GetMouseFocus?;
         // SAFETY: SDL owns the returned window; this does not transfer ownership.
         let window = unsafe { f() };
@@ -6311,6 +6430,9 @@ pub fn set_cursor(cursor: Cursor) -> bool {
 
     /// The pointer in the focused window's coordinates, and held buttons.
     pub fn mouse_state() -> Option<(f32, f32, u32)> {
+        if let Some(state) = crate::claim::mouse_state() {
+            return Some(state);
+        }
         if let Some(state) = crate::desktop::mouse_state() {
             return Some(state);
         }
@@ -6337,6 +6459,9 @@ pub fn set_cursor(cursor: Cursor) -> bool {
     /// Unlike the global spelling, SDL exposes no result, so `false` means
     /// only that the host SDL does not publish the function.
     pub fn warp_mouse_in_window(window: Window, x: f32, y: f32) -> bool {
+        if crate::claim::warp(window, x, y) {
+            return true;
+        }
         if let Some(done) = crate::desktop::warp_mouse_in_window(window, x, y) {
             return done;
         }

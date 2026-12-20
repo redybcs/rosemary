@@ -1883,6 +1883,11 @@ pub fn is_remembered_window(sdl: sdl3::Window) -> bool {
     !window.is_null() && !sdl.is_null() && window_of(window).sdl == sdl
 }
 
+/// Whether `sdl` is the main window's, or there is no main window to prefer.
+pub fn is_main_content(sdl: sdl3::Window) -> bool {
+    remembered::WINDOW.load(std::sync::atomic::Ordering::Acquire) == 0 || is_remembered_window(sdl)
+}
+
 /// The saved content size for the window being made, when it is the first
 /// one worth remembering.
 /// The remembered size of the window, and whether it is the whole frame (a maximized or
