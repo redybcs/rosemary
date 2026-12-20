@@ -414,16 +414,6 @@ fn apple_category(identity: &sdl3::GamepadIdentity) -> Option<&'static str> {
     }
 }
 
-/// The profile class macOS gives a pad of this `productCategory`.
-fn profile_class_name(category: Option<&str>) -> &'static std::ffi::CStr {
-    match category {
-        Some(category::XBOX_ONE) => c"GCXboxGamepad",
-        Some(category::DUALSENSE) => c"GCDualSenseGamepad",
-        Some(category::DUALSHOCK_4) => c"GCDualShockGamepad",
-        _ => c"GCExtendedGamepad",
-    }
-}
-
 /// Whether a gamepad is offered as a GCController.
 ///
 /// A guest that also reads the raw HID device (SDL's HIDAPI driver) recognizes
@@ -439,6 +429,19 @@ fn presented(identity: &sdl3::GamepadIdentity, raw_hid: bool) -> bool {
 
 fn has_raw_hid(id: sdl3::JoystickId) -> bool {
     iokit::hid::Device::open(id).is_some_and(|device| device.has_raw_reports())
+}
+
+fn profile_class_name(identity: &sdl3::GamepadIdentity) -> &'static std::ffi::CStr {
+    use sdl3::gamepad_type as kind;
+    if is_xbox(identity) {
+        return c"GCXboxGamepad";
+    }
+    match identity.real_type {
+        kind::XBOX360 | kind::XBOXONE => c"GCXboxGamepad",
+        kind::PS5 => c"GCDualSenseGamepad",
+        kind::PS4 => c"GCDualShockGamepad",
+        _ => c"GCExtendedGamepad",
+    }
 }
 
 fn make_controller(
@@ -461,7 +464,7 @@ fn make_controller(
         identity.vendor
     ));
     let profile_class =
-        objc::class::lookup(profile_class_name(category)).unwrap_or_else(extended_class);
+        objc::class::lookup(profile_class_name(identity)).unwrap_or_else(extended_class);
     // SAFETY: a fresh instance.
     unsafe {
         (*controller).id = id;
@@ -1351,24 +1354,26 @@ mod tests {
     }
 
     #[test]
-    fn pads_get_the_profile_class_of_their_family() {
+    fn pads_get_the_profile_class_macos_gives_them() {
+        use sdl3::gamepad_type as t;
+        let class = |kind, vendor, name| profile_class_name(&identity(name, vendor, kind));
         assert_eq!(
-            profile_class_name(Some(category::DUALSENSE)),
+            class(t::PS5, 0x054c, "DualSense Wireless Controller"),
             c"GCDualSenseGamepad"
         );
         assert_eq!(
-            profile_class_name(Some(category::DUALSHOCK_4)),
+            class(t::PS4, 0x054c, "PS4 Controller"),
             c"GCDualShockGamepad"
         );
         assert_eq!(
-            profile_class_name(Some(category::XBOX_ONE)),
+            class(t::XBOXONE, 0x045e, "Xbox Series X Controller"),
             c"GCXboxGamepad"
         );
+        assert_eq!(class(t::UNKNOWN, 0x045e, "Controller"), c"GCXboxGamepad");
         assert_eq!(
-            profile_class_name(Some(category::SWITCH_PRO)),
+            class(t::STANDARD, 0x1234, "Generic Pad"),
             c"GCExtendedGamepad"
         );
-        assert_eq!(profile_class_name(None), c"GCExtendedGamepad");
     }
 
     /// SDL's GameController driver pairs a GCController with the raw HID

@@ -814,11 +814,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
             let buttons = crate::button::with_delivered(buttons);
             let held = crate::button::held(buttons);
-            // FIXME (ACCURACY): a drag carries no warp jump. Guests take a lock warp's
-            // jump back out of a plain move but not out of a drag.
+            // FIXME (ACCURACY): a drag carries no warp jump made while the pointer is
+            // associated. Guests take a lock warp's jump back out of a plain move but
+            // not out of such a drag; a disassociated drag carries it, as on macOS.
             let warped = match held {
-                Some(_) => (0.0, 0.0),
-                None => warped,
+                Some(_) if crate::screen::mouse_is_associated() => (0.0, 0.0),
+                _ => warped,
             };
             // A disassociated pointer reports the deltas and none of the
             // movement: the location a guest reads back is where the cursor was
@@ -1992,6 +1993,11 @@ fn track_pointer(window: u32, x: f32, y: f32) -> (f32, f32) {
 pub(crate) fn settle_pointer() {
     // A scripted pointer is where its script put it, not where SDL's is.
     if crate::script::pointer().is_some() {
+        return;
+    }
+    // A recentre's relative mode lets SDL's position drift with every drag
+    // delta; the cursor the guest sees is [`POINTER`] already.
+    if crate::screen::recentring() {
         return;
     }
     let Some((x, y, _)) = window::desktop_mouse_state() else {
