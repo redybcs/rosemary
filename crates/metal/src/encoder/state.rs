@@ -14,6 +14,14 @@ pub(super) const STAGE_NAMES: [&str; 3] = ["kernel", "vertex", "fragment"];
 pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
     // SAFETY: an encoder of this crate's.
     let encoder = unsafe { EncoderHandle::of(receiver) };
+    // SAFETY: a compute pipeline of this crate's, or null.
+    if !pipeline.is_null()
+        && unsafe { object::body_ref::<ComputePipeline>(pipeline) }
+            .layouts
+            .reads_argument_buffers()
+    {
+        encoder.record_rest_here();
+    }
     encoder.keep(pipeline);
     encoder.call(move |encoder| encoder.compute_pipeline = pipeline);
 }
@@ -308,6 +316,7 @@ impl Encoder {
                 end: body.inner.length,
                 range: vk::WHOLE_SIZE,
                 uploaded: false,
+                object: buffer,
             }
         };
     }
@@ -355,6 +364,7 @@ impl Encoder {
                 end: offset + length,
                 range: length,
                 uploaded: true,
+                object: std::ptr::null_mut(),
             };
         }
     }

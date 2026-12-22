@@ -211,6 +211,7 @@ fn parse_kernel(
                 ty,
                 name: Some(name.to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             });
         } else {
             return Err(syntax_at(

@@ -396,7 +396,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Run this prefix's virtual desktop, which guests start by themselves
+    /// Run a virtual desktop for this prefix
     #[command(disable_help_flag = true)]
     Desktop {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -471,6 +471,7 @@ fn main() -> ExitCode {
 
 /// Load `path` as a program and execute it.
 fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode {
+    webkit::reserve_environment();
     // Before the first mapping it would apply to; the guest's helpers inherit it.
     // Off unless asked for: collapsing pages compacts memory synchronously, which
     // stalls a program on a host whose memory is fragmented.

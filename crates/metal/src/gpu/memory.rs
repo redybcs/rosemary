@@ -14,6 +14,10 @@ pub(super) const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from
         | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
 );
 
+/// The share of a heap's budget, one part in this many, which optional
+/// device copies leave to textures, render targets and swapchain images.
+const OPTIONAL_COPY_RESERVE_DIVISOR: u64 = 4;
+
 /// What a new buffer must hold before anything is written to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fill {
@@ -37,6 +41,16 @@ impl Gpu {
     /// Device-local memory the host cannot see where there is some, which on
     /// a discrete adapter is video memory rather than the small mappable
     /// window into it; otherwise any device-local type, otherwise any.
+    fn system_memory_type(&self, bits: u32) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|index| {
+            let kind = self.memory.memory_types[*index as usize];
+            bits & (1 << index) != 0
+                && !self.memory.memory_heaps[kind.heap_index as usize]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        })
+    }
+
     fn private_memory_type(&self, bits: u32) -> Option<u32> {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         (0..self.memory.memory_type_count)
@@ -268,6 +282,39 @@ impl Gpu {
         Ok(self.buffers.get_or_init(|| Heap::new(index, true)))
     }
 
+    /// Whether the private-buffer heap can take `length` more bytes for an
+    /// optional copy and keep [`OPTIONAL_COPY_RESERVE_DIVISOR`] of its budget.
+    ///
+    /// Metal's driver evicts a managed buffer's device copy under pressure; a
+    /// Vulkan allocation cannot be evicted, so a guest holding thousands of
+    /// managed buffers would otherwise fill device memory with copies and
+    /// starve allocations which have no host fallback.
+    pub(crate) fn private_memory_to_spare(&self, length: u64) -> bool {
+        if !self.memory_budget {
+            return true;
+        }
+        let Some(instance) = crate::vulkan::instance() else {
+            return true;
+        };
+        let Some(memory_type) = self
+            .private_buffers
+            .get()
+            .map(Heap::memory_type)
+            .or_else(|| self.private_memory_type(u32::MAX))
+        else {
+            return true;
+        };
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the extension is enabled on this device, and both structures
+        // live across the call.
+        unsafe { instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
+        let limit =
+            budget.heap_budget[heap] - budget.heap_budget[heap] / OPTIONAL_COPY_RESERVE_DIVISOR;
+        budget.heap_usage[heap].saturating_add(length) <= limit
+    }
+
     /// The heap private buffers are cut from, of `private_memory_type`.
     /// Every buffer reports the same admissible types, so one heap serves.
     fn private_buffer_heap(&self, bits: u32) -> Result<&Heap, String> {
@@ -341,6 +388,13 @@ impl Gpu {
         let memory = unsafe { self.device.allocate_memory(&info, None) }
             .or_else(|_| {
                 crate::heap::settle();
+                unsafe { self.device.allocate_memory(&info, None) }
+            })
+            .or_else(|error| {
+                // A Mac pages a texture out of a full VRAM instead of failing, and Roblox ends
+                // the session on a failed texture. Do the same: place it in system memory.
+                let system = self.system_memory_type(requirements.memory_type_bits).ok_or(error)?;
+                let info = info.memory_type_index(system);
                 unsafe { self.device.allocate_memory(&info, None) }
             })
             .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;

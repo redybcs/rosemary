@@ -50,6 +50,13 @@ pub(crate) struct Layouts {
     /// Whether two of a set's resources share a binding - a buffer both
     /// stages declare - where only writing every entry says which one wins.
     pub repeats: [bool; SETS],
+    pub indirect: [bool; SETS],
+}
+
+impl Layouts {
+    pub fn reads_argument_buffers(&self) -> bool {
+        self.indirect.contains(&true)
+    }
 }
 
 /// Metal's per-stage binding tables: compute, vertex and fragment.
@@ -104,9 +111,11 @@ impl SlotSet {
     }
 }
 
-/// The table a resource is read from, or none for a `constexpr sampler`.
+/// The table a resource is read from, or none for a `constexpr sampler`. A
+/// resource in an argument buffer is read from the buffer that holds it.
 pub(crate) fn slot_table(binding: &ResourceBinding) -> Option<Table> {
     match binding.kind {
+        _ if binding.argument_offset.is_some() => Some(Table::Buffers),
         ResourceKind::Buffer => Some(Table::Buffers),
         ResourceKind::Texture => Some(Table::Textures),
         ResourceKind::Sampler if binding.inline_sampler.is_none() => Some(Table::Samplers),
@@ -194,6 +203,7 @@ fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
 /// Build the four descriptor-set layouts and the pipeline layout for the
 /// resources of one or two entry points.
 pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result<Layouts, String> {
+    let mut indirect = [false; SETS];
     let mut per_set: [Vec<(u32, vk::DescriptorType)>; SETS] = Default::default();
     let mut stages = vk::ShaderStageFlags::empty();
     for group in resources {
@@ -209,6 +219,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
             if set >= SETS {
                 return Err(format!("descriptor set {set} is outside the Metal ABI"));
             }
+            indirect[set] |= binding.argument_offset.is_some();
             per_set[set].push((binding.binding, kind));
         }
     }
@@ -244,6 +255,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
         dynamic,
         reads: slot_reads(resources),
         repeats,
+        indirect,
     })
 }
 
@@ -651,6 +663,7 @@ mod tests {
             sampled: true,
             texel_buffer: false,
             inline_sampler: None,
+            argument_offset: None,
         }
     }
 
