@@ -316,8 +316,12 @@ impl Encoder {
         // is already bound or pushed with what this one needs.
         let resolved = std::ptr::eq(self.resolved, layouts);
         let stale = if resolved {
+            let mut stale = layouts.reads.map(|reads| reads.intersects(&self.dirty));
             // The guest can re-encode a resource without rebinding its parent.
-            std::array::from_fn(|i| layouts.indirect[i] || layouts.reads[i].intersects(&self.dirty))
+            for (stale, indirect) in stale.iter_mut().zip(layouts.indirect) {
+                *stale |= indirect;
+            }
+            stale
         } else {
             [true; SETS]
         };
@@ -355,6 +359,10 @@ impl Encoder {
         true
     }
 
+    // Out of line: a resource in an argument buffer is the rare case, and
+    // inlined it weighs down every direct binding's entry.
+    #[cold]
+    #[inline(never)]
     fn indirect_resource(
         &mut self,
         parent: BufferBinding,
@@ -446,9 +454,7 @@ impl Encoder {
             let rewritten = used[set]
                 && resolved
                 && !layouts.indirect[set]
-                && self
-                    .rewrite_dirty_entries(set, resources, inline_samplers, layouts)
-                    .ok()?;
+                && self.rewrite_dirty_entries(set, resources, inline_samplers, layouts);
             if !rewritten {
                 self.gather_entries(set, resources, inline_samplers, layouts)
                     .ok()?;
@@ -508,11 +514,11 @@ impl Encoder {
         resources: &[metal_translate::ResourceBinding],
         inline_samplers: &[vk::Sampler],
         layouts: &Layouts,
-    ) -> Result<bool, Rejected> {
+    ) -> bool {
         let mut wanted = std::mem::take(&mut self.wanted[set]);
         wanted.clear();
         wanted.extend_from_slice(&self.set_cache[set].entries);
-        let mut whole = Ok(true);
+        let mut whole = true;
         for (at, (binding, inline_sampler)) in resources.iter().zip(inline_samplers).enumerate() {
             if binding.descriptor_set as usize != set {
                 continue;
@@ -528,19 +534,17 @@ impl Encoder {
             ) {
                 continue;
             }
-            let entry = match self.entry_for(at, binding, *inline_sampler, layouts) {
-                Ok(entry) => entry,
-                Err(rejected) => {
-                    whole = Err(rejected);
-                    break;
-                }
+            // A rejected entry is gathered again, to be reported there.
+            let Ok(entry) = self.entry_for(at, binding, *inline_sampler, layouts) else {
+                whole = false;
+                break;
             };
             let position = wanted.iter().position(|old| old.source == at as u32);
             match (entry, position) {
                 (Some(entry), Some(position)) => wanted[position] = entry,
                 (None, None) => {}
                 _ => {
-                    whole = Ok(false);
+                    whole = false;
                     break;
                 }
             }
