@@ -264,6 +264,11 @@ pub fn request_native_cpu_fallback(window: sdl3::Window, scene_layer: usize) {
     invalidate_metal_scene_for_window(window);
 }
 
+/// Ask the view shown as `scene_layer` for pixels instead of dma-bufs.
+pub fn refuse_native_dmabufs(scene_layer: usize) {
+    crate::backing::refuse_dmabufs_for_view(native_tile_owner(scene_layer));
+}
+
 fn find_scene_native_view(root: Id, owner: usize, depth: usize) -> Option<Id> {
     if root.is_null() || depth >= 64 || !is_view(root) {
         return None;
@@ -1899,10 +1904,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
     send_object(receiver, "setLayer:", layer);
-    // `-setLayer:` may be overridden to refuse; the flag describes the layer
-    // the view ended up with.
+    // `-setLayer:` may be overridden to refuse, or to wrap the layer in one of
+    // its own as Qt does; the flag describes the layer the view ended up with.
     let view = view_of(receiver);
-    if view.layer == layer {
+    if !view.layer.is_null() {
         view.layer_backing |= BACKING_LAYER;
     }
 }
@@ -4896,6 +4901,34 @@ mod tests {
         show(above, ABOVE);
         show(below, BELOW);
         assert_eq!(crate::backing::shown_pixel_for_tests(window, 32, 32), ABOVE);
+
+        // A GPU frame below the pixels must not cover them on presentation.
+        use crate::backing::{Dmabuf, GpuPicture, Overlay, Picture, Store};
+        let picture = std::sync::Arc::new(Dmabuf {
+            width: 1,
+            height: 1,
+            fourcc: crate::backing::DRM_FORMAT_XRGB8888,
+            modifier: crate::backing::DRM_FORMAT_MOD_INVALID,
+            planes: Vec::new(),
+            surface: None,
+        });
+        crate::backing::set_overlay(
+            below,
+            Overlay {
+                width: 1,
+                height: 1,
+                picture: Picture::Dmabuf(picture),
+            },
+        );
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let overlays = crate::backing::gpu_overlay_instances_for_tests(sdl, &Store::new(64, 64));
+        assert_eq!(overlays.len(), 2);
+        assert!(matches!(overlays[0].picture, GpuPicture::Dmabuf(_)));
+        let GpuPicture::Pixels(pixels) = &overlays[1].picture else {
+            panic!("missing foreground pixels")
+        };
+        assert_eq!(overlays[1].view, above as usize);
+        assert_eq!(&pixels[..4], &ABOVE);
     }
 
     /// A drawable larger than its layer, under a gravity other than `resize`,
@@ -7557,7 +7590,7 @@ mod tests {
         assert!(
             overlays
                 .iter()
-                .all(|overlay| std::sync::Arc::ptr_eq(&overlay.picture, &shared))
+                .all(|overlay| matches!(&overlay.picture, crate::backing::GpuPicture::Dmabuf(p) if std::sync::Arc::ptr_eq(p, &shared)))
         );
         // A 6K DMA source is accepted without a full CPU allocation and
         // must remain an independent top layer rather than being flattened.

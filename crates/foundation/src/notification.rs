@@ -143,16 +143,11 @@ fn notification_class() -> &'static Class {
     corefoundation::base::register(c"NSNotification", None, size_of::<Notification>(), false)
 }
 
-/// Build a notification, autoreleased, as every method that hands one out does.
+/// Build a notification the caller owns.
 ///
 /// `name` is text rather than an `NSString` because every caller here has text:
 /// the constants are `&'static str` in this crate and in AppKit.
-pub fn make(name: &str, object: Id, user_info: Id) -> Id {
-    objc::arc::autorelease(create(name, object, user_info))
-}
-
-/// [`make`], owned by the caller.
-fn create(name: &str, object: Id, user_info: Id) -> Id {
+fn new(name: &str, object: Id, user_info: Id) -> Id {
     crate::bootstrap();
     // SAFETY: `Notification` is the layout `notification_class` was registered
     // with, and its first field is the `isa`.
@@ -164,6 +159,19 @@ fn create(name: &str, object: Id, user_info: Id) -> Id {
         (*n).user_info = objc::arc::retain(user_info);
     }
     n as Id
+}
+
+/// Build a notification, autoreleased, as every method that hands one out does.
+pub fn make(name: &str, object: Id, user_info: Id) -> Id {
+    objc::arc::autorelease(new(name, object, user_info))
+}
+
+/// Send a notification with `send`, and let go of it at once. `object` may be
+/// posting from its own `-dealloc`, which an autoreleased one would outlive.
+pub fn sending(name: &str, object: Id, user_info: Id, send: impl FnOnce(Id)) {
+    let notification = new(name, object, user_info);
+    send(notification);
+    objc::arc::release(notification);
 }
 
 /// `-dealloc`. A subclass may keep its state anywhere, so only the fields of
@@ -213,11 +221,9 @@ fn post_to(center: Id, name: &str, object: Id, user_info: Id) {
              {center:p}"
         );
     }
-    // Released here and not by a pool: an object may post from its own
-    // `-dealloc`, and a pool would release it after it is freed.
-    let notification = create(name, object, user_info);
-    deliver_to_all(center, notification, name, object, user_info);
-    objc::arc::release(notification);
+    sending(name, object, user_info, |notification| {
+        deliver_to_all(center, notification, name, object, user_info);
+    });
 }
 
 /// Hand `notification`, whose fields are `name`, `object` and `user_info`, to
@@ -477,6 +483,18 @@ unsafe extern "C" fn notification_with_name(class: Id, _sel: Sel, name: Id, send
     // SAFETY: `name` is null or a string.
     let text = unsafe { text_of(name) };
     make(&text, sender, std::ptr::null_mut())
+}
+
+unsafe extern "C" fn notification_with_name_user_info(
+    _class: Id,
+    _sel: Sel,
+    name: Id,
+    sender: Id,
+    user_info: Id,
+) -> Id {
+    // SAFETY: `name` is null or a string.
+    let text = unsafe { text_of(name) };
+    make(&text, sender, user_info)
 }
 
 unsafe extern "C" fn default_center(class: Id, _sel: Sel) -> Id {
@@ -848,6 +866,8 @@ pub(crate) fn install() {
     });
     class_methods!(notification, {
         "notificationWithName:object:" => notification_with_name, c"@32@0:8@16@24";
+        "notificationWithName:object:userInfo:"
+            => notification_with_name_user_info, c"@40@0:8@16@24@32";
     });
 
     let center =
@@ -890,6 +910,25 @@ mod tests {
             "heard:" => record, c"v24@0:8@16";
         });
         objc::object::create_instance(class, 0)
+    }
+
+    #[test]
+    fn a_post_holds_its_sender_only_while_it_is_sent() {
+        crate::bootstrap();
+        let object = crate::string::from_str("sender");
+        let info = crate::string::from_str("info");
+        post("RosemaryLifetimeNotification", object, info);
+        assert_eq!(objc::arc::retain_count(object), 1);
+        assert_eq!(objc::arc::retain_count(info), 1);
+
+        let pool = objc::arc::pool_push();
+        make("RosemaryLifetimeNotification", object, info);
+        assert_eq!(objc::arc::retain_count(object), 2);
+        objc::arc::pool_pop(pool);
+        assert_eq!(objc::arc::retain_count(object), 1);
+        assert_eq!(objc::arc::retain_count(info), 1);
+        objc::arc::release(object);
+        objc::arc::release(info);
     }
 
     static REMOVED_BY_HANDLER: AtomicUsize = AtomicUsize::new(0);

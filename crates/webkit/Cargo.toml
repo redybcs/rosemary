@@ -18,6 +18,7 @@ serde_json = "1"
 sdl3.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash.workspace = true
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
     "desktop",
