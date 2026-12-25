@@ -612,12 +612,8 @@ fn entry_point_name_getters_hand_back_autoreleased_objects() {
     objc::arc::release(names);
 }
 
-#[test]
-fn releasing_a_layer_frees_its_drawable_ring() {
-    isolate_metal_fixture!();
-    let Some(device) = gpu_device() else {
-        return;
-    };
+/// A `CAMetalLayer` of `device`'s which can vend drawables, in no window.
+fn sized_layer(device: Id) -> Id {
     let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
     let layer = objc::object::create_instance(class, 0);
     // SAFETY: `-init`, `-setDevice:` and `-setDrawableSize:` have the
@@ -637,6 +633,16 @@ fn releasing_a_layer_frees_its_drawable_ring() {
             },
         );
     }
+    layer
+}
+
+#[test]
+fn releasing_a_layer_frees_its_drawable_ring() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let layer = sized_layer(device);
     let pool = objc::arc::pool_push();
     // SAFETY: the call the guest makes on a layer of its own.
     let drawable = unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
@@ -648,6 +654,46 @@ fn releasing_a_layer_frees_its_drawable_ring() {
     let address = layer as usize;
     objc::arc::release(layer);
     assert!(!crate::present::layer_has_ring_for_test(address));
+}
+
+#[test]
+fn a_minimum_duration_holds_its_rate_when_every_wait_ends_late() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const FRAMES: u32 = 10;
+    const DURATION: f64 = 0.02;
+    const LATENESS: f64 = 0.005;
+    let layer = sized_layer(device);
+    let pool = objc::arc::pool_push();
+    let mut shown = Vec::new();
+    for _ in 0..FRAMES {
+        // SAFETY: the call the guest makes on a layer of its own.
+        let drawable =
+            unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
+        assert!(!drawable.is_null());
+        assert!(crate::present::submit_timed(
+            drawable,
+            crate::present::Timing::AfterMinimumDuration(DURATION),
+        ));
+        while let crate::present::PresentAttempt::Scheduled(wait) =
+            crate::present::enqueue_swapchain(drawable)
+        {
+            std::thread::sleep(wait + std::time::Duration::from_secs_f64(LATENESS));
+        }
+        shown.push(darwin::mach::media_time());
+        crate::present::complete(drawable);
+    }
+    let took = shown[shown.len() - 1] - shown[0];
+    let asked = f64::from(FRAMES - 1) * DURATION;
+    assert!(took >= asked, "{took} s for {asked} s of frames");
+    assert!(
+        took < asked + f64::from(FRAMES - 1) * LATENESS / 2.0,
+        "the lateness added up: {took} s for {asked} s of frames"
+    );
+    objc::arc::pool_pop(pool);
+    objc::arc::release(layer);
 }
 
 fn constant_values() -> Id {
@@ -5031,6 +5077,107 @@ fn visibility_results_add_each_offsets_runs_in_a_pass() {
     assert_eq!(result_at(results, 0), 2 * COVERING_SIZE * COVERING_SIZE);
     assert_ne!(result_at(results, 1), 0);
     assert_eq!(result_at(results, 2), UNTOUCHED);
+}
+
+/// A pass which counts into a visibility buffer leaves later work which does
+/// not read the counts free to overlap it, and orders what does.
+#[test]
+fn only_work_reading_visibility_results_waits_for_them() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(counting) = covering_draw(device) else {
+        return;
+    };
+    let fixture = SamplingDraw::new(device);
+    let blue = fixture.filled(BLUE);
+    let results = results_buffer(device, 2, 0);
+    let copied = results_buffer(device, 2, 0);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(counting.queue, "commandBuffer");
+        let before = recorded_barriers(command);
+        let render = render_encoder(command, counting.pass(results));
+        counting.bind(render);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        // Drawing nothing counts zero, which is written all the same.
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        send_void(render, "endEncoding");
+        let other = single_target_pass(fixture.target(), LOAD_DONT_CARE, BLUE);
+        let pass = render_encoder(command, other);
+        fixture.prepare(pass, blue);
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+        assert_eq!(recorded_barriers(command) - before, 0, "nothing shared");
+        let reading = single_target_pass(fixture.target(), LOAD_DONT_CARE, BLUE);
+        let pass = render_encoder(command, reading);
+        fixture.prepare(pass, blue);
+        set_buffer_named(pass, "setFragmentBuffer:offset:atIndex:", results, 0, 0);
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+        assert_eq!(
+            recorded_barriers(command) - before,
+            1,
+            "a pass binding them"
+        );
+
+        // Counted again, and this time read by a copy.
+        let render = render_encoder(command, counting.pass(results));
+        counting.bind(render);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        draw(render, 3);
+        send_void(render, "endEncoding");
+        let blit = send(command, "blitCommandEncoder");
+        let before = recorded_barriers(command);
+        copy_buffer(blit, results, copied, 16);
+        assert_eq!(recorded_barriers(command) - before, 1, "a copy of them");
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    assert_eq!(result_at(copied, 0), 2 * COVERING_SIZE * COVERING_SIZE);
+    assert_eq!(result_at(copied, 1), 0);
+}
+
+/// A pass split to wait for a texture bound in the middle of a counted run
+/// counts the draws on both sides of the split.
+#[test]
+fn a_counted_run_continues_across_a_split_pass() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    if !gpu_of(device).expect("a Vulkan device").occlusion_precise {
+        return;
+    }
+    let fixture = SamplingDraw::new(device);
+    let red = fixture.filled(RED);
+    let (drawn, target) = (fixture.target(), fixture.target());
+    let results = results_buffer(device, 1, 0);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
+        send_void(clear, "endEncoding");
+        let before = recorded_barriers(command);
+        let pass = single_target_pass(target, LOAD_DONT_CARE, RED);
+        send_with_object(pass, "setVisibilityResultBuffer:", results);
+        let pass = render_encoder(command, pass);
+        fixture.prepare(pass, red);
+        set_visibility_mode(pass, VISIBILITY_COUNTING, 0);
+        draw(pass, 3);
+        fixture.bind(pass, drawn);
+        draw(pass, 3);
+        send_void(pass, "endEncoding");
+        assert_eq!(recorded_barriers(command) - before, 1, "one split");
+        let pixels = fixture.read(command, &[target]);
+        assert_all(&pixels[0], BLUE_PIXEL, "the draw after the split");
+    }
+    let filled = u64::from(HAZARD_SIZE) * u64::from(HAZARD_SIZE);
+    assert_eq!(result_at(results, 0), 2 * filled);
 }
 
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the

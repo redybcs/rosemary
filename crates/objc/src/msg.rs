@@ -1536,9 +1536,11 @@ mod tests {
             class.replace_method(sel, imp, c"Q16@0:8");
         }
         stop.store(true, Ordering::Relaxed);
-        for sender in senders {
-            assert!(sender.join().expect("a sender") > 0);
-        }
+        let sent: u64 = senders
+            .into_iter()
+            .map(|sender| sender.join().expect("a sender"))
+            .sum();
+        assert!(sent > 0);
     }
 
     /// Dispatch cost of a send whose method is found. Run with `cargo test

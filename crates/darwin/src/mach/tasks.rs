@@ -546,7 +546,7 @@ mod tests {
                 held.wait();
             })
             .unwrap();
-        // The new thread names itself once it runs, not before spawn returns.
+        // A thread names itself as it starts.
         barrier.wait();
         let (mut threads, mut count) = (std::ptr::null_mut(), 0);
         assert_eq!(

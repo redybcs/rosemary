@@ -1,9 +1,22 @@
 use foundation::geometry::NSPoint;
 use objc::object::Id;
+use sdl3::input_map::{self, Input};
 use sdl3::keycodes::{keymod, scancode};
 
 use crate::nsevent::{self, Fields, kind};
 use crate::window;
+
+/// A touchpad is scrolling: some of its distances fall on a wheel's steps by
+/// chance, so what one told us holds until the pointer moves.
+static TOUCHPAD_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a wheel could have turned by `delta`. SDL says no more about the
+/// device: wheels, high-resolution ones too, step by 1/120 of a notch, and a
+/// touchpad's distance (Wayland's 1/256 points) misses those by 1/64 or more.
+fn wheel_notches(delta: f32) -> bool {
+    let steps = delta * 120.0;
+    (steps - steps.round()).abs() < 1.0 / 128.0
+}
 
 /// Drain SDL's queue once, delivering what this tree can deliver. True if at
 /// least one SDL event was waiting, which is the only sign of life the
@@ -110,15 +123,25 @@ pub fn pump(app: Id) -> bool {
     let mut delivered = false;
     if window_system_due {
         gamecontroller::pump();
+        press_for_pads();
         debug_resize();
         debug_key();
         crate::script::run();
         trace_views();
         delivered = release_held_keys();
         let mut pressed = Vec::new();
+        let mut typed = false;
         while let Some(event) = sdl3::video::poll() {
             delivered = true;
             if let Some(event) = hold_same_batch_release(event, &mut pressed) {
+                // As between keystrokes; see `application::dispatch_posted_events`.
+                if std::mem::take(&mut typed) {
+                    darwin::dispatch::queue::drain_main();
+                }
+                typed = matches!(
+                    event,
+                    sdl3::video::Event::Text { .. } | sdl3::video::Event::TextEditing { .. }
+                );
                 deliver(event);
             }
         }
@@ -429,6 +452,12 @@ pub(crate) fn deliver(event: sdl3::video::Event) {
 /// turn at `event`: queueing it for the dialog again would hand it straight
 /// back, and the loop would never wait for input again.
 pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
+    if let Some((event, typed)) = map_input(event) {
+        deliver_mapped(event, typed);
+    }
+}
+
+fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
     use sdl3::video::Event;
     if tracing() && !matches!(event, Event::MouseMotion { .. }) {
         eprintln!("rosemary: input: {:.1}ms host {event:?}", trace_ms());
@@ -604,6 +633,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             crate::cursor::focus_changed();
             // Control may be let go where this pump never hears of it.
             if !gained {
+                release_mapped(window);
                 leave_edit_chord(0);
                 crate::button::forget_delivered();
                 LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
@@ -725,7 +755,13 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if down && !modifier {
                 let typed = match SCRIPTED_TEXT.with(|scripted| scripted.take()) {
                     Some(scripted) => scripted,
-                    None => sdl3::video::take_next_text().or_else(|| layout_text(window, &text)),
+                    None => match from {
+                        Typed::Itself => sdl3::video::take_next_text(),
+                        // Taken too, so it is not typed after all.
+                        Typed::AsAnother => sdl3::video::take_next_text().and(None),
+                        Typed::Nowhere => None,
+                    }
+                    .or_else(|| layout_text(window, &text)),
                 };
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);
@@ -772,6 +808,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             buttons,
         } => {
             crate::cursor::mouse_moved();
+            TOUCHPAD_SCROLL.store(false, std::sync::atomic::Ordering::Relaxed);
             // A physical X11 pointer that starts outside its 1-pixel barrier
             // can move on one axis until it crosses the region again. The
             // repair affects only cursor position, not the SDL raw deltas.
@@ -948,6 +985,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if !mouse_inside_logical_window(id, at.0, at.1) || !crate::cursor::focused() {
                 return;
             }
+            let off_notch = !wheel_notches(x) || !wheel_notches(y);
+            let precise = TOUCHPAD_SCROLL
+                .fetch_or(off_notch, std::sync::atomic::Ordering::Relaxed)
+                || off_notch;
             send(id, Some(at), |window, location| Fields {
                 kind: kind::SCROLL_WHEEL,
                 modifiers: current_modifiers(),
@@ -956,6 +997,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                     x: x as f64,
                     y: y as f64,
                 },
+                precise,
                 window,
                 ..Fields::default()
             });
@@ -1138,6 +1180,126 @@ pub(crate) fn key_withheld(event: &sdl3::video::Event) {
         ChordStep::Leave | ChordStep::EndAfter
     ) {
         leave_edit_chord(modifiers);
+    }
+}
+
+/// Where a key press came from, for the text it types.
+#[derive(Clone, Copy, PartialEq)]
+enum Typed {
+    /// The key itself: SDL's text event follows it.
+    Itself,
+    /// A key acting as another: that text is the wrong one.
+    AsAnother,
+    /// A mouse button or a controller: there is no text event.
+    Nowhere,
+}
+
+/// Whether the window is taking typed text, while which nothing is mapped.
+fn typing(id: u32) -> bool {
+    let window = window::key_target(object_for(id));
+    !window.is_null() && window::host_text_input_active(window)
+}
+
+/// The host's event with what [`input_map`] maps applied, or `None` once it was delivered as
+/// another kind of event.
+fn map_input(event: sdl3::video::Event) -> Option<(sdl3::video::Event, Typed)> {
+    use sdl3::video::Event;
+    if input_map::map().is_empty() {
+        return Some((event, Typed::Itself));
+    }
+    match event {
+        Event::Key { window: id, scancode, key, modifiers, down, repeat } => {
+            match input_map::act(Input::Key(scancode), down, typing(id)) {
+                Input::Key(to) if to == scancode => {
+                    Some((Event::Key { window: id, scancode, key, modifiers, down, repeat }, Typed::Itself))
+                }
+                Input::Key(to) => {
+                    let key = sdl3::video::key_from_scancode(to, 0).unwrap_or(key);
+                    Some((Event::Key { window: id, scancode: to, key, modifiers, down, repeat }, Typed::AsAnother))
+                }
+                to => {
+                    if down {
+                        sdl3::video::take_next_text();
+                    }
+                    if !repeat {
+                        press(id, to, down);
+                    }
+                    None
+                }
+            }
+        }
+        // The titlebar's buttons stay what they are.
+        Event::MouseButton { down: true, .. } if crate::cursor::over_chrome() => Some((event, Typed::Itself)),
+        Event::MouseButton { window: id, button, down, clicks, x, y } => {
+            match input_map::act(Input::Mouse(button), down, typing(id)) {
+                Input::Mouse(button) => {
+                    Some((Event::MouseButton { window: id, button, down, clicks, x, y }, Typed::Itself))
+                }
+                to => {
+                    press(id, to, down);
+                    None
+                }
+            }
+        }
+        event => Some((event, Typed::Itself)),
+    }
+}
+
+/// Deliver a press or release of `input` that no such device made.
+fn press(id: u32, input: Input, down: bool) {
+    use sdl3::video::Event;
+    match input {
+        Input::Key(scancode) => deliver_mapped(
+            Event::Key {
+                window: id,
+                scancode,
+                key: sdl3::video::key_from_scancode(scancode, 0).unwrap_or(0),
+                modifiers: sdl3::video::keyboard_modifiers(),
+                down,
+                repeat: false,
+            },
+            Typed::Nowhere,
+        ),
+        Input::Mouse(_) if down && crate::cursor::over_chrome() => {}
+        Input::Mouse(button) => {
+            let (x, y) = pointer_position();
+            deliver_mapped(Event::MouseButton { window: id, button, down, clicks: 1, x, y }, Typed::Nowhere);
+        }
+        Input::Pad(code) => input_map::press_pad(code, down),
+    }
+}
+
+/// Press and release what the controllers' mapped inputs act as.
+fn press_for_pads() {
+    for (from, to) in input_map::map() {
+        let Input::Pad(code) = *from else { continue };
+        // One controller input as another is the controller's own affair: `sdl3::gamepad_button`.
+        if matches!(to, Input::Pad(_)) {
+            continue;
+        }
+        let down = has_focus() && gamecontroller::pad_pressed(code);
+        if down == input_map::is_held(*from) {
+            continue;
+        }
+        let focused = window::sdl_windows()
+            .into_iter()
+            .find(|window| sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0);
+        let id = focused.map_or(0, sdl3::video::window_id);
+        let acts_as = input_map::act(*from, down, typing(id));
+        if acts_as != *from {
+            press(id, acts_as, down);
+        }
+    }
+}
+
+/// Let go of what mouse buttons and controllers hold: their releases go elsewhere once the
+/// window loses the keyboard. SDL lets go of the keys itself.
+fn release_mapped(id: u32) {
+    for (from, to) in input_map::held_as_others() {
+        if !matches!(from, Input::Key(_)) {
+            input_map::act(from, false, false);
+            press(id, to, false);
+        }
     }
 }
 
@@ -2332,6 +2494,16 @@ mod tests {
     /// Closing a dialog from its own key handler drops the view and the window
     /// the key is still being delivered through.
     #[test]
+    fn a_wheel_steps_by_a_hundred_and_twentieth_and_a_touchpad_does_not() {
+        for notch in [0.0, 1.0, -3.0, 0.125, -0.25, 7.0 / 120.0] {
+            assert!(super::wheel_notches(notch), "{notch}");
+        }
+        for points in [1.0 / 256.0, 0.7, 3.3, -12.8] {
+            assert!(!super::wheel_notches(points / 10.0), "{points}");
+        }
+    }
+
+    #[test]
     fn a_view_and_window_dropped_by_their_key_handler_live_until_the_pool_drains() {
         use objc::sel::Sel;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3111,5 +3283,35 @@ mod held_key_tests {
         HELD_KEYS.lock().unwrap().clear();
         // A release in a later batch than its press goes straight through.
         assert!(hold_same_batch_release(key(4, false), &mut Vec::new()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod input_map_tests {
+    use super::*;
+    use sdl3::video::Event;
+
+    #[test]
+    fn a_mouse_button_holds_a_key_and_a_key_a_mouse_button() {
+        if !sdl3::isolated::run_here_with_env(&[("SDL_VIDEO_DRIVER", "dummy"), (input_map::ENV, "mouse4:44,8:mouse1")]) {
+            return;
+        }
+        let space = || input_map::key_held(scancode::SPACE, |_| false);
+        let left = || crate::button::with_delivered(0) & sdl3::mouse::mask(sdl3::mouse::LEFT) != 0;
+        let button = |down| Event::MouseButton { window: 1, button: 4, down, clicks: 1, x: 0.0, y: 0.0 };
+        let key = |down| Event::Key { window: 1, scancode: scancode::E, key: 0, modifiers: 0, down, repeat: false };
+        deliver_past_modal(button(true));
+        assert!(space());
+        assert_eq!(input_map::own_buttons(sdl3::mouse::mask(4)), 0);
+        deliver_past_modal(button(false));
+        assert!(!space());
+        deliver_past_modal(key(true));
+        assert!(left() && !input_map::key_held(scancode::E, |code| code == scancode::E));
+        deliver_past_modal(key(false));
+        assert!(!left());
+        // Losing the keyboard lets go of what a mouse button holds.
+        deliver_past_modal(button(true));
+        release_mapped(1);
+        assert!(!space());
     }
 }
