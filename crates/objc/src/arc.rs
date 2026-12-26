@@ -304,9 +304,10 @@ pub fn on_last_release(hook: fn(Id) -> bool) {
 }
 
 fn last_release(object: Id) {
-    // SAFETY: the object is live until it is deallocated.
-    if unsafe { crate::object::class_of(object) }.is_some_and(|class| class.is_buried())
-        && let Some(hook) = LAST_RELEASE.get()
+    // The hook first: without one, no dealloc pays for finding the class.
+    if let Some(hook) = LAST_RELEASE.get()
+        // SAFETY: the object is live until it is deallocated.
+        && unsafe { crate::object::class_of(object) }.is_some_and(|class| class.is_buried())
     {
         // Nobody may find it again, whenever its memory goes.
         clear_weak_references(object);

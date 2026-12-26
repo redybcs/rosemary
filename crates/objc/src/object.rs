@@ -159,6 +159,7 @@ pub unsafe fn isa(object: Id) -> *const Class {
 ///
 /// `object` must be null or an object this runtime allocated, or a structure
 /// whose first word is one of its class pointers.
+#[inline]
 pub unsafe fn class_of(object: Id) -> Option<&'static Class> {
     if object.is_null() {
         return None;
