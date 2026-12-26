@@ -61,6 +61,8 @@ pub mod fenv;
 pub mod filesec;
 pub mod fmtcheck;
 pub mod fortify;
+#[cfg(target_os = "linux")]
+mod freed;
 pub mod fs;
 pub mod fts;
 #[cfg(target_os = "linux")]
@@ -93,6 +95,8 @@ pub mod poll;
 pub mod printf_l;
 pub mod process;
 pub mod progname;
+#[cfg(target_os = "linux")]
+pub mod placement;
 pub mod pthread;
 pub mod notify;
 pub mod random;
@@ -101,6 +105,8 @@ pub mod rlimit;
 pub mod rosemary;
 pub mod sandbox;
 pub mod sched;
+#[cfg(target_os = "linux")]
+mod scout;
 pub mod select;
 pub mod shm;
 pub mod signal;

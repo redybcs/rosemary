@@ -666,6 +666,8 @@ pub(crate) fn submit(drawable: Id) -> bool {
         .iter_mut()
         .find(|slot| slot.drawable == drawable as usize)
         .expect("the entry holds the drawable");
+    #[cfg(target_os = "linux")]
+    darwin::placement::frame();
     if !slot.submit() {
         return false;
     }
