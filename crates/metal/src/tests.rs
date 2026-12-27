@@ -656,6 +656,58 @@ fn releasing_a_layer_frees_its_drawable_ring() {
     assert!(!crate::present::layer_has_ring_for_test(address));
 }
 
+/// A drawable presented by itself, at a time or not, waits for the committed
+/// work which draws it to be recorded, or an unfinished frame could be shown.
+#[test]
+fn a_timed_drawable_present_waits_for_the_commits_before_it() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
+    let layer = objc::object::create_instance(class, 0);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        assert_eq!(send(layer, "init"), layer);
+        send_with_object(layer, "setDevice:", device);
+        let (set_size, sel) = method::<unsafe extern "C" fn(Id, Sel, foundation::geometry::NSSize)>(
+            layer,
+            "setDrawableSize:",
+        );
+        set_size(
+            layer,
+            sel,
+            foundation::geometry::NSSize {
+                width: 64.0,
+                height: 64.0,
+            },
+        );
+        let queue = new_command_queue(device, std::ptr::null());
+        for selector in ["presentAtTime:", "presentAfterMinimumDuration:"] {
+            let drawable = crate::present::next_drawable(layer, objc::sel::get("nextDrawable"));
+            assert!(!drawable.is_null());
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            let (presented, returned) = std::sync::mpsc::channel();
+            let (recorded, early) = std::sync::mpsc::channel();
+            // Recording ends only once the call has returned or had long to.
+            encoder::record_for_test(blit, move || {
+                let wait = std::time::Duration::from_millis(200);
+                recorded.send(returned.recv_timeout(wait).is_ok()).unwrap();
+            });
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            let (present, sel) = method::<unsafe extern "C" fn(Id, Sel, f64)>(drawable, selector);
+            present(drawable, sel, 0.0);
+            // The receiver is gone where recording has already ended.
+            let _ = presented.send(());
+            assert!(!early.recv().unwrap(), "{selector} overtook the commit");
+            send_void(command, "waitUntilCompleted");
+        }
+        objc::arc::release(queue);
+    }
+}
+
 #[test]
 fn a_minimum_duration_holds_its_rate_when_every_wait_ends_late() {
     isolate_metal_fixture!();
@@ -1071,7 +1123,6 @@ fn a_large_shared_buffer_binds_where_host_import_is_refused() {
     let Some(device) = gpu_device() else {
         return;
     };
-    assert!(gpu_of(device).expect("a GPU").refuse_host_import);
     let library = source_library(device, TEST_KERNEL);
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
@@ -1096,6 +1147,68 @@ fn a_large_shared_buffer_binds_where_host_import_is_refused() {
         send_void(command, "waitUntilCompleted");
         assert_eq!(std::ptr::read(contents as *const u32), 42);
         objc::arc::release(large);
+    }
+}
+
+/// Imports may begin to fail once a program has pinned all it can. A copy into
+/// such a buffer is lost, and one out of it reads the CPU's bytes.
+#[test]
+fn copies_survive_a_host_import_that_fails_late() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const LENGTH: usize = 4 << 20;
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let words = |buffer: Id, at: usize| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents;
+            std::slice::from_raw_parts_mut(contents.add(at).cast::<u32>(), 4)
+        };
+        let [large, untouched] =
+            std::array::from_fn(|_| new_buffer(device, std::ptr::null(), LENGTH, 0));
+        let [small, read] = std::array::from_fn(|_| new_buffer(device, std::ptr::null(), 16, 0));
+        assert!(
+            object::body_ref::<resource::Buffer>(large)
+                .host_pages()
+                .is_some()
+        );
+        words(small, 0).copy_from_slice(&[1, 2, 3, 4]);
+        words(large, LENGTH - 16).copy_from_slice(&[5, 6, 7, 8]);
+        let queue = new_command_queue(device, std::ptr::null());
+
+        // To be read as committed, but by then the device has some of its pages.
+        let reader = send(queue, "commandBuffer");
+        let blit = send(reader, "blitCommandEncoder");
+        copy_buffer_range(blit, large, (LENGTH - 16) as u64, read, 0, 16);
+        send_void(blit, "endEncoding");
+        let writer = send(queue, "commandBuffer");
+        let blit = send(writer, "blitCommandEncoder");
+        copy_buffer_range(blit, small, 0, large, 0, 16);
+        send_void(blit, "endEncoding");
+        encoder::settle_for_test(reader);
+        send_void(writer, "commit");
+        send_void(writer, "waitUntilCompleted");
+        assert_eq!(words(large, 0), [1, 2, 3, 4]);
+
+        gpu::TEST_REFUSE_HOST_IMPORT.store(true, Ordering::Release);
+        send_void(reader, "commit");
+        send_void(reader, "waitUntilCompleted");
+        assert_eq!(words(read, 0), [5, 6, 7, 8]);
+
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer_range(blit, small, 0, untouched, 0, 16);
+        copy_buffer_range(blit, small, 0, read, 0, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(send_number_result(command, "status"), 4);
+        assert_eq!(words(untouched, 0), [0; 4]);
+        assert_eq!(words(read, 0), [1, 2, 3, 4]);
+        for buffer in [large, untouched, small, read] {
+            objc::arc::release(buffer);
+        }
     }
 }
 
@@ -1290,6 +1403,65 @@ fn command_buffers_committed_back_to_back_each_complete() {
         );
         for buffer in [source, target] {
             objc::arc::release(buffer);
+        }
+    }
+}
+
+/// A command buffer completes without waiting for the event a later one
+/// waits for, even where both were waiting for the queue together: the guest
+/// may signal that event only once the first has completed.
+#[test]
+fn a_later_event_wait_does_not_hold_back_an_earlier_completion() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const COMPLETED: u64 = 4; // MTLCommandBufferStatusCompleted
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let event = send(device, "newSharedEvent");
+        let [first, second, target] =
+            [11u32, 22, 0].map(|value| buffer_with_bytes(device, &value.to_le_bytes()));
+        let queue = new_command_queue(device, std::ptr::null());
+        let copy = |command: Id, source: Id| {
+            let blit = send(command, "blitCommandEncoder");
+            copy_buffer(blit, source, target, 4);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+        };
+        let earlier = send(queue, "commandBuffer");
+        let waiting = send(queue, "commandBuffer");
+        let (encode, wait) =
+            method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(waiting, "encodeWaitForEvent:value:");
+        encode(waiting, wait, event, 1);
+        // Both reach the submission thread before it can take either.
+        gpu.with_queue_locked_for_test(|| {
+            copy(earlier, first);
+            copy(waiting, second);
+            gpu.recorder.wait_for_commits();
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while send_number_result(earlier, "status") != COMPLETED
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let completed = send_number_result(earlier, "status") == COMPLETED;
+        let before = buffer_bytes(target, 4);
+        let (set_value, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, u64)>(event, "setSignaledValue:");
+        set_value(event, sel, 1);
+        send_void(waiting, "waitUntilCompleted");
+        assert!(
+            completed,
+            "the earlier one waited for the later one's event"
+        );
+        assert_eq!(before, 11u32.to_le_bytes());
+        assert_eq!(buffer_bytes(target, 4), 22u32.to_le_bytes());
+        for object in [first, second, target, queue] {
+            objc::arc::release(object);
         }
     }
 }
@@ -2521,6 +2693,514 @@ fn replaced_texels_reach_the_next_command_buffer() {
     }
 }
 
+/// A frame drawn again has its textures as they were: what the program writes to
+/// one meanwhile comes to it once that is over, and is not lost.
+#[test]
+fn replaced_texels_wait_while_a_frame_is_drawn_again() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const SIZE: u64 = 8;
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let size = [SIZE, SIZE, 1];
+    let texture = readable_texture(device, TEXTURE_TYPE_2D, PIXEL_FORMAT_RGBA8_UNORM, size);
+    // SAFETY: a texture this test made.
+    let image = unsafe { object::body_ref::<resource::Texture>(texture) }
+        .image
+        .image;
+    let target = gpu.create_buffer(SIZE * SIZE * 4).unwrap();
+    let vk = &gpu.device;
+    // SAFETY: objects of this device's, used by this test alone.
+    let (pool, commands, fence) = unsafe {
+        let info = ash::vk::CommandPoolCreateInfo::default().queue_family_index(gpu.queue_family);
+        let pool = vk.create_command_pool(&info, None).unwrap();
+        let info = ash::vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .command_buffer_count(1);
+        let commands = vk.allocate_command_buffers(&info).unwrap()[0];
+        vk.begin_command_buffer(commands, &Default::default())
+            .unwrap();
+        let region = ash::vk::BufferImageCopy::default()
+            .image_subresource(ash::vk::ImageSubresourceLayers {
+                aspect_mask: ash::vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(ash::vk::Extent3D {
+                width: SIZE as u32,
+                height: SIZE as u32,
+                depth: 1,
+            });
+        let general = ash::vk::ImageLayout::GENERAL;
+        vk.cmd_copy_image_to_buffer(commands, image, general, target.buffer, &[region]);
+        vk.end_command_buffer(commands).unwrap();
+        let fence = vk.create_fence(&Default::default(), None).unwrap();
+        (pool, commands, fence)
+    };
+    let write = |texel: u8| {
+        let bytes = [texel; (SIZE * SIZE * 4) as usize];
+        // SAFETY: a texture this test made, and bytes for all of it.
+        unsafe { replace_region(texture, [0, 0, SIZE, SIZE], &bytes, SIZE * 4) };
+    };
+    let drawn_again = || {
+        assert!(gpu.submit_again(&[commands], fence, || true));
+        gpu.wait(fence).unwrap();
+        // SAFETY: a mapped buffer the device is done with.
+        unsafe { *target.contents }
+    };
+    write(1);
+    assert_eq!(drawn_again(), 1);
+    crate::redraw::hold_for_test(true);
+    write(2);
+    assert_eq!(drawn_again(), 1, "it changed under the frame");
+    // One made since is there at once, and what is drawn into it stays.
+    if crate::redraw::on() {
+        let size = [SIZE, SIZE, 1];
+        let made = readable_texture(device, TEXTURE_TYPE_2D, PIXEL_FORMAT_RGBA8_UNORM, size);
+        // SAFETY: a texture this test made.
+        let made_image = unsafe { crate::object::body_ref::<crate::resource::Texture>(made) }
+            .image
+            .image;
+        assert!(!gpu.waits_beside_frame(made_image), "it waits with the others");
+        write(2);
+        assert!(!gpu.waits_beside_frame(made_image), "a later write has it wait");
+        objc::arc::release(made);
+    }
+    crate::redraw::hold_for_test(false);
+    assert_eq!(drawn_again(), 2, "it was lost");
+    // SAFETY: the device is done with both.
+    unsafe {
+        vk.destroy_fence(fence, None);
+        vk.destroy_command_pool(pool, None);
+    }
+    gpu.destroy_buffer(target);
+}
+
+/// The last row of a region cut from a larger picture ends with the region:
+/// at the picture's right edge, the guest's memory may end there too.
+#[test]
+fn a_replaced_region_reads_only_its_own_width_of_the_last_row() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const SIZE: u64 = 8;
+    const STRIDE: usize = SIZE as usize * 4;
+    const ATLAS: usize = STRIDE * SIZE as usize;
+    let size = [SIZE, SIZE, 1];
+    let texture = readable_texture(device, TEXTURE_TYPE_2D, PIXEL_FORMAT_RGBA8_UNORM, size);
+    // SAFETY: a mapping of this test's, whose second page faults when read,
+    // and an atlas which ends with the first.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let mapping = libc::mmap(
+            std::ptr::null_mut(),
+            page * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        assert_ne!(mapping, libc::MAP_FAILED);
+        let end = mapping.cast::<u8>().add(page);
+        assert_eq!(libc::mprotect(end.cast(), page, libc::PROT_NONE), 0);
+        let atlas = std::slice::from_raw_parts_mut(end.sub(ATLAS), ATLAS);
+        atlas.copy_from_slice(&texel_pattern(SIZE * SIZE, 3));
+
+        let region = [4, 6, 4, 2];
+        let from = 6 * STRIDE + 4 * 4;
+        replace_region(texture, region, &atlas[from..], STRIDE as u64);
+        let mut read = [0u8; 32];
+        get_bytes(texture, region, &mut read, 16);
+        assert_eq!(read[..16], atlas[from..from + 16]);
+        assert_eq!(read[16..], atlas[from + STRIDE..]);
+        libc::munmap(mapping, page * 2);
+    }
+    objc::arc::release(texture);
+}
+
+/// A copy between a buffer and a texture needs no more of the buffer than the
+/// last row's own texels, or blocks of them, in either direction.
+#[test]
+fn a_buffer_may_end_with_the_last_row_of_a_texture_copy() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const PIXEL_FORMAT_BC1_RGBA: u64 = 130;
+    const SIZE: u64 = 8;
+    const STRIDE: u64 = 64;
+    let bc = gpu_of(device)
+        .expect("a Vulkan device")
+        .texture_compression_bc;
+    // The format, the bytes a row holds and how many rows of them there are.
+    let formats = [
+        (PIXEL_FORMAT_RGBA8_UNORM, 32, 8),
+        (PIXEL_FORMAT_BC1_RGBA, 16, 2),
+    ];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        for (format, row, rows) in formats.into_iter().take(1 + usize::from(bc)) {
+            let length = (STRIDE * (rows - 1) + row) as usize;
+            let bytes = texel_pattern(length as u64 / 4, 5);
+            let source = buffer_with_bytes(device, &bytes);
+            let target = buffer_with_bytes(device, &vec![0xEE; length]);
+            let texture = readable_texture(device, TEXTURE_TYPE_2D, format, [SIZE, SIZE, 1]);
+            let size = encoder::MtlSize {
+                width: SIZE,
+                height: SIZE,
+                depth: 1,
+            };
+            let origin = encoder::MtlOrigin { x: 0, y: 0, z: 0 };
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            #[allow(clippy::type_complexity)]
+            let (upload, sel): (
+                unsafe extern "C" fn(
+                    Id,
+                    Sel,
+                    Id,
+                    u64,
+                    u64,
+                    u64,
+                    encoder::MtlSize,
+                    Id,
+                    u64,
+                    u64,
+                    encoder::MtlOrigin,
+                ),
+                Sel,
+            ) = method(
+                blit,
+                "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            );
+            upload(blit, sel, source, 0, STRIDE, 0, size, texture, 0, 0, origin);
+            #[allow(clippy::type_complexity)]
+            let (download, sel): (
+                unsafe extern "C" fn(
+                    Id,
+                    Sel,
+                    Id,
+                    u64,
+                    u64,
+                    encoder::MtlOrigin,
+                    encoder::MtlSize,
+                    Id,
+                    u64,
+                    u64,
+                    u64,
+                ),
+                Sel,
+            ) = method(
+                blit,
+                "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+            );
+            let size = encoder::MtlSize {
+                width: SIZE,
+                height: SIZE,
+                depth: 1,
+            };
+            let origin = encoder::MtlOrigin { x: 0, y: 0, z: 0 };
+            download(blit, sel, texture, 0, 0, origin, size, target, 0, STRIDE, 0);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+            let read = buffer_bytes(target, length);
+            for at in (0..rows).map(|at| (at * STRIDE) as usize) {
+                let end = at + row as usize;
+                assert_eq!(read[at..end], bytes[at..end], "format {format}, byte {at}");
+            }
+            for object in [source, target, texture] {
+                objc::arc::release(object);
+            }
+        }
+        objc::arc::release(queue);
+    }
+}
+
+/// Every image of a 3D region comes from its own `bytesPerImage`, whether or
+/// not the padding between them is a whole number of rows.
+#[test]
+fn a_replaced_3d_region_steps_over_the_padding_between_its_images() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const SIZE: [u64; 3] = [4, 2, 3];
+    const ROW: usize = SIZE[0] as usize * 4;
+    const IMAGE: usize = ROW * SIZE[1] as usize;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Region {
+        origin: [u64; 3],
+        size: [u64; 3],
+    }
+    let region = Region {
+        origin: [0; 3],
+        size: SIZE,
+    };
+    for padding in [ROW, ROW / 2, ROW + 6] {
+        let stride = IMAGE + padding;
+        // The last image has no padding after it.
+        let length = stride * (SIZE[2] as usize - 1) + IMAGE;
+        let bytes = texel_pattern(length.div_ceil(4) as u64, 9);
+        let texture = readable_texture(device, TEXTURE_TYPE_3D, PIXEL_FORMAT_RGBA8_UNORM, SIZE);
+        // SAFETY: a texture this test made, and bytes covering its region.
+        unsafe {
+            let (replace, sel) =
+                method::<unsafe extern "C" fn(Id, Sel, Region, u64, u64, *const u8, u64, u64)>(
+                    texture,
+                    "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
+                );
+            let (from, step) = (bytes.as_ptr(), stride as u64);
+            replace(texture, sel, region, 0, 0, from, ROW as u64, step);
+            let (get, sel) =
+                method::<unsafe extern "C" fn(Id, Sel, *mut u8, u64, u64, Region, u64, u64)>(
+                    texture,
+                    "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:",
+                );
+            let mut read = vec![0u8; IMAGE * SIZE[2] as usize];
+            get(texture, sel, read.as_mut_ptr(), ROW as u64, 0, region, 0, 0);
+            for (at, image) in read.chunks(IMAGE).enumerate() {
+                assert_eq!(
+                    image,
+                    &bytes[at * stride..][..IMAGE],
+                    "image {at}, {padding} bytes of padding"
+                );
+            }
+        }
+        objc::arc::release(texture);
+    }
+}
+
+/// One whole-texture copy each way between a buffer and a texture, through the
+/// calls which take `MTLBlitOption`s.
+///
+/// # Safety
+///
+/// `blit` must be a blit encoder, `upload` a buffer and `texture` a texture.
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_through_texture(
+    blit: Id,
+    [upload, download]: [Id; 2],
+    texture: Id,
+    [width, height, depth]: [u64; 3],
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    options: u64,
+) {
+    let size = || encoder::MtlSize {
+        width,
+        height,
+        depth,
+    };
+    let origin = || encoder::MtlOrigin { x: 0, y: 0, z: 0 };
+    let (row, image) = (bytes_per_row, bytes_per_image);
+    #[allow(clippy::type_complexity)]
+    // SAFETY: the registered signatures, on what the caller promised.
+    unsafe {
+        let (copy, sel): (
+            unsafe extern "C" fn(
+                Id,
+                Sel,
+                Id,
+                u64,
+                u64,
+                u64,
+                encoder::MtlSize,
+                Id,
+                u64,
+                u64,
+                encoder::MtlOrigin,
+                u64,
+            ),
+            Sel,
+        ) = method(
+            blit,
+            "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
+        );
+        copy(
+            blit,
+            sel,
+            upload,
+            offset,
+            row,
+            image,
+            size(),
+            texture,
+            0,
+            0,
+            origin(),
+            options,
+        );
+        let (copy, sel): (
+            unsafe extern "C" fn(
+                Id,
+                Sel,
+                Id,
+                u64,
+                u64,
+                encoder::MtlOrigin,
+                encoder::MtlSize,
+                Id,
+                u64,
+                u64,
+                u64,
+                u64,
+            ),
+            Sel,
+        ) = method(
+            blit,
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
+        );
+        copy(
+            blit,
+            sel,
+            texture,
+            0,
+            0,
+            origin(),
+            size(),
+            download,
+            offset,
+            row,
+            image,
+            options,
+        );
+    }
+}
+
+/// Every image of a 3D copy is its own `bytesPerImage` along the buffer, in
+/// both directions, whether or not that is a whole number of rows.
+#[test]
+fn a_3d_buffer_copy_steps_over_the_padding_between_its_images() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const SIZE: [u64; 3] = [4, 2, 3];
+    const ROW: usize = SIZE[0] as usize * 4;
+    const IMAGE: usize = ROW * SIZE[1] as usize;
+    const OFFSET: usize = 16;
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        for padding in [ROW, ROW / 2, ROW + 4] {
+            let stride = IMAGE + padding;
+            // Neither buffer has padding after the last image.
+            let length = OFFSET + stride * (SIZE[2] as usize - 1) + IMAGE;
+            let bytes = texel_pattern(length as u64 / 4, 11);
+            let buffers = [
+                buffer_with_bytes(device, &bytes),
+                buffer_with_bytes(device, &vec![0xEE; length]),
+            ];
+            let texture = readable_texture(device, TEXTURE_TYPE_3D, PIXEL_FORMAT_RGBA8_UNORM, SIZE);
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            let (offset, row) = (OFFSET as u64, ROW as u64);
+            copy_through_texture(blit, buffers, texture, SIZE, offset, row, stride as u64, 0);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+            // Read apart from the copy above, whose two halves could agree
+            // on the wrong place.
+            #[repr(C)]
+            struct Region {
+                origin: [u64; 3],
+                size: [u64; 3],
+            }
+            let (get, sel) =
+                method::<unsafe extern "C" fn(Id, Sel, *mut u8, u64, u64, Region, u64, u64)>(
+                    texture,
+                    "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:",
+                );
+            let mut texels = vec![0u8; IMAGE * SIZE[2] as usize];
+            let region = Region {
+                origin: [0; 3],
+                size: SIZE,
+            };
+            get(texture, sel, texels.as_mut_ptr(), row, 0, region, 0, 0);
+            let mut expected = vec![0xEE; length];
+            for (at, image) in texels.chunks(IMAGE).enumerate() {
+                let from = OFFSET + at * stride;
+                assert_eq!(
+                    image,
+                    &bytes[from..from + IMAGE],
+                    "image {at}, {padding} bytes of padding"
+                );
+                expected[from..from + IMAGE].copy_from_slice(image);
+            }
+            assert_eq!(buffer_bytes(buffers[1], length), expected);
+            for object in [buffers[0], buffers[1], texture] {
+                objc::arc::release(object);
+            }
+        }
+        objc::arc::release(queue);
+    }
+}
+
+/// A copy of a combined texture moves the aspect its options name, packed as
+/// that aspect alone is: four bytes of depth, one of stencil. One which names
+/// neither or both is not a copy Metal has.
+#[test]
+fn a_combined_texture_copies_one_packed_aspect_at_a_time() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8: u64 = 260;
+    const DEPTH: u64 = 1;
+    const STENCIL: u64 = 2;
+    const SIZE: [u64; 3] = [8, 4, 1];
+    const TEXELS: u64 = SIZE[0] * SIZE[1];
+    let texture = readable_texture(
+        device,
+        TEXTURE_TYPE_2D,
+        PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
+        SIZE,
+    );
+    let depth: Vec<u8> = (0..TEXELS)
+        .flat_map(|at| (at as f32 / TEXELS as f32).to_ne_bytes())
+        .collect();
+    let stencil: Vec<u8> = (0..TEXELS).map(|at| at as u8 * 5 + 1).collect();
+    let untouched = vec![0xEE; depth.len()];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        for (options, bytes, texel, expected) in [
+            (DEPTH, &depth, 4, &depth),
+            (STENCIL, &stencil, 1, &stencil),
+            (0, &depth, 4, &untouched),
+            (DEPTH | STENCIL, &depth, 4, &untouched),
+        ] {
+            let buffers = [
+                buffer_with_bytes(device, bytes),
+                buffer_with_bytes(device, &vec![0xEE; bytes.len()]),
+            ];
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            copy_through_texture(blit, buffers, texture, SIZE, 0, SIZE[0] * texel, 0, options);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+            assert_eq!(
+                &buffer_bytes(buffers[1], bytes.len()),
+                expected,
+                "options {options}"
+            );
+            for buffer in buffers {
+                objc::arc::release(buffer);
+            }
+        }
+        objc::arc::release(queue);
+    }
+    objc::arc::release(texture);
+}
+
 /// The slice-range copy moves whole levels, sized from the source.
 #[test]
 fn whole_levels_copy_between_textures() {
@@ -3075,8 +3755,10 @@ unsafe fn set_bytes_named(encoder: Id, selector: &str, bytes: &[u8], index: u64)
 
 /// The CPU cost of recording: many dispatches and draws with the per-call
 /// binding churn a game's frame has, timed from the first bind to the end of
-/// `-commit`. Run with `cargo test --release -p metal -- --ignored
-/// --nocapture recording_cost`.
+/// `-commit`, and split into issuing the calls and committing. The draws run
+/// twice, the second time with some work of the guest's own between them, which
+/// is what `ROSEMARY_METAL_RECORD_THREAD` overlaps recording with. Run with
+/// `cargo test --release -p metal -- --ignored --nocapture recording_cost`.
 #[test]
 #[ignore = "a benchmark, not a check"]
 fn recording_cost() {
@@ -3119,10 +3801,11 @@ fn recording_cost() {
             dispatch(encoder, 1);
         }
         send_void(encoder, "endEncoding");
+        let issued = start.elapsed();
         send_void(command, "commit");
         let recorded = start.elapsed();
         send_void(command, "waitUntilCompleted");
-        recorded
+        (issued, recorded)
     };
     objc::arc::pool_pop(pool);
 
@@ -3207,33 +3890,55 @@ fn recording_cost() {
         send_number(attachment, "setLoadAction:", 2);
         send_number(attachment, "setStoreAction:", 1);
 
-        let pool = objc::arc::pool_push();
-        let start = std::time::Instant::now();
-        let command = send(queue, "commandBuffer");
-        let encoder = render_encoder(command, pass);
-        send_with_object(encoder, "setRenderPipelineState:", state);
-        for index in 0..DRAWS {
-            set_buffer_named(
-                encoder,
-                "setVertexBuffer:offset:atIndex:",
-                buffers[index % 2],
-                0,
-                0,
-            );
-            draw(encoder, 3);
-        }
-        send_void(encoder, "endEncoding");
-        send_void(command, "commit");
-        let recorded = start.elapsed();
-        send_void(command, "waitUntilCompleted");
-        objc::arc::pool_pop(pool);
-        recorded
+        let frame = |guest_work: std::time::Duration| {
+            let pool = objc::arc::pool_push();
+            let start = std::time::Instant::now();
+            let command = send(queue, "commandBuffer");
+            let encoder = render_encoder(command, pass);
+            send_with_object(encoder, "setRenderPipelineState:", state);
+            for index in 0..DRAWS {
+                let until = std::time::Instant::now() + guest_work;
+                while std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                set_buffer_named(
+                    encoder,
+                    "setVertexBuffer:offset:atIndex:",
+                    buffers[index % 2],
+                    0,
+                    0,
+                );
+                draw(encoder, 3);
+            }
+            send_void(encoder, "endEncoding");
+            let issued = start.elapsed();
+            send_void(command, "commit");
+            let recorded = start.elapsed();
+            send_void(command, "waitUntilCompleted");
+            objc::arc::pool_pop(pool);
+            (issued, recorded)
+        };
+        [frame(std::time::Duration::ZERO), frame(GUEST_WORK_PER_DRAW)]
     };
+    let per_call =
+        |time: std::time::Duration, calls: usize| time.as_secs_f64() * 1e6 / calls as f64;
+    let mode = match std::env::var_os("ROSEMARY_METAL_RECORD_THREAD") {
+        Some(value) if value != "0" => "on the record thread",
+        _ => "on the calling thread",
+    };
+    eprintln!("recording {mode}:");
     eprintln!(
-        "recording: {:.2} us/dispatch, {:.2} us/draw",
-        compute.as_secs_f64() * 1e6 / DISPATCHES as f64,
-        render.as_secs_f64() * 1e6 / DRAWS as f64,
+        "  dispatch: {:.2} us issued, {:.2} us to the end of commit",
+        per_call(compute.0, DISPATCHES),
+        per_call(compute.1, DISPATCHES),
     );
+    for ((issued, recorded), label) in render.into_iter().zip(["draw", "draw + guest work"]) {
+        eprintln!(
+            "  {label}: {:.2} us issued, {:.2} us to the end of commit",
+            per_call(issued, DRAWS),
+            per_call(recorded, DRAWS),
+        );
+    }
 }
 
 const RESOURCE_DRAW_SOURCE: &str = r#"
@@ -4543,6 +5248,8 @@ const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 const MTL_COMPARE_FUNCTION_LESS_EQUAL: u64 = 3;
 const MTL_LOAD_ACTION_CLEAR: u64 = 2;
 const MTL_STORE_ACTION_STORE: u64 = 1;
+/// What a guest might spend on its own between two draws, for `recording_cost`.
+const GUEST_WORK_PER_DRAW: std::time::Duration = std::time::Duration::from_micros(2);
 
 /// `MTLVisibilityResultMode`.
 const VISIBILITY_DISABLED: u64 = 0;
@@ -5822,6 +6529,302 @@ fn generating_mipmaps_waits_only_between_levels() {
     objc::arc::release(texture);
 }
 
+/// A 3D texture four texels a side with all its levels, each slice cleared to
+/// its own of `reds` by a pass of its own.
+///
+/// # Safety
+///
+/// `command` must be a command buffer no encoder is open on.
+unsafe fn slices_cleared_to(device: Id, command: Id, reds: [u8; 4]) -> Id {
+    let texture = resource::new_texture(
+        gpu_of(device).expect("a Vulkan device"),
+        resource::TextureDescriptor {
+            texture_type: TEXTURE_TYPE_3D,
+            pixel_format: PIXEL_FORMAT_RGBA8_UNORM,
+            width: 4,
+            height: 4,
+            depth: 4,
+            mipmap_level_count: 3,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: 0,
+            usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
+            swizzle: Default::default(),
+        },
+    );
+    assert!(!texture.is_null());
+    const CLEAR: u64 = 2; // MTLLoadActionClear
+    for (plane, red) in reds.into_iter().enumerate() {
+        // SAFETY: objects this function made, sent the selectors they implement.
+        unsafe {
+            let pass = single_target_pass(texture, CLEAR, [f64::from(red) / 255.0, 0.0, 0.0, 1.0]);
+            let attachment = element_at(send(pass, "colorAttachments"), 0);
+            send_number(attachment, "setDepthPlane:", plane as u64);
+            assert_eq!(send_number_result(attachment, "depthPlane"), plane as u64);
+            send_void(render_encoder(command, pass), "endEncoding");
+        }
+    }
+    texture
+}
+
+/// The red of every texel of one level, `side` texels a side, of a 3D texture.
+///
+/// # Safety
+///
+/// `texture` must be a 3D RGBA8 texture of this crate's with that level.
+unsafe fn reds_of_level(texture: Id, level: u64, side: u64) -> Vec<u8> {
+    #[repr(C)]
+    struct Region {
+        origin: [u64; 3],
+        size: [u64; 3],
+    }
+    let mut texels = vec![0u8; (side * side * side * 4) as usize];
+    let region = Region {
+        origin: [0; 3],
+        size: [side; 3],
+    };
+    // SAFETY: the registered signature, and room for every texel.
+    unsafe {
+        let (get, sel) = method::<unsafe extern "C" fn(Id, Sel, *mut u8, u64, u64, Region, u64, u64)>(
+            texture,
+            "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:",
+        );
+        let (row, image) = (side * 4, side * side * 4);
+        get(
+            texture,
+            sel,
+            texels.as_mut_ptr(),
+            row,
+            image,
+            region,
+            level,
+            0,
+        );
+    }
+    texels.chunks(4).map(|texel| texel[0]).collect()
+}
+
+#[test]
+fn a_pass_draws_into_the_depth_plane_it_names() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const REDS: [u8; 4] = [10, 20, 30, 40];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let texture = slices_cleared_to(device, command, REDS);
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(
+            reds_of_level(texture, 0, 4),
+            REDS.map(|red| [red; 16]).concat()
+        );
+        objc::arc::release(texture);
+    }
+}
+
+#[test]
+fn mipmaps_of_a_3d_texture_are_made_of_all_its_slices() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let texture = slices_cleared_to(device, command, [40, 40, 200, 200]);
+        let blit = send(command, "blitCommandEncoder");
+        send_with_object(blit, "generateMipmapsForTexture:", texture);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(reds_of_level(texture, 1, 2), [[40; 4], [200; 4]].concat());
+        assert_eq!(reds_of_level(texture, 2, 1), [120]);
+        objc::arc::release(texture);
+    }
+}
+
+/// What a texture adds to `-currentAllocatedSize` it takes away again, a
+/// drawable's as any other, and it is what its blocks take.
+#[test]
+fn textures_are_accounted_for_by_what_they_hold() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    use ash::vk;
+    let gpu = gpu_of(device).expect("a Vulkan device");
+    let allocated = || super::ALLOCATED_SIZE.load(Ordering::Relaxed);
+    let descriptor = |texture_type, pixel_format, [width, height, depth]: [u64; 3], levels| {
+        resource::TextureDescriptor {
+            texture_type,
+            pixel_format,
+            width,
+            height,
+            depth,
+            mipmap_level_count: levels,
+            sample_count: 1,
+            array_length: 1,
+            storage_mode: 2,
+            usage: gpu::USAGE_SHADER_READ,
+            swizzle: Default::default(),
+        }
+    };
+    const BC7_UNORM: u64 = 152;
+    let before = allocated();
+    for (descriptor, bytes) in [
+        (descriptor(2, BC7_UNORM, [256, 256, 1], 1), 256 * 256),
+        (
+            descriptor(2, PIXEL_FORMAT_RGBA8_UNORM, [4, 4, 1], 3),
+            (16 + 4 + 1) * 4,
+        ),
+        (
+            descriptor(TEXTURE_TYPE_3D, PIXEL_FORMAT_RGBA8_UNORM, [4, 4, 4], 1),
+            64 * 4,
+        ),
+    ] {
+        let texture = resource::new_texture(gpu, descriptor);
+        assert!(!texture.is_null());
+        assert_eq!(allocated() - before, bytes);
+        objc::arc::release(texture);
+        assert_eq!(allocated(), before);
+    }
+    let image = gpu
+        .create_image(&gpu::ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::B8G8R8A8_UNORM,
+            width: 64,
+            height: 32,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        })
+        .expect("a drawable's image");
+    let drawable = resource::drawable_texture(gpu, image, BGRA8);
+    assert_eq!(allocated() - before, 64 * 32 * 4);
+    objc::arc::release(drawable);
+    assert_eq!(allocated(), before);
+}
+
+/// A command buffer with two passes into textures of their own, which `between`
+/// comes between, and `buffer` bound twice in each.
+///
+/// # Safety
+///
+/// `buffer` must be a buffer of this crate's, and `between` leave no encoder
+/// open.
+unsafe fn two_redrawable_passes(device: Id, buffer: Id, between: impl FnOnce(Id)) -> Id {
+    const CLEAR: u64 = 2; // MTLLoadActionClear
+    // SAFETY: objects this function makes, sent the selectors they implement.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let pass = || {
+            let target = resource::new_texture(
+                gpu_of(device).expect("a Vulkan device"),
+                resource::TextureDescriptor {
+                    texture_type: 2,
+                    pixel_format: BGRA8,
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                    mipmap_level_count: 1,
+                    sample_count: 1,
+                    array_length: 1,
+                    storage_mode: 2,
+                    usage: gpu::USAGE_RENDER_TARGET,
+                    swizzle: Default::default(),
+                },
+            );
+            let pass = single_target_pass(target, CLEAR, [0.0; 4]);
+            let encoder = render_encoder(command, pass);
+            for index in [2, 3] {
+                set_buffer_named(encoder, "setVertexBuffer:offset:atIndex:", buffer, 0, index);
+            }
+            send_void(encoder, "endEncoding");
+        };
+        pass();
+        between(command);
+        pass();
+        command
+    }
+}
+
+/// What comes after an event is drawn again with the frame too, and in a
+/// command buffer of its own, ahead of which its copies of buffers are made.
+#[test]
+fn passes_after_an_event_are_drawn_again() {
+    if !sdl3::isolated::run_here_with_env(&[("ROSEMARY_TICK_FPS", "60")]) {
+        return;
+    }
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let event = send(device, "newEvent");
+        let buffer = new_buffer(device, std::ptr::null(), 16, 0);
+        for (value, selector) in [
+            (1u64, "encodeSignalEvent:value:"),
+            (1, "encodeWaitForEvent:value:"),
+        ] {
+            let command = two_redrawable_passes(device, buffer, |command| {
+                let (encode, sel) =
+                    method::<unsafe extern "C" fn(Id, Sel, Id, u64)>(command, selector);
+                encode(command, sel, event, value);
+            });
+            assert_eq!(
+                encoder::runs_and_copies_for_test(command).0,
+                2,
+                "{selector}"
+            );
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+            assert_eq!(send_number_result(command, "status"), 4);
+        }
+        objc::arc::release(buffer);
+    }
+}
+
+/// Buffers are copied for what is drawn again, once for each stretch of it, and
+/// not at all until a frame has shown a camera.
+#[test]
+fn buffers_are_copied_only_once_frames_can_be_drawn_again() {
+    if !sdl3::isolated::run_here_with_env(&[("ROSEMARY_TICK_FPS", "60")]) {
+        return;
+    }
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let buffer = new_buffer(device, std::ptr::null(), 16, 0);
+        for (shown, copies) in [(false, 0), (true, 2)] {
+            encoder::CAMERA_SHOWN.store(shown, Ordering::Relaxed);
+            let command = two_redrawable_passes(device, buffer, |command| {
+                let other = new_buffer(device, std::ptr::null(), 16, 0);
+                let blit = send(command, "blitCommandEncoder");
+                copy_buffer(blit, buffer, other, 16);
+                send_void(blit, "endEncoding");
+            });
+            assert_eq!(encoder::runs_and_copies_for_test(command), (2, copies));
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+            assert_eq!(send_number_result(command, "status"), 4);
+        }
+        objc::arc::release(buffer);
+    }
+}
+
 /// Run `name` from `source` once per element of a one-dimensional grid of
 /// `threads`, with `buffers` bound from index 0.
 fn run_source_kernel(device: Id, source: &str, name: &str, buffers: &[Id], threads: u64) {
@@ -6234,6 +7237,45 @@ fn a_managed_buffer_carries_modified_ranges_between_its_copies() {
         send_void(command, "commit");
         send_void(command, "waitUntilCompleted");
         assert_eq!(words_of(managed), [9, 9, 9, 9]);
+
+        for buffer in [managed, shared] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
+#[test]
+fn a_commit_carries_what_the_cpu_wrote_before_it_and_not_after() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let words = [1u32, 2, 3, 4];
+        let managed =
+            new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, MANAGED);
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let words_of = |buffer: Id| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents as *mut u32;
+            std::slice::from_raw_parts_mut(contents, 4)
+        };
+
+        words_of(managed)[1] = 20;
+        did_modify_range(managed, 4, 4);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, managed, shared, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        // MTLCommandBufferStatusCommitted or later.
+        assert!(send_number_result(command, "status") >= 2);
+        // Written for the next commit, once this one has returned.
+        words_of(managed)[1] = 99;
+        did_modify_range(managed, 4, 4);
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(words_of(shared), [1, 20, 3, 4]);
 
         for buffer in [managed, shared] {
             objc::arc::release(buffer);

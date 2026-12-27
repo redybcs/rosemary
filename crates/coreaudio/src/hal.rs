@@ -2,8 +2,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::Calls;
 use crate::render::{AudioBuffer, AudioBufferList, MAX_BUFFERS, TimeStamp};
 use crate::status::SUCCESS;
+use crate::stream::{Stream, is_current};
 
 /// `AudioObjectID`. Apple's are opaque; these are constants, because a program
 /// compares them and passes them back and does nothing else with them.
@@ -246,8 +248,10 @@ struct Proc {
     /// The guest's function, as a host-callable pointer.
     call: IoProc,
     client_data: *mut c_void,
-    /// SDL's stream while this proc is started, null while it is stopped.
-    stream: sdl3::AudioStream,
+    /// SDL's stream while this proc is started.
+    stream: Option<Arc<Stream>>,
+    /// The calls into it that are running, which a stop waits for.
+    calls: Arc<Calls>,
     /// Frames handed to it so far, which is the `mSampleTime` it integrates.
     rendered: u64,
     /// How much SDL records at once, and which start of `stream` the
@@ -256,9 +260,8 @@ struct Proc {
     epoch: u64,
 }
 
-// SAFETY: as `crate::Unit` - the stream is SDL's own handle, used only through
-// `sdl3::audio`, and the callback is a host-callable pointer this runtime was
-// handed. Both are behind the mutex below.
+// SAFETY: as `crate::Unit` - the callback is a host-callable pointer this
+// runtime was handed, with client data it only passes back.
 unsafe impl Send for Proc {}
 
 /// `AudioDeviceIOProc`.
@@ -564,14 +567,14 @@ fn device_property(device: &'static Device, address: &Address) -> Option<Vec<u8>
         selector::HOG_MODE => as_bytes(&-1i32).to_vec(),
         selector::DEVICE_IS_ALIVE => as_bytes(&1u32).to_vec(),
         selector::DEVICE_IS_RUNNING => {
-            let running = PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|(_, p)| {
-                    let p = p.lock().unwrap_or_else(|e| e.into_inner());
-                    p.device.id == device.id && !p.stream.is_null()
-                });
+            // Not one lock inside the other: `deliver` holds a proc's while it
+            // waits for SDL's, and SDL holds that while `capture` takes the
+            // table's.
+            let procs = PROCS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let running = procs.iter().any(|(_, p)| {
+                let p = p.lock().unwrap_or_else(|e| e.into_inner());
+                p.device.id == device.id && p.stream.is_some()
+            });
             as_bytes(&u32::from(running)).to_vec()
         }
         // Latency and safety offset are what a program *adds* to its own
@@ -1074,7 +1077,8 @@ pub unsafe extern "C" fn AudioDeviceCreateIOProcID(
         device,
         call,
         client_data,
-        stream: std::ptr::null_mut(),
+        stream: None,
+        calls: Calls::new(),
         rendered: 0,
         burst: Default::default(),
         epoch: 0,
@@ -1113,12 +1117,12 @@ pub unsafe extern "C" fn AudioDeviceDestroyIOProcID(object: ObjectId, id: *mut c
         Ok(registration) => registration,
         Err(status) => return status,
     };
-    // SAFETY: `stop` owns the stream and leaves none behind.
-    unsafe { stop(&registration) };
+    // First, so that no callback can find it once it is stopped.
     PROCS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(handle, _)| *handle != id as usize);
+    stop(&registration);
     SUCCESS
 }
 
@@ -1128,11 +1132,15 @@ pub unsafe extern "C" fn AudioDeviceStart(object: ObjectId, id: *mut c_void) -> 
         Ok(registration) => registration,
         Err(status) => return status,
     };
-    let mut started = registration.lock().unwrap_or_else(|e| e.into_inner());
-    if !started.stream.is_null() {
-        return SUCCESS;
-    }
-    let device = started.device;
+    let device = {
+        let registration = registration.lock().unwrap_or_else(|e| e.into_inner());
+        if registration.stream.is_some() {
+            return SUCCESS;
+        }
+        registration.device
+    };
+    // Opened outside the lock: SDL takes its device lock to open, and holds it
+    // while `drive` takes this one.
     // SAFETY: `drive` and `capture` have SDL's callback prototype, and `id` is
     // a key into a table that outlives the process rather than a borrow.
     let stream = unsafe {
@@ -1145,25 +1153,30 @@ pub unsafe extern "C" fn AudioDeviceStart(object: ObjectId, id: *mut c_void) -> 
         crate::trace::say(format_args!("start device {object}"), UNSUPPORTED);
         return UNSUPPORTED;
     };
-    started.stream = stream;
+    // SAFETY: just opened, and handed to nobody else.
+    let stream = unsafe { Stream::new(stream) };
+    let mut started = registration.lock().unwrap_or_else(|e| e.into_inner());
+    if started.stream.is_some() {
+        // Another thread started it meanwhile, and its stream stands.
+        return SUCCESS;
+    }
+    started.stream = Some(Arc::clone(&stream));
     started.burst = Default::default();
     started.epoch += 1;
     if device.id == INPUT_DEVICE {
         let (epoch, id) = (started.epoch, id as usize);
         let period = crate::pace::period(device.buffer_frames() as usize, device.sample_rate);
         if !crate::pace::every(period, move || deliver(id, epoch)) {
-            started.stream = std::ptr::null_mut();
-            drop(started);
-            // SAFETY: opened above and never handed out.
-            unsafe { sdl3::audio::destroy(stream) };
+            // Not the last owner, so nothing is destroyed under the lock.
+            started.stream = None;
             crate::trace::say(format_args!("start device {object}"), UNSUPPORTED);
             return UNSUPPORTED;
         }
     }
-    // Outside the lock, for the reason `stop` gives.
+    // Outside the lock, for the reason opening is.
     drop(started);
-    // SAFETY: a stream this crate just opened.
-    unsafe { sdl3::audio::resume(stream) };
+    // SAFETY: a stream this crate just opened, and owned here.
+    unsafe { sdl3::audio::resume(stream.raw()) };
     crate::trace::say(format_args!("start device {object}"), SUCCESS);
     SUCCESS
 }
@@ -1174,31 +1187,19 @@ pub unsafe extern "C" fn AudioDeviceStop(object: ObjectId, id: *mut c_void) -> i
         Ok(registration) => registration,
         Err(status) => return status,
     };
-    // SAFETY: SDL's destroy waits for its own callback, which is the only other
-    // caller.
-    unsafe { stop(&registration) };
+    stop(&registration);
     SUCCESS
 }
 
-/// Destroy a proc's stream after releasing its lock: SDL holds the device lock
-/// while `drive` or `capture` waits for this one, and its destroy waits for
-/// that callback. The callback finds the stream gone and returns.
-///
-/// # Safety
-///
-/// No other thread may still use this proc's stream handle.
-unsafe fn stop(registration: &std::sync::Mutex<Proc>) {
-    let stream = std::mem::replace(
-        &mut registration
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stream,
-        std::ptr::null_mut(),
-    );
-    if !stream.is_null() {
-        // SAFETY: the caller's obligation; the handle came from `AudioDeviceStart`.
-        unsafe { sdl3::audio::destroy(stream) };
-    }
+/// Take a proc's stream, so nothing calls it again, and wait for the call that
+/// is running unless this is it. The stream goes last, with no lock held, as
+/// [`Stream`] asks.
+fn stop(registration: &Mutex<Proc>) {
+    let (_stream, calls) = {
+        let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
+        (registration.stream.take(), Arc::clone(&registration.calls))
+    };
+    calls.wait();
 }
 
 fn empty_list() -> AudioBufferList {
@@ -1254,19 +1255,25 @@ unsafe extern "C" fn drive(
     if additional <= 0 {
         return;
     }
+    let _in_callback = crate::stream::in_callback();
     let Some(registration) = proc_for(userdata) else {
         return;
     };
-    // Held across the guest's call for the reason `render::feed` holds its own:
-    // `AudioDeviceStop` takes it too, so a guest cannot free what it is being
-    // asked to fill.
-    let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
-    if registration.stream.is_null() {
-        return;
-    }
+    let (device, call, client_data, mut rendered, _calling) = {
+        let state = registration.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_current(&state.stream, stream) {
+            return;
+        }
+        (
+            state.device,
+            state.call,
+            state.client_data,
+            state.rendered,
+            state.calls.enter(),
+        )
+    };
     // On SDL's thread, as in `render::feed`.
     let _darwin = darwin::tls::DarwinThread::enter();
-    let device = registration.device;
     let frame_bytes = device.frame_bytes();
     let per_call = device.buffer_frames() as usize;
     let mut wanted = additional as usize;
@@ -1277,29 +1284,25 @@ unsafe extern "C" fn drive(
         let filled = &mut scratch[..frames * frame_bytes];
         filled.fill(0);
         let mut list = list_over(device.channels, filled);
-        let now = timestamp(registration.rendered);
+        let now = timestamp(rendered);
         // SAFETY: `call` is a host-callable pointer this runtime was handed for
         // the guest's function, and every structure it is given outlives the
         // call. The input list is empty, as it is for a device with no input
         // stream.
-        let status = unsafe {
-            (registration.call)(
-                device.id,
-                &now,
-                &empty,
-                &now,
-                &mut list,
-                &now,
-                registration.client_data,
-            )
-        };
+        let status = unsafe { call(device.id, &now, &empty, &now, &mut list, &now, client_data) };
         if status != SUCCESS {
             filled.fill(0);
         }
-        registration.rendered += frames as u64;
-        // SAFETY: a stream this crate opened, and a live slice.
+        rendered += frames as u64;
+        // SAFETY: the stream SDL is calling back for, and a live slice.
         unsafe { sdl3::audio::put(stream, filled) };
         wanted = wanted.saturating_sub(filled.len());
+        let mut state = registration.lock().unwrap_or_else(|e| e.into_inner());
+        state.rendered = rendered;
+        // Stopped, by the call just made or by another thread.
+        if !is_current(&state.stream, stream) {
+            return;
+        }
     }
 }
 
@@ -1329,7 +1332,7 @@ unsafe extern "C" fn capture(
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    if registration.stream == stream {
+    if is_current(&registration.stream, stream) {
         registration.burst.note(additional.max(0) as usize);
     }
 }
@@ -1340,45 +1343,47 @@ fn deliver(id: usize, epoch: u64) -> bool {
     let Some(registration) = proc_for(id as *mut c_void) else {
         return false;
     };
-    let mut registration = registration.lock().unwrap_or_else(|e| e.into_inner());
-    let stream = registration.stream;
-    if registration.epoch != epoch || stream.is_null() {
-        return false;
-    }
-    let device = registration.device;
-    let frames = device.buffer_frames() as usize;
-    let mut captured = vec![0u8; frames * device.frame_bytes()];
+    let mut captured = Vec::new();
     let mut sent = 0;
-    // SAFETY: the registration's own open stream, which its lock keeps open.
-    while crate::pace::another(
-        unsafe { sdl3::audio::available(stream) },
-        captured.len(),
-        registration.burst.size(),
-        sent,
-    ) {
-        // SAFETY: as above.
-        if unsafe { sdl3::audio::get(stream, &mut captured) } < captured.len() {
-            break;
-        }
+    loop {
+        let (device, call, client_data, rendered, _calling) = {
+            let mut state = registration.lock().unwrap_or_else(|e| e.into_inner());
+            let stream = match &state.stream {
+                Some(stream) if state.epoch == epoch => stream.raw(),
+                _ => return false,
+            };
+            let device = state.device;
+            if sent == 0 {
+                captured.resize(device.buffer_frames() as usize * device.frame_bytes(), 0);
+            }
+            // SAFETY: the registration's own open stream, which its lock keeps
+            // open.
+            let available = unsafe { sdl3::audio::available(stream) };
+            if !crate::pace::another(available, captured.len(), state.burst.size(), sent) {
+                return true;
+            }
+            // SAFETY: as above.
+            if unsafe { sdl3::audio::get(stream, &mut captured) } < captured.len() {
+                return true;
+            }
+            let rendered = state.rendered;
+            state.rendered += (captured.len() / device.frame_bytes()) as u64;
+            (
+                device,
+                state.call,
+                state.client_data,
+                rendered,
+                state.calls.enter(),
+            )
+        };
         sent += 1;
         let list = list_over(device.channels, &mut captured);
         let mut output = empty_list();
-        let now = timestamp(registration.rendered);
-        // SAFETY: the guest's IOProc with the client data it registered.
-        unsafe {
-            (registration.call)(
-                device.id,
-                &now,
-                &list,
-                &now,
-                &mut output,
-                &now,
-                registration.client_data,
-            )
-        };
-        registration.rendered += frames as u64;
+        let now = timestamp(rendered);
+        // SAFETY: the guest's IOProc with the client data it registered, called
+        // outside the lock so it can stop itself.
+        unsafe { call(device.id, &now, &list, &now, &mut output, &now, client_data) };
     }
-    true
 }
 
 #[cfg(test)]
@@ -1700,5 +1705,149 @@ mod tests {
                 (&default as *const u32).cast(),
             )
         };
+    }
+
+    /// What a test's `IOProc` is handed as its client data.
+    #[derive(Default)]
+    struct Seen {
+        id: std::sync::atomic::AtomicPtr<c_void>,
+        calls: AtomicU32,
+        finished: std::sync::atomic::AtomicBool,
+    }
+
+    /// An `IOProc` on the output device, handed a `Seen` that names it.
+    fn registered_proc(call: IoProc) -> (*mut c_void, &'static Seen) {
+        let seen: &'static Seen = Box::leak(Box::default());
+        let mut id = std::ptr::null_mut();
+        let data = (&raw const *seen).cast_mut().cast();
+        // SAFETY: a host function and a writable slot.
+        let status = unsafe { AudioDeviceCreateIOProcID(OUTPUT_DEVICE, Some(call), data, &mut id) };
+        assert_eq!(status, SUCCESS);
+        seen.id.store(id, Ordering::SeqCst);
+        (id, seen)
+    }
+
+    /// Start a proc on a null stream, which SDL refuses and `drive` accepts, so
+    /// that no device is needed.
+    fn play_nowhere(id: *mut c_void) {
+        // SAFETY: SDL ignores a null stream, including when it is destroyed.
+        let stream = unsafe { Stream::new(std::ptr::null_mut()) };
+        proc_for(id).unwrap().lock().unwrap().stream = Some(stream);
+    }
+
+    /// Several buffers' worth of `drive` on another thread; the receiver hears
+    /// when it returns.
+    fn drive_elsewhere(id: *mut c_void) -> std::sync::mpsc::Receiver<()> {
+        let (done, returned) = std::sync::mpsc::channel();
+        let id = id as usize;
+        std::thread::spawn(move || {
+            let bytes = 4 * MAXIMUM_FRAMES as usize * output().frame_bytes();
+            // SAFETY: as SDL calls it, on the stream `play_nowhere` set.
+            unsafe { drive(id as *mut c_void, std::ptr::null_mut(), bytes as i32, 0) };
+            let _ = done.send(());
+        });
+        returned
+    }
+
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn wait_until(what: &str, mut happened: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + LIMIT;
+        while !happened() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    unsafe extern "C" fn stops_itself(
+        device: ObjectId,
+        _: *const TimeStamp,
+        _: *const AudioBufferList,
+        _: *const TimeStamp,
+        _: *mut AudioBufferList,
+        _: *const TimeStamp,
+        data: *mut c_void,
+    ) -> i32 {
+        // SAFETY: the leaked `Seen` this was registered with.
+        let seen = unsafe { &*data.cast::<Seen>() };
+        seen.calls.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the registration calling this.
+        unsafe { AudioDeviceStop(device, seen.id.load(Ordering::SeqCst)) }
+    }
+
+    /// WebRTC stops its device from inside the `IOProc`.
+    #[test]
+    fn an_ioproc_that_stops_its_device_is_not_called_again() {
+        let (id, seen) = registered_proc(stops_itself);
+        play_nowhere(id);
+        for _ in 0..2 {
+            drive_elsewhere(id)
+                .recv_timeout(LIMIT)
+                .expect("the stop deadlocked");
+            assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
+        }
+        // SAFETY: the registration made above.
+        unsafe { AudioDeviceDestroyIOProcID(OUTPUT_DEVICE, id) };
+    }
+
+    /// The same on SDL's own audio thread, where the stream cannot be destroyed
+    /// until its callback has returned.
+    #[test]
+    fn a_stream_stopped_from_its_callback_is_destroyed_afterwards() {
+        if !sdl3::isolated::run_here_with_env(&[("SDL_AUDIO_DRIVER", "dummy")]) {
+            return;
+        }
+        let (id, seen) = registered_proc(stops_itself);
+        for calls in 1..=2 {
+            // SAFETY: the registration made above.
+            assert_eq!(unsafe { AudioDeviceStart(OUTPUT_DEVICE, id) }, SUCCESS);
+            wait_until("the stream was destroyed", || crate::stream::live() == 0);
+            assert_eq!(seen.calls.load(Ordering::SeqCst), calls);
+        }
+        // SAFETY: as above.
+        unsafe { AudioDeviceDestroyIOProcID(OUTPUT_DEVICE, id) };
+    }
+
+    /// Returns only some time after another thread has begun to stop it.
+    unsafe extern "C" fn outlasts_a_stop(
+        _: ObjectId,
+        _: *const TimeStamp,
+        _: *const AudioBufferList,
+        _: *const TimeStamp,
+        _: *mut AudioBufferList,
+        _: *const TimeStamp,
+        data: *mut c_void,
+    ) -> i32 {
+        // SAFETY: the leaked `Seen` this was registered with.
+        let seen = unsafe { &*data.cast::<Seen>() };
+        let registration = proc_for(seen.id.load(Ordering::SeqCst)).unwrap();
+        seen.calls.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + LIMIT;
+        while std::time::Instant::now() < deadline
+            && registration
+                .try_lock()
+                .is_ok_and(|proc| proc.stream.is_some())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Time for a stop that does not wait to return too early.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        seen.finished.store(true, Ordering::SeqCst);
+        SUCCESS
+    }
+
+    #[test]
+    fn a_stop_from_another_thread_waits_for_the_ioproc() {
+        let (id, seen) = registered_proc(outlasts_a_stop);
+        play_nowhere(id);
+        let returned = drive_elsewhere(id);
+        wait_until("the IOProc ran", || seen.calls.load(Ordering::SeqCst) == 1);
+        // SAFETY: the registration made above.
+        assert_eq!(unsafe { AudioDeviceStop(OUTPUT_DEVICE, id) }, SUCCESS);
+        assert!(seen.finished.load(Ordering::SeqCst));
+        returned.recv_timeout(LIMIT).expect("drive returned");
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
+        // SAFETY: as above.
+        unsafe { AudioDeviceDestroyIOProcID(OUTPUT_DEVICE, id) };
     }
 }

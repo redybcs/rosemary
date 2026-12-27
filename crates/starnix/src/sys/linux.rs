@@ -556,6 +556,23 @@ pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
 }
 
+pub fn rename_exclusive(from: &std::ffi::CStr, to: &std::ffi::CStr) -> io::Result<()> {
+    let here = libc::AT_FDCWD;
+    // SAFETY: two NUL-terminated paths.
+    match unsafe {
+        libc::renameat2(
+            here,
+            from.as_ptr(),
+            here,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
     // SAFETY: takes no pointer.
     match unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset, length) } {

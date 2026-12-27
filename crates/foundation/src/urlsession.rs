@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use objc::class::Class;
 use objc::object::Id;
@@ -9,6 +11,7 @@ use corefoundation::base::CFTypeRef;
 
 use crate::block;
 use crate::boxed::{Body, contents, make, register};
+use crate::cookies::Store;
 use crate::define::{class_methods, methods};
 
 /// How long a request waits when nothing said otherwise. Apple's default.
@@ -24,11 +27,17 @@ struct Request {
     /// In the order they were set, because a header may legitimately repeat.
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// The longest wait for more data.
     timeout: f64,
+    /// The longest the whole transfer may take.
+    resource_timeout: f64,
     cache_policy: usize,
     /// `NSURLRequestNetworkServiceType`, only read back: the host decides how
     /// traffic is classified.
     service_type: usize,
+    /// Where its cookies come from and those of its responses go. A request
+    /// with a `Cookie` header of its own uses none.
+    cookies: Option<Store>,
 }
 
 impl Request {
@@ -39,8 +48,10 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             timeout,
+            resource_timeout: DEFAULT_RESOURCE_TIMEOUT_SECONDS,
             cache_policy: 0,
             service_type: 0,
+            cookies: Some(Store::SHARED),
         }
     }
 }
@@ -551,8 +562,7 @@ unsafe extern "C" fn expected_content_length(receiver: Id, _sel: Sel) -> i64 {
 /// The one shared session, and the connection pool behind it.
 ///
 /// An `Agent` rather than a call per request, because it is what keeps
-/// connections alive between them and holds the cookie jar - which is the
-/// behaviour `+sharedSession` is documented to have.
+/// connections alive between them.
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| build_agent(ureq::config::IpFamily::Any))
@@ -569,6 +579,8 @@ fn build_agent(ip_family: ureq::config::IpFamily) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(concat!("rosemary/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
+        // [`send`] follows them.
+        .max_redirects(0)
         .ip_family(ip_family)
         .build()
         .into()
@@ -585,9 +597,14 @@ static IPV6_UNROUTED: AtomicBool = AtomicBool::new(false);
 enum Failure {
     /// The network had no route to the address that was tried.
     Unreachable(String),
+    /// Nothing arrived in the time the request allows.
+    TimedOut(String),
     /// Anything else.
     Other(String),
 }
+
+/// `NSURLErrorTimedOut`.
+const NSURL_ERROR_TIMED_OUT: i64 = -1001;
 
 impl Failure {
     fn of(error: ureq::Error) -> Failure {
@@ -600,19 +617,31 @@ impl Failure {
             {
                 Failure::Unreachable(error.to_string())
             }
+            ureq::Error::Timeout(_) => Failure::TimedOut(error.to_string()),
             _ => Failure::Other(error.to_string()),
         }
     }
 
-    fn message(self) -> String {
+    fn message(&self) -> &str {
         match self {
-            Failure::Unreachable(message) | Failure::Other(message) => message,
+            Failure::Unreachable(message)
+            | Failure::TimedOut(message)
+            | Failure::Other(message) => message,
         }
+    }
+
+    /// An autoreleased `NSError` that says so.
+    fn error(&self) -> Id {
+        let code = match self {
+            Failure::TimedOut(_) => NSURL_ERROR_TIMED_OUT,
+            _ => crate::error::NSURL_ERROR_UNKNOWN,
+        };
+        crate::error::make(crate::error::NSURL_ERROR_DOMAIN, code, self.message())
     }
 }
 
-/// Perform `request`, returning the response and its body or a message.
-fn perform(request: &Request) -> Result<(Response, Vec<u8>), String> {
+/// Perform `request`, returning the response and its body.
+fn perform(request: &Request) -> Result<(Response, Vec<u8>), Failure> {
     let preferring_ipv4 = IPV6_UNROUTED.load(Ordering::Relaxed);
     let agent = match preferring_ipv4 {
         true => ipv4_agent(),
@@ -631,42 +660,135 @@ fn perform(request: &Request) -> Result<(Response, Vec<u8>), String> {
             if !matches!(retried, Err(Failure::Unreachable(_))) {
                 IPV6_UNROUTED.store(true, Ordering::Relaxed);
             }
-            retried.map_err(Failure::message)
+            retried
         }
-        result => result.map_err(Failure::message),
+        result => result,
     }
 }
 
-/// One attempt at `request`, over `agent`.
+/// A number of seconds as a time limit, or `None` for no limit: zero, not a
+/// number, or longer than any request lasts.
+fn time_limit(seconds: f64) -> Option<std::time::Duration> {
+    const LONGEST_SECONDS: f64 = 365.0 * 24.0 * 60.0 * 60.0;
+    // Below this a limit could round to zero.
+    const SHORTEST_SECONDS: f64 = 0.001;
+    (seconds > 0.0 && seconds < LONGEST_SECONDS)
+        .then(|| std::time::Duration::from_secs_f64(seconds.max(SHORTEST_SECONDS)))
+}
+
+const MOST_REDIRECTS: usize = 10;
+
+/// One attempt at `request`, over `agent`, and at what its redirects lead to.
+/// They are followed here because each may set a cookie the next one needs.
 fn send(request: &Request, agent: &ureq::Agent) -> Result<(Response, Vec<u8>), Failure> {
+    let deadline = time_limit(request.resource_timeout).map(|limit| Instant::now() + limit);
+    let mut hop = Cow::Borrowed(request);
+    for _ in 0..=MOST_REDIRECTS {
+        let (response, bytes) = exchange(&hop, agent, deadline)?;
+        let location = match response.status {
+            301 | 302 | 303 | 307 | 308 => response.headers.iter(),
+            _ => [].iter(),
+        }
+        .find(|(name, value)| name.eq_ignore_ascii_case("location") && !value.is_empty());
+        let Some((_, location)) = location else {
+            return Ok((response, bytes));
+        };
+        let next = hop.to_mut();
+        next.url = redirected(&response.url, location);
+        // The secrets were for the first server, and the lengths are found anew.
+        next.headers.retain(|(name, _)| {
+            ![
+                "authorization",
+                "cookie",
+                "content-length",
+                "transfer-encoding",
+            ]
+            .iter()
+            .any(|dropped| name.eq_ignore_ascii_case(dropped))
+        });
+        if !matches!(response.status, 307 | 308) {
+            if next.method != "HEAD" {
+                next.method = "GET".to_string();
+            }
+            next.body.clear();
+        }
+    }
+    Err(Failure::Other("too many redirects".to_string()))
+}
+
+/// Where a `Location` header in a response from `url` leads.
+fn redirected(url: &str, location: &str) -> String {
+    let base = corefoundation::url::new(url);
+    // SAFETY: the URL just made, released once it has been read.
+    unsafe {
+        let from = corefoundation::url::as_url(base).expect("a URL");
+        let target = match from.authority() {
+            // Its path is left as it is: one may hold a URL, `//` and all.
+            Some(authority) if location.starts_with('/') && !location.starts_with("//") => {
+                format!("{}://{authority}{location}", from.scheme())
+            }
+            _ => crate::url::resolve_reference(from, location),
+        };
+        corefoundation::api::CFRelease(base);
+        target
+    }
+}
+
+/// One request and its response, by `deadline`.
+fn exchange(
+    request: &Request,
+    agent: &ureq::Agent,
+    deadline: Option<Instant>,
+) -> Result<(Response, Vec<u8>), Failure> {
+    let has_header = |wanted: &str| {
+        request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    // FIXME (ACCURACY): Apple's saves a response's cookies even where the
+    // request did not take its own from the storage.
+    let cookies = request.cookies.as_ref().filter(|_| !has_header("cookie"));
     let mut builder = ureq::http::Request::builder()
         .method(request.method.as_str())
         .uri(request.url.as_str());
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    let timeout = std::time::Duration::from_secs_f64(request.timeout);
-    let built = builder
-        .body(())
-        .map_err(|e| Failure::Other(format!("the request could not be built: {e}")))?;
-    let (mut parts, ()) = built.into_parts();
-    parts.extensions.insert(
-        ureq::config::Config::builder()
-            .timeout_global(Some(timeout))
-            .build(),
-    );
+    if let Some(cookies) = cookies.and_then(|cookies| cookies.header(&request.url)) {
+        builder = builder.header("cookie", cookies);
+    }
+    // Some servers refuse a body whose length they are not told, which is how
+    // `ureq` sends one it is given no length for.
+    let has_body =
+        !request.body.is_empty() || matches!(request.method.as_str(), "POST" | "PUT" | "PATCH");
+    if has_body && !has_header("content-length") && !has_header("transfer-encoding") {
+        builder = builder.header("content-length", request.body.len());
+    }
     // A body is sent for every method that has one; `SendBody::none()` is what
     // makes a GET a GET rather than a POST with nothing in it.
     let body = match request.body.is_empty() {
         true => ureq::SendBody::none(),
         false => ureq::SendBody::from_owned_reader(std::io::Cursor::new(request.body.clone())),
     };
-    let mut response = agent
-        .run(ureq::http::Request::from_parts(parts, body))
-        .map_err(Failure::of)?;
+    let built = builder
+        .body(body)
+        .map_err(|e| Failure::Other(format!("the request could not be built: {e}")))?;
+    // Each read and write has the whole timeout, which is a limit on waiting
+    // and not on a transfer that keeps moving.
+    let timeout = time_limit(request.timeout);
+    let built = agent
+        .configure_request(built)
+        .timeout_resolve(timeout)
+        .timeout_connect(timeout)
+        .timeout_per_read(timeout)
+        .timeout_per_write(timeout)
+        .timeout_global(deadline.map(|at| at.saturating_duration_since(Instant::now())))
+        .build();
+    let mut response = agent.run(built).map_err(Failure::of)?;
 
     let status = response.status().as_u16();
-    let headers = response
+    let headers: Vec<(String, String)> = response
         .headers()
         .iter()
         .map(|(name, value)| {
@@ -676,6 +798,10 @@ fn send(request: &Request, agent: &ureq::Agent) -> Result<(Response, Vec<u8>), F
             )
         })
         .collect();
+    if let Some(cookies) = cookies {
+        let set = headers.iter().filter(|(name, _)| name == "set-cookie");
+        cookies.save(&request.url, set.map(|(_, value)| value.as_str()));
+    }
     // No cap on the body: a caller asked for the whole resource, and a limit
     // here would hand it a truncated one it had no way to notice.
     let bytes = response
@@ -683,7 +809,13 @@ fn send(request: &Request, agent: &ureq::Agent) -> Result<(Response, Vec<u8>), F
         .with_config()
         .limit(u64::MAX)
         .read_to_vec()
-        .map_err(|e| Failure::Other(format!("the response body could not be read: {e}")))?;
+        .map_err(|e| {
+            let message = format!("the response body could not be read: {e}");
+            match e {
+                ureq::Error::Timeout(_) => Failure::TimedOut(message),
+                _ => Failure::Other(message),
+            }
+        })?;
     Ok((
         Response {
             url: request.url.clone(),
@@ -695,7 +827,7 @@ fn send(request: &Request, agent: &ureq::Agent) -> Result<(Response, Vec<u8>), F
 }
 
 /// The three objects a completion handler is passed.
-fn objects(result: Result<(Response, Vec<u8>), String>) -> (Id, Id, Id) {
+fn objects(result: Result<(Response, Vec<u8>), Failure>) -> (Id, Id, Id) {
     match result {
         Ok((response, bytes)) => {
             let data = corefoundation::collections::new_data(bytes);
@@ -704,15 +836,7 @@ fn objects(result: Result<(Response, Vec<u8>), String>) -> (Id, Id, Id) {
             let response = objc::arc::autorelease(make(response_class(), response));
             (data, response, std::ptr::null_mut())
         }
-        Err(message) => (
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            crate::error::make(
-                crate::error::NSURL_ERROR_DOMAIN,
-                crate::error::NSURL_ERROR_UNKNOWN,
-                &message,
-            ),
-        ),
+        Err(failure) => (std::ptr::null_mut(), std::ptr::null_mut(), failure.error()),
     }
 }
 
@@ -814,6 +938,7 @@ unsafe extern "C" fn resume(receiver: Id, _sel: Sel) {
     let download = task.download;
     let task_id = objc::arc::retain(receiver) as usize;
     std::thread::spawn(move || {
+        let _darwin = darwin::tls::DarwinThread::enter();
         // A thread of this runtime's making needs a pool of its own: everything
         // handed to the completion handler is autoreleased into it.
         let pool = objc::arc::pool_push();
@@ -832,7 +957,7 @@ unsafe extern "C" fn resume(receiver: Id, _sel: Sel) {
                     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 );
                 let host = prefix::ns::host_path(&path);
-                std::fs::write(host, bytes).map_err(|e| e.to_string())?;
+                std::fs::write(host, bytes).map_err(|e| Failure::Other(e.to_string()))?;
                 Ok(path)
             });
             if completion != 0 {
@@ -845,14 +970,7 @@ unsafe extern "C" fn resume(receiver: Id, _sel: Sel) {
                         objc::arc::autorelease(corefoundation::url::new_file_url(path, false) as Id),
                         std::ptr::null_mut(),
                     ),
-                    Err(message) => (
-                        std::ptr::null_mut(),
-                        crate::error::make(
-                            crate::error::NSURL_ERROR_DOMAIN,
-                            crate::error::NSURL_ERROR_UNKNOWN,
-                            message,
-                        ),
-                    ),
+                    Err(failure) => (std::ptr::null_mut(), failure.error()),
                 };
                 // SAFETY: the block was retained when the task was made, and
                 // takes (NSURL *, NSURLResponse *, NSError *) like the data one.
@@ -864,7 +982,7 @@ unsafe extern "C" fn resume(receiver: Id, _sel: Sel) {
                 let error = match result {
                     Ok(path) => {
                         let url = corefoundation::url::new_file_url(&path, false) as Id;
-                        // SAFETY: the delegate implements this optional method, and
+                        // SAFETY: the delegate implements this required method, and
                         // the task retains it until the callback returns.
                         unsafe {
                             let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
@@ -880,26 +998,13 @@ unsafe extern "C" fn resume(receiver: Id, _sel: Sel) {
                             );
                             corefoundation::api::CFRelease(url as CFTypeRef);
                         }
+                        // A delegate that wants to keep it has moved it.
+                        let _ = std::fs::remove_file(prefix::ns::host_path(&path));
                         std::ptr::null_mut()
                     }
-                    Err(message) => crate::error::make(
-                        crate::error::NSURL_ERROR_DOMAIN,
-                        crate::error::NSURL_ERROR_UNKNOWN,
-                        &message,
-                    ),
+                    Err(failure) => failure.error(),
                 };
-                // SAFETY: the delegate and session are retained by this task.
-                unsafe {
-                    let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
-                        std::mem::transmute(objc::msg::entry());
-                    f(
-                        delegate as Id,
-                        objc::sel::get("URLSession:task:didCompleteWithError:"),
-                        session as Id,
-                        task_id as Id,
-                        error,
-                    );
-                }
+                completed(delegate as Id, session as Id, task_id as Id, error);
             }
         } else if completion == 0 && delegate != 0 {
             deliver(
@@ -940,13 +1045,9 @@ fn responds(object: Id, sel: &str) -> bool {
 ///
 /// FIXME (ACCURACY): the body is read whole before the delegate hears of the
 /// response, and arrives in one `-URLSession:dataTask:didReceiveData:`.
-fn deliver(delegate: Id, session: Id, task: Id, result: Result<(Response, Vec<u8>), String>) {
+fn deliver(delegate: Id, session: Id, task: Id, result: Result<(Response, Vec<u8>), Failure>) {
     let error = match result {
-        Err(message) => crate::error::make(
-            crate::error::NSURL_ERROR_DOMAIN,
-            crate::error::NSURL_ERROR_UNKNOWN,
-            &message,
-        ),
+        Err(failure) => failure.error(),
         Ok((response, bytes)) => {
             let response = make(response_class(), response);
             // SAFETY: the task is retained for the duration of this worker.
@@ -989,6 +1090,11 @@ fn deliver(delegate: Id, session: Id, task: Id, result: Result<(Response, Vec<u8
             }
         }
     };
+    completed(delegate, session, task, error);
+}
+
+/// Tell the delegate that the task is over, if it asks to be told.
+fn completed(delegate: Id, session: Id, task: Id, error: Id) {
     if responds(delegate, "URLSession:task:didCompleteWithError:") {
         // SAFETY: `void (id, SEL, NSURLSession *, NSURLSessionTask *, NSError *)`.
         unsafe {
@@ -1015,8 +1121,8 @@ struct Configuration {
     additional_headers: usize,
     request_timeout: f64,
     resource_timeout: f64,
-    /// Retained `NSHTTPCookieStorage`, or zero.
-    cookie_storage: usize,
+    /// `HTTPCookieStorage`, or `None` for nil.
+    cookies: Option<Store>,
     should_set_cookies: bool,
     cache_policy: usize,
 }
@@ -1027,7 +1133,7 @@ impl Configuration {
             additional_headers: 0,
             request_timeout: DEFAULT_TIMEOUT_SECONDS,
             resource_timeout: DEFAULT_RESOURCE_TIMEOUT_SECONDS,
-            cookie_storage: 0,
+            cookies: Some(Store::SHARED),
             should_set_cookies: true,
             cache_policy: 0,
         }
@@ -1038,7 +1144,7 @@ impl Clone for Configuration {
     fn clone(&self) -> Configuration {
         Configuration {
             additional_headers: objc::arc::retain(self.additional_headers as Id) as usize,
-            cookie_storage: objc::arc::retain(self.cookie_storage as Id) as usize,
+            cookies: self.cookies.clone(),
             ..*self
         }
     }
@@ -1047,7 +1153,6 @@ impl Clone for Configuration {
 impl Drop for Configuration {
     fn drop(&mut self) {
         objc::arc::release(self.additional_headers as Id);
-        objc::arc::release(self.cookie_storage as Id);
     }
 }
 
@@ -1065,12 +1170,16 @@ fn default_configuration() -> Id {
     objc::arc::autorelease(make(configuration_class(), Configuration::new()))
 }
 
-/// `+defaultSessionConfiguration`, and `+ephemeralSessionConfiguration`.
-///
-/// FIXME (ACCURACY): nothing is cached or kept on disk here, so the two
-/// differ in nothing this runtime does.
 unsafe extern "C" fn new_configuration(_class: Id, _sel: Sel) -> Id {
     default_configuration()
+}
+
+/// `+ephemeralSessionConfiguration`: its cookies are its sessions' own. Nothing
+/// is cached here, so it differs in nothing else.
+unsafe extern "C" fn new_ephemeral_configuration(_class: Id, _sel: Sel) -> Id {
+    let mut configuration = Configuration::new();
+    configuration.cookies = Some(Store::private());
+    objc::arc::autorelease(make(configuration_class(), configuration))
 }
 
 unsafe extern "C" fn configuration_copy(
@@ -1118,15 +1227,19 @@ unsafe extern "C" fn set_resource_timeout(receiver: Id, _sel: Sel, seconds: f64)
     }
 }
 
+/// FIXME (ACCURACY): nil for an ephemeral configuration, whose cookies no
+/// `NSHTTPCookieStorage` can show.
 unsafe extern "C" fn cookie_storage(receiver: Id, _sel: Sel) -> Id {
-    configuration_of(receiver).map_or(std::ptr::null_mut(), |c| c.cookie_storage as Id)
+    match configuration_of(receiver).and_then(|c| c.cookies.as_ref()) {
+        Some(cookies) if cookies.is_shared() => crate::cookies::shared(),
+        _ => std::ptr::null_mut(),
+    }
 }
 
-/// FIXME (ACCURACY): kept only: no cookie is sent from or saved to it.
+/// Nil is for no cookies; every storage object there is shows the shared ones.
 unsafe extern "C" fn set_cookie_storage(receiver: Id, _sel: Sel, storage: Id) {
     if let Some(configuration) = configuration_of(receiver) {
-        let kept = objc::arc::retain(storage) as usize;
-        objc::arc::release(std::mem::replace(&mut configuration.cookie_storage, kept) as Id);
+        configuration.cookies = (!storage.is_null()).then_some(Store::SHARED);
     }
 }
 
@@ -1155,7 +1268,7 @@ fn install_configuration() {
     let class = configuration_class();
     class_methods!(class, {
         "defaultSessionConfiguration" => new_configuration, c"@16@0:8";
-        "ephemeralSessionConfiguration" => new_configuration, c"@16@0:8";
+        "ephemeralSessionConfiguration" => new_ephemeral_configuration, c"@16@0:8";
     });
     methods!(class, {
         "copyWithZone:" => configuration_copy, c"@24@0:8^v16";
@@ -1178,9 +1291,9 @@ fn install_configuration() {
 /// is handed, laid out as a block literal with the answer it waits for
 /// after it.
 ///
-/// Global, so copying and releasing it are nothing; it lives until the task
-/// completes, which is as long as a delegate may hold on to it. Its `invoke`
-/// is native code, which a native guest calls directly.
+/// Global, so copying and releasing it are nothing, and leaked: a delegate may
+/// still be inside its `invoke`, or have yet to release it, when the task goes
+/// on. That `invoke` is native code, which a native guest calls directly.
 #[repr(C)]
 struct DispositionBlock {
     isa: *const std::ffi::c_void,
@@ -1212,7 +1325,7 @@ static DISPOSITION_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
 };
 
 unsafe extern "C" fn answer_disposition(block: *const DispositionBlock, disposition: isize) {
-    // SAFETY: the block `disposition` made, alive until the task completes.
+    // SAFETY: the block `disposition` made, which is never freed.
     let (answer, ready) = unsafe { &(*block).answer };
     *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(disposition);
     ready.notify_all();
@@ -1228,14 +1341,14 @@ fn disposition(delegate: Id, session: Id, task: Id, response: Id) -> isize {
     let isa = objc::class::lookup(c"__NSGlobalBlock__")
         .map(|class| objc::class::ptr(class) as *const std::ffi::c_void)
         .expect("registered by objc::block");
-    let block = Box::new(DispositionBlock {
+    let block: &'static DispositionBlock = Box::leak(Box::new(DispositionBlock {
         isa,
         flags: GLOBAL_WITH_SIGNATURE,
         reserved: 0,
         invoke: answer_disposition,
         descriptor: &DISPOSITION_DESCRIPTOR,
         answer: Default::default(),
-    });
+    }));
     // SAFETY: `void (id, SEL, NSURLSession *, NSURLSessionDataTask *,
     // NSURLResponse *, void (^)(NSURLSessionResponseDisposition))`.
     unsafe {
@@ -1247,7 +1360,7 @@ fn disposition(delegate: Id, session: Id, task: Id, response: Id) -> isize {
             session,
             task,
             response,
-            &*block as *const DispositionBlock as Id,
+            block as *const DispositionBlock as Id,
         );
     }
     let (answer, ready) = &block.answer;
@@ -1404,7 +1517,8 @@ unsafe extern "C" fn session_delegate(receiver: Id, _sel: Sel) -> Id {
 }
 
 /// `request` as the session sends it: the configuration's additional headers
-/// where the request has none of that name, and its resource timeout.
+/// where the request has none of that name, its resource timeout and its
+/// cookies.
 fn prepared(session: Id, mut request: Request) -> Request {
     // SAFETY: a session this module made, or nil.
     let Some(session) = (unsafe { contents::<Session>(session, session_class()) }) else {
@@ -1425,9 +1539,11 @@ fn prepared(session: Id, mut request: Request) -> Request {
             request.headers.push((name, value));
         }
     }
-    // FIXME (ACCURACY): both timeouts bound the whole transfer here; Apple's
-    // request timeout is the longest wait for more data.
-    request.timeout = request.timeout.min(configuration.resource_timeout);
+    request.resource_timeout = configuration.resource_timeout;
+    request.cookies = configuration
+        .cookies
+        .clone()
+        .filter(|_| configuration.should_set_cookies);
     request
 }
 
@@ -1752,7 +1868,7 @@ mod tests {
             // still reported, because a silent skip here would let a broken
             // transport look like an offline laptop.
             Err(e) => {
-                eprintln!("skipping: no network ({e})");
+                eprintln!("skipping: no network ({})", e.message());
                 return;
             }
         };
@@ -1781,7 +1897,7 @@ mod tests {
         let (response, body) = match perform(&request) {
             Ok(pair) => pair,
             Err(e) => {
-                eprintln!("skipping: no network ({e})");
+                eprintln!("skipping: no network ({})", e.message());
                 return;
             }
         };
@@ -1797,12 +1913,16 @@ mod tests {
     fn a_failure_becomes_an_error_with_a_message() {
         crate::bootstrap();
         let request = Request::new("https://invalid.invalid/".to_string(), 10.0);
-        let Err(message) = perform(&request) else {
+        let Err(failure) = perform(&request) else {
             panic!("a name that cannot resolve is not a response");
         };
-        assert!(!message.is_empty(), "the failure says something");
+        assert!(!failure.message().is_empty(), "the failure says something");
+        assert_eq!(error_code(failure), crate::error::NSURL_ERROR_UNKNOWN);
+    }
 
-        let (data, response, error) = objects(Err(message));
+    /// The code of the `NSError` a completion handler is given for `failure`.
+    fn error_code(failure: Failure) -> i64 {
+        let (data, response, error) = objects(Err(failure));
         assert!(data.is_null() && response.is_null());
         assert!(!error.is_null(), "the handler gets an NSError");
         // SAFETY: `-code` is `NSInteger (id, SEL)` on the error just made.
@@ -1810,12 +1930,11 @@ mod tests {
         let method = unsafe { objc::object::class_of(error) }
             .and_then(|c| c.method(sel))
             .expect("NSError answers -code");
-        let code: i64 = unsafe {
+        unsafe {
             let f: unsafe extern "C" fn(Id, Sel) -> i64 =
                 std::mem::transmute(method.implementation());
             f(error, sel)
-        };
-        assert_eq!(code, crate::error::NSURL_ERROR_UNKNOWN);
+        }
     }
 
     /// A machine with no IPv6 route is the reason the attempt is made again
@@ -1840,5 +1959,402 @@ mod tests {
             matches!(failure, Failure::Other(_)),
             "a refusal is ureq's own business to retry"
         );
+    }
+
+    /// A request to a local server that reads it and then runs `answer`.
+    fn served(
+        timeout: f64,
+        answer: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> Request {
+        crate::bootstrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+            answer(&mut stream);
+        });
+        Request::new(url, timeout)
+    }
+
+    #[test]
+    fn a_redirected_response_has_the_address_that_answered() {
+        use std::io::Write;
+        let last = served(5.0, |stream| {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d; Domain=127.0.0.1\r\n\
+                  Content-Length: 0\r\n\r\n",
+            );
+        });
+        let target = format!("{}App-1.2.zip", last.url.replace("127.0.0.1", "localhost"));
+        let location = target.clone();
+        let mut request = served(5.0, move |stream| {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+        });
+        request.url.push_str("latest#part");
+        let pool = objc::arc::pool_push();
+        let (_, response, error) = objects(perform(&request));
+        assert!(error.is_null());
+        // SAFETY: the response, and a class that answers the last message.
+        unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let url = get(response, objc::sel::get("URL"));
+            assert_eq!(crate::url::text_of(url).as_deref(), Some(target.as_str()));
+            let name = get(response, objc::sel::get("suggestedFilename"));
+            assert_eq!(text(name), "App-1.2.zip");
+            // Its cookies are the last server's, and only for that server.
+            let class = objc::class::lookup(c"NSHTTPCookie").unwrap();
+            let make: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let cookies = make(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("cookiesWithResponseHeaderFields:forURL:"),
+                get(response, objc::sel::get("allHeaderFields")),
+                url,
+            );
+            let domains: Vec<String> = crate::elements_of(cookies)
+                .unwrap()
+                .into_iter()
+                .map(|cookie| text(get(cookie as Id, objc::sel::get("domain"))))
+                .collect();
+            assert_eq!(domains, ["localhost"]);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_response_without_a_redirect_keeps_the_address_as_written() {
+        let mut request = served(5.0, |stream| {
+            use std::io::Write;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        request.url.push_str("page#part");
+        let Ok((response, _)) = perform(&request) else {
+            panic!("the server answers");
+        };
+        assert_eq!(response.url, request.url);
+    }
+
+    /// A server that answers one request with each of `answers` in turn, its
+    /// address, and the requests as they came.
+    fn answering(answers: Vec<String>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        crate::bootstrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    request.push_str(std::str::from_utf8(&buffer[..read]).unwrap());
+                    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "));
+                    if body.len() >= length.map_or(0, |l| l.parse().unwrap()) {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let _ = sender.send(request);
+            }
+        });
+        (url, receiver)
+    }
+
+    /// The value of `name` in the head of `request`.
+    fn sent<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        let head = request.split("\r\n\r\n").next().unwrap();
+        head.lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    }
+
+    #[test]
+    fn a_body_is_sent_with_its_length() {
+        for (method, body, length) in [("POST", "a body", "6"), ("POST", "", "0")] {
+            let (url, requests) = answering(vec!["200 OK".to_string()]);
+            let mut request = Request::new(url, 5.0);
+            request.method = method.to_string();
+            request.body = body.as_bytes().to_vec();
+            assert!(perform(&request).is_ok());
+            let request = requests.recv().unwrap();
+            assert_eq!(sent(&request, "content-length"), Some(length));
+            assert_eq!(sent(&request, "transfer-encoding"), None);
+            assert!(request.ends_with(&format!("\r\n\r\n{body}")));
+        }
+    }
+
+    #[test]
+    fn a_redirect_carries_its_cookie_and_not_the_programs_secrets() {
+        let (url, requests) = answering(vec![
+            "302 Found\r\nLocation: /to/http://a.test/?q\r\nSet-Cookie: step=1".to_string(),
+            "307 Again\r\nLocation: last".to_string(),
+            "200 OK".to_string(),
+        ]);
+        let mut request = Request::new(url.clone(), 5.0);
+        request.method = "POST".to_string();
+        request.body = b"secret".to_vec();
+        request
+            .headers
+            .push(("Authorization".to_string(), "token".to_string()));
+        request.cookies = Some(Store::private());
+        let Ok((response, _)) = perform(&request) else {
+            panic!("the server answers");
+        };
+        assert_eq!(response.status, 200);
+        let first = requests.recv().unwrap();
+        assert_eq!(sent(&first, "cookie"), None);
+        assert_eq!(sent(&first, "authorization"), Some("token"));
+        let second = requests.recv().unwrap();
+        assert!(second.starts_with("GET /to/http://a.test/?q "), "{second}");
+        assert_eq!(sent(&second, "cookie"), Some("step=1"));
+        assert_eq!(sent(&second, "authorization"), None);
+        assert!(!second.contains("secret"));
+        let third = requests.recv().unwrap();
+        assert_eq!(sent(&third, "cookie"), Some("step=1"));
+    }
+
+    #[test]
+    fn a_post_told_to_repeat_itself_elsewhere_does() {
+        let (url, requests) = answering(vec![
+            "307 Again\r\nLocation: /there".to_string(),
+            "200 OK".to_string(),
+        ]);
+        let mut request = Request::new(url, 5.0);
+        request.method = "POST".to_string();
+        request.body = b"a body".to_vec();
+        assert!(perform(&request).is_ok());
+        requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        assert!(second.starts_with("POST /there "), "{second}");
+        assert!(second.ends_with("\r\n\r\na body"));
+    }
+
+    /// `[storage deleteCookie:]` for the shared cookie called `name`.
+    fn log_out(name: &str) {
+        let storage = crate::cookies::shared();
+        // SAFETY: the shared storage and the cookies it answers.
+        unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let delete: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let cookies = crate::elements_of(get(storage, objc::sel::get("cookies"))).unwrap();
+            let cookie = cookies
+                .into_iter()
+                .find(|cookie| text(get(*cookie as Id, objc::sel::get("name"))) == name)
+                .expect("a stored cookie");
+            delete(storage, objc::sel::get("deleteCookie:"), cookie as Id);
+        }
+    }
+
+    #[test]
+    fn a_logout_stops_the_cookie_being_sent() {
+        let (url, requests) = answering(vec![
+            "200 OK\r\nSet-Cookie: logout-test=A".to_string(),
+            "200 OK".to_string(),
+            "200 OK".to_string(),
+            "200 OK".to_string(),
+        ]);
+        let has_it = || {
+            let request = requests.recv().unwrap();
+            sent(&request, "cookie").is_some_and(|c| c.contains("logout-test=A"))
+        };
+        let pool = objc::arc::pool_push();
+        let request = Request::new(url, 5.0);
+        assert!(perform(&request).is_ok());
+        assert!(!has_it());
+        assert!(perform(&request).is_ok());
+        assert!(has_it());
+        // A program's own header is sent alone.
+        let mut own = request.clone();
+        own.headers
+            .push(("Cookie".to_string(), "mine=B".to_string()));
+        assert!(perform(&own).is_ok());
+        assert_eq!(sent(&requests.recv().unwrap(), "cookie"), Some("mine=B"));
+        log_out("logout-test");
+        assert!(perform(&request).is_ok());
+        assert!(!has_it());
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn an_ephemeral_session_shares_no_cookie() {
+        let (url, requests) = answering(vec![
+            "200 OK\r\nSet-Cookie: ephemeral-test=A".to_string(),
+            "200 OK".to_string(),
+            "200 OK".to_string(),
+            "200 OK".to_string(),
+        ]);
+        let pool = objc::arc::pool_push();
+        let nil = std::ptr::null_mut();
+        // SAFETY: neither reads its class or selector.
+        let (ephemeral, default) = unsafe {
+            let sel = objc::sel::get("new");
+            (
+                new_session(new_ephemeral_configuration(nil, sel), nil),
+                new_session(new_configuration(nil, sel), nil),
+            )
+        };
+        let mut no_cookies = Configuration::new();
+        no_cookies.should_set_cookies = false;
+        let no_cookies = objc::arc::autorelease(make(configuration_class(), no_cookies));
+        let no_cookies = new_session(no_cookies, nil);
+        for (session, has_it) in [
+            (ephemeral, false),
+            (ephemeral, true),
+            (default, false),
+            (no_cookies, false),
+        ] {
+            let request = prepared(session, Request::new(url.clone(), 5.0));
+            assert!(perform(&request).is_ok());
+            let request = requests.recv().unwrap();
+            let cookie = sent(&request, "cookie").unwrap_or_default();
+            assert_eq!(cookie.contains("ephemeral-test=A"), has_it);
+            if session == no_cookies {
+                assert_eq!(cookie, "");
+            }
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    /// Where a download landed, and whether its thread is a Darwin one.
+    type Landed = std::sync::mpsc::Sender<(std::path::PathBuf, bool)>;
+
+    unsafe extern "C" fn did_finish_downloading(
+        receiver: Id,
+        _sel: Sel,
+        _session: Id,
+        _task: Id,
+        url: Id,
+    ) {
+        let class = objc::class::lookup(c"RosemaryTestDownloadDelegate").unwrap();
+        // SAFETY: the delegate the test made, and the URL it is told of.
+        unsafe {
+            let path = corefoundation::url::as_url(url as CFTypeRef)
+                .and_then(|url| url.file_path())
+                .unwrap();
+            let host = prefix::ns::host_path(&path);
+            assert!(host.exists());
+            contents::<Landed>(receiver, class)
+                .unwrap()
+                .send((host, darwin::tls::entered()))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_download_delegate_needs_only_the_required_method() {
+        let (url, _requests) = answering(vec!["200 OK".to_string()]);
+        let class = register::<Landed>(c"RosemaryTestDownloadDelegate", None);
+        methods!(class, {
+            "URLSession:downloadTask:didFinishDownloadingToURL:"
+                => did_finish_downloading, c"v40@0:8@16@24@32";
+        });
+        let (sender, landed) = std::sync::mpsc::channel::<(std::path::PathBuf, bool)>();
+        let pool = objc::arc::pool_push();
+        let delegate = objc::arc::autorelease(make(class, sender));
+        let session = new_session(std::ptr::null_mut(), delegate);
+        let request = request_for(&url);
+        let task = download_task(session, request, std::ptr::null_mut());
+        // SAFETY: a task this module made.
+        unsafe { resume(task, objc::sel::get("resume")) };
+        objc::arc::pool_pop(pool);
+        let wait = std::time::Duration::from_secs(10);
+        let (path, entered) = landed.recv_timeout(wait).unwrap();
+        assert!(entered);
+        // The delegate goes with the task, once every callback has returned.
+        assert_eq!(
+            landed.recv_timeout(wait),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!path.exists(), "the file nobody moved is left behind");
+    }
+
+    /// Keep the connection open until the client gives up on it.
+    fn stall(stream: &mut std::net::TcpStream) {
+        let _ = std::io::Read::read(stream, &mut [0]);
+    }
+
+    #[test]
+    fn a_server_that_stops_answering_times_the_request_out() {
+        use std::io::Write;
+        let silent = served(0.2, stall);
+        let half = served(0.2, |stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf");
+            stall(stream);
+        });
+        for request in [silent, half] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(perform(&request)));
+            let result = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the request gives up");
+            let Err(failure) = result else {
+                panic!("no whole response came");
+            };
+            assert_eq!(error_code(failure), NSURL_ERROR_TIMED_OUT);
+        }
+    }
+
+    #[test]
+    fn a_steady_body_may_take_longer_than_the_timeout() {
+        const PIECES: usize = 12;
+        let request = served(1.0, |stream| {
+            use std::io::Write;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {PIECES}\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            for _ in 0..PIECES {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                stream.write_all(b"x").unwrap();
+            }
+        });
+        let Ok((_, body)) = perform(&request) else {
+            panic!("a transfer that keeps moving does not time out");
+        };
+        assert_eq!(body.len(), PIECES);
+    }
+
+    #[test]
+    fn a_resource_timeout_ends_a_transfer_that_keeps_moving() {
+        let mut request = served(5.0, |stream| {
+            use std::io::Write;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            while stream.write_all(b"x").is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        request.resource_timeout = 0.3;
+        assert!(matches!(perform(&request), Err(Failure::TimedOut(_))));
+    }
+
+    #[test]
+    fn a_timeout_that_is_no_length_of_time_is_no_limit() {
+        for timeout in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(time_limit(timeout), None);
+            let mut request = served(timeout, |stream| {
+                use std::io::Write;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            request.resource_timeout = timeout;
+            assert!(perform(&request).is_ok(), "{timeout}");
+        }
+        assert!(!time_limit(f64::MIN_POSITIVE).unwrap().is_zero());
     }
 }

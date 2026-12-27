@@ -40,6 +40,8 @@ pub mod memory {
 
     /// Unknown here, and only a hint, so not asked for.
     pub const NORESERVE: libc::c_int = 0;
+    /// The limit inaccessible reservations count against.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
     pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
 
@@ -185,6 +187,10 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+pub fn rename_exclusive(_from: &std::ffi::CStr, _to: &std::ffi::CStr) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {

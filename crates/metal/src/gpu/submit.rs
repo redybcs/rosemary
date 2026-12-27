@@ -44,15 +44,54 @@ pub struct Commit {
     /// with the queue held, so in that order, and so it must not take the
     /// queue itself.
     pub submitted: Box<dyn FnOnce(u64, Result<(), String>, vk::Fence) + Send>,
+    /// Whether this is a frame of the program's: see [`crate::redraw`].
+    pub frame: bool,
+    /// How many threads of the program wait for it.
+    pub(crate) waiters: Arc<AtomicU64>,
+}
+
+impl Commit {
+    fn waited_for(&self) -> bool {
+        self.waiters.load(Ordering::SeqCst) != 0
+    }
 }
 
 /// The most commits submitted together, so the first of a long run is not
 /// held back until the last is recorded into the call.
 const MERGED_COMMITS: usize = 64;
 
+/// How many of the oldest commits to submit together. A commit which waits
+/// for an event only begins a run: under the run's one fence, an earlier
+/// commit would complete only once that event is signalled, which the guest
+/// may do only once the earlier commit has completed. A frame ends one, since
+/// what comes after may have to wait while it is drawn again.
+fn merged_run(pending: &VecDeque<Commit>) -> usize {
+    let most = pending.len().min(MERGED_COMMITS);
+    (1..most)
+        .find(|&index| {
+            pending[index - 1].frame
+                || pending[index]
+                    .batches
+                    .iter()
+                    .any(|batch| !batch.waits.is_empty())
+        })
+        .unwrap_or(most)
+}
+
+/// Whether `pending` is to wait while the last frame is drawn again, which it
+/// is not once the next has been committed, or the program waits for any of it.
+fn kept_back(pending: &VecDeque<Commit>) -> bool {
+    crate::redraw::holding()
+        && !pending
+            .iter()
+            .any(|commit| commit.frame || commit.waited_for())
+}
+
 /// Commits waiting for the submission thread, oldest first.
 pub(crate) struct Commits {
     pending: Mutex<VecDeque<Commit>>,
+    /// What the next commit runs first: see [`Gpu::run_before_next_commit`].
+    uploads: Mutex<Vec<vk::CommandBuffer>>,
     ready: Condvar,
     worker: Once,
 }
@@ -61,6 +100,7 @@ impl Default for Commits {
     fn default() -> Self {
         Self {
             pending: Mutex::new(VecDeque::new()),
+            uploads: Mutex::default(),
             ready: Condvar::new(),
             worker: Once::new(),
         }
@@ -68,12 +108,31 @@ impl Default for Commits {
 }
 
 impl Gpu {
+    /// Run `uploads`, which carries managed buffers to their device copies,
+    /// behind every commit made so far and ahead of the next, whichever that
+    /// is: a command buffer enqueued before the one it was recorded for may
+    /// be committed after it, and reads the same buffers. What it uses must
+    /// live until that later one has completed.
+    pub(crate) fn run_before_next_commit(&self, uploads: vk::CommandBuffer) {
+        self.commits
+            .uploads
+            .lock()
+            .expect("managed buffer uploads")
+            .push(uploads);
+    }
+
     /// Hand a committed command buffer to the submission thread.
     ///
     /// Metal's `-commit` returns before the work reaches the device, and
     /// `vkQueueSubmit` costs tens of microseconds of driver and kernel time,
     /// so that time is spent off the thread which commits.
-    pub(crate) fn commit(&'static self, commit: Commit) {
+    pub(crate) fn commit(&'static self, mut commit: Commit) {
+        if !self.unified_memory {
+            let mut uploads = self.commits.uploads.lock().expect("managed buffer uploads");
+            commit
+                .batches
+                .splice(0..0, uploads.drain(..).map(Batch::plain));
+        }
         self.commits.worker.call_once(|| {
             std::thread::Builder::new()
                 .name("metal:submit".to_string())
@@ -84,19 +143,70 @@ impl Gpu {
                 .expect("a thread for Metal submissions");
         });
         let mut pending = self.commits.pending.lock().expect("Metal commits");
+        if commit.frame {
+            crate::redraw::let_go();
+        }
         pending.push_back(commit);
         self.commits.ready.notify_one();
+    }
+
+    /// Submit what was kept back while the last frame was drawn again, which
+    /// it is no more.
+    pub(crate) fn submit_kept_back(&self) {
+        let _pending = self.commits.pending.lock().expect("Metal commits");
+        crate::redraw::let_go();
+        self.commits.ready.notify_one();
+    }
+
+    /// As [`Self::submit_kept_back`], if the program waits for any of it: it may
+    /// as well wait for what is on its way, and the frame is drawn again.
+    pub(crate) fn submit_waited_for(&self) {
+        let pending = self.commits.pending.lock().expect("Metal commits");
+        if pending.iter().any(Commit::waited_for) {
+            crate::redraw::let_go();
+            self.commits.ready.notify_one();
+        }
+    }
+
+    /// Whether anything waits for a frame that is drawn again.
+    pub(crate) fn keeps_back(&self) -> bool {
+        !self
+            .commits
+            .pending
+            .lock()
+            .expect("Metal commits")
+            .is_empty()
+    }
+
+    /// Put back what drawing the frame `number` again changed, if nothing has
+    /// yet. `false` if that failed.
+    pub(crate) fn submit_restore(&self, number: u64) -> bool {
+        let queue = self.queue.lock().expect("Vulkan queue");
+        self.submit_restore_locked(*queue, Some(number));
+        drop(queue);
+        !self.restore_failed.load(Ordering::Acquire)
+    }
+
+    /// As [`Self::submit_restore`], with the queue already held.
+    fn submit_restore_locked(&self, queue: vk::Queue, of: Option<u64>) {
+        if let Some((commands, fence)) = crate::redraw::take_restore(of) {
+            let batch = [Batch::plain(commands)];
+            if let Err(reason) = self.submit_locked(queue, batch.iter(), fence) {
+                crate::gpu::trace(format!("a frame drawn again was not put back: {reason}"));
+                self.restore_failed.store(true, Ordering::Release);
+            }
+        }
     }
 
     fn submit_worker(&self) {
         loop {
             {
                 let mut pending = self.commits.pending.lock().expect("Metal commits");
-                while pending.is_empty() {
+                while pending.is_empty() || kept_back(&pending) {
                     pending = self.commits.ready.wait(pending).expect("Metal commits");
                 }
             }
-            drop(self.lock_queue());
+            drop(self.submit_commits(self.queue.lock().expect("Vulkan queue"), false));
             // Outside the queue lock: this destroys buffers and images.
             self.retire_deferred();
         }
@@ -106,16 +216,39 @@ impl Gpu {
     /// it, so whatever is submitted next lands behind them as it would have
     /// had they been submitted when committed.
     pub(super) fn lock_queue(&self) -> MutexGuard<'_, vk::Queue> {
-        let queue = self.queue.lock().expect("Vulkan queue");
+        self.submit_commits(self.queue.lock().expect("Vulkan queue"), true)
+    }
+
+    /// The queue, once every frame committed before this call is on it, for
+    /// what shows them. What was committed after the last frame may stay back.
+    fn lock_queue_to_show(&self) -> MutexGuard<'_, vk::Queue> {
+        self.submit_commits(self.queue.lock().expect("Vulkan queue"), false)
+    }
+
+    /// Submit the commits waiting: `all` of them, or those not to be kept back
+    /// while a frame is drawn again.
+    fn submit_commits<'a>(
+        &self,
+        queue: MutexGuard<'a, vk::Queue>,
+        all: bool,
+    ) -> MutexGuard<'a, vk::Queue> {
         loop {
             let commits: Vec<Commit> = {
                 let mut pending = self.commits.pending.lock().expect("Metal commits");
-                let count = pending.len().min(MERGED_COMMITS);
+                if !pending.is_empty() {
+                    if !all && kept_back(&pending) {
+                        break;
+                    }
+                    crate::redraw::let_go();
+                }
+                let count = merged_run(&pending);
                 pending.drain(..count).collect()
             };
             let Some(last) = commits.last() else {
                 break;
             };
+            // Ahead of them: they may carry over what the program wrote since.
+            self.submit_restore_locked(*queue, None);
             // One fence for all of them: it signals once the last is done,
             // and they retire in order, so it outlives every wait on it.
             let fence = last.fence;
@@ -162,6 +295,24 @@ impl Gpu {
         // Outside the queue lock: this destroys buffers and images.
         self.retire_deferred();
         submitted
+    }
+
+    /// Submit command buffers that are not pending, whether or not they ran
+    /// before, if `current` says so of their place in the queue.
+    pub(crate) fn submit_again(
+        &self,
+        command_buffers: &[vk::CommandBuffer],
+        fence: vk::Fence,
+        current: impl FnOnce() -> bool,
+    ) -> bool {
+        let submit = vk::SubmitInfo::default().command_buffers(command_buffers);
+        // Ahead of what is kept back, which `current` answers for.
+        let queue = self.queue.lock().expect("Vulkan queue");
+        if !current() || self.lost.load(Ordering::Acquire) {
+            return false;
+        }
+        self.flush_deferred_beside_frame(*queue);
+        self.queue_submit_flushed(*queue, &[submit], fence).is_ok()
     }
 
     /// [`Self::submit_batches`], with the queue already held.
@@ -273,6 +424,16 @@ impl Gpu {
         crate::stats::timed(crate::stats::Counter::SubmitFlushMicros, || {
             self.flush_deferred(queue)
         });
+        self.queue_submit_flushed(queue, submits, fence)
+    }
+
+    /// As [`Self::queue_submit_locked`], with the deferred transfers seen to.
+    fn queue_submit_flushed(
+        &self,
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo<'_>],
+        fence: vk::Fence,
+    ) -> Result<(), String> {
         let driver = crate::stats::timer();
         // SAFETY: the caller holds the queue exclusively for the submission.
         unsafe { self.device.reset_fences(&[fence]) }
@@ -363,8 +524,8 @@ impl Gpu {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .signal_semaphores(signal);
-        let queue = self.lock_queue();
-        self.flush_deferred(*queue);
+        let queue = self.lock_queue_to_show();
+        self.flush_deferred_beside_frame(*queue);
         // SAFETY: the queue is held exclusively; the fence and semaphores
         // belong to this device.
         unsafe { self.device.reset_fences(&[fence]) }
@@ -397,7 +558,7 @@ impl Gpu {
             .wait_semaphores(&semaphores)
             .wait_dst_stage_mask(&stages);
         {
-            let queue = self.lock_queue();
+            let queue = self.lock_queue_to_show();
             // The failed render submission did not associate the fence with
             // queued work. Reset here even if recording failed before the
             // original vkResetFences operation.
@@ -407,7 +568,10 @@ impl Gpu {
             )?;
             if let Err(error) = unsafe { self.device.queue_submit(*queue, &[submit], fence) } {
                 if error == vk::Result::ERROR_DEVICE_LOST {
-                    crate::swapchain::record_device_loss(self, "vkQueueSubmit of an acquire recovery");
+                    crate::swapchain::record_device_loss(
+                        self,
+                        "vkQueueSubmit of an acquire recovery",
+                    );
                 }
                 return Err(format!("vkQueueSubmit acquire recovery failed: {error:?}"));
             }
@@ -463,7 +627,7 @@ impl Gpu {
         let lock_timer = crate::stats::timer();
         let _commits = sdl3::compositor::guard_for_present(window);
         let _wsi = self.wsi.lock().expect("Vulkan WSI");
-        let queue = self.lock_queue();
+        let queue = self.lock_queue_to_show();
         crate::stats::finish_timer(crate::stats::Counter::QueuePresentLockMicros, lock_timer);
         // SAFETY: the queue is held exclusively, every borrowed slice lives
         // across the call, and the image was acquired from this swapchain.

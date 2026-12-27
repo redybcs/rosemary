@@ -393,7 +393,9 @@ impl Gpu {
             .or_else(|error| {
                 // A Mac pages a texture out of a full VRAM instead of failing, and Roblox ends
                 // the session on a failed texture. Do the same: place it in system memory.
-                let system = self.system_memory_type(requirements.memory_type_bits).ok_or(error)?;
+                let system = self
+                    .system_memory_type(requirements.memory_type_bits)
+                    .ok_or(error)?;
                 let info = info.memory_type_index(system);
                 unsafe { self.device.allocate_memory(&info, None) }
             })
@@ -524,6 +526,12 @@ impl Gpu {
         if description.cube {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
+        // A pass attaches one slice of it, through a view of that alone.
+        if description.image_type == vk::ImageType::TYPE_3D
+            && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        {
+            flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
         // A texture view of another format needs a mutable-format image.
         // `PixelFormatView` asks for any compatible format; without it Metal
         // still allows the sRGB twin, which a format list names so the driver
@@ -640,7 +648,7 @@ impl Gpu {
         // Every texture stays in `GENERAL` from creation: see `render_pass`.
         // Nothing below may fail once the transition is recorded, because the
         // batch then names the image.
-        self.defer(|gpu, batch| {
+        let record = |gpu: &Gpu, batch: &mut super::deferred::Batch| {
             batch.name(gpu, *image, placement.as_deref());
             let range = vk::ImageSubresourceRange {
                 aspect_mask: aspect,
@@ -674,7 +682,12 @@ impl Gpu {
                 gpu.zero_image(batch, *image, description, range, zeros);
             }
             Ok(())
-        })?;
+        };
+        match placement {
+            // Its memory may be another image's, whose writes it comes after.
+            Some(_) => self.defer(record),
+            None => self.defer_fresh(record),
+        }?;
         let view = view.take();
         let (memory, heap) = memory.map_or((None, None), Guard::take);
         Ok(GpuImage {
@@ -797,8 +810,8 @@ impl Gpu {
         }
     }
 
-    /// A view of one mip level of one array slice, which is what a framebuffer
-    /// attachment must be.
+    /// A view of one mip level of one array slice, or of one slice of a 3D
+    /// image's depth, which is what a framebuffer attachment must be.
     ///
     /// A texture's own view covers every level and every layer, and is what a
     /// shader samples. Metal names a level and a slice on a render pass
@@ -810,17 +823,20 @@ impl Gpu {
         level: u32,
         slice: u32,
     ) -> Result<vk::ImageView, String> {
+        let level = level.clamp(image.base_level, image.base_level + image.levels.max(1) - 1);
+        let last = match image.depth > 1 {
+            true => image.level_extent(level)[2] - 1,
+            false => image.base_layer + image.layers.max(1) - 1,
+        };
         let info = vk::ImageViewCreateInfo::default()
             .image(image.image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(image.format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: image.aspect,
-                base_mip_level: level
-                    .clamp(image.base_level, image.base_level + image.levels.max(1) - 1),
+                base_mip_level: level,
                 level_count: 1,
-                base_array_layer: slice
-                    .clamp(image.base_layer, image.base_layer + image.layers.max(1) - 1),
+                base_array_layer: slice.clamp(image.base_layer, last),
                 layer_count: 1,
             });
         // SAFETY: the image belongs to this device and outlives the view.

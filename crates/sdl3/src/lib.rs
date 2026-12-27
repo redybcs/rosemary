@@ -245,6 +245,8 @@ struct Api {
     SDL_GetJoystickHat: Option<unsafe extern "C" fn(Joystick, c_int) -> u8>,
     SDL_SendJoystickEffect: Option<unsafe extern "C" fn(Joystick, *const c_void, c_int) -> bool>,
     SDL_RumbleJoystick: Option<unsafe extern "C" fn(Joystick, u16, u16, u32) -> bool>,
+    SDL_RumbleGamepad: Option<unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool>,
+    SDL_RumbleGamepadTriggers: Option<unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool>,
     SDL_hid_open_path: Option<unsafe extern "C" fn(*const c_char) -> HidDevice>,
     SDL_hid_close: Option<unsafe extern "C" fn(HidDevice)>,
     SDL_hid_get_input_report: Option<unsafe extern "C" fn(HidDevice, *mut u8, usize) -> c_int>,
@@ -524,6 +526,8 @@ fn api() -> Option<&'static Api> {
             SDL_GetJoystickHat,
             SDL_SendJoystickEffect,
             SDL_RumbleJoystick,
+            SDL_RumbleGamepad,
+            SDL_RumbleGamepadTriggers,
             SDL_hid_open_path,
             SDL_hid_close,
             SDL_hid_get_input_report,
@@ -1103,6 +1107,33 @@ pub unsafe fn rumble(
     };
     // SAFETY: the caller guarantees that the joystick is open.
     unsafe { rumble(joystick, low_frequency, high_frequency, duration_ms) }
+}
+
+/// [`rumble`] for a gamepad.
+///
+/// # Safety
+///
+/// As [`close_gamepad`].
+pub unsafe fn rumble_gamepad(gamepad: Gamepad, low: u16, high: u16, duration_ms: u32) -> bool {
+    api()
+        .and_then(|a| a.SDL_RumbleGamepad)
+        .is_some_and(|f| unsafe { f(gamepad, low, high, duration_ms) })
+}
+
+/// [`rumble_gamepad`] for the motors in the triggers.
+///
+/// # Safety
+///
+/// As [`close_gamepad`].
+pub unsafe fn rumble_gamepad_triggers(
+    gamepad: Gamepad,
+    left: u16,
+    right: u16,
+    duration_ms: u32,
+) -> bool {
+    api()
+        .and_then(|a| a.SDL_RumbleGamepadTriggers)
+        .is_some_and(|f| unsafe { f(gamepad, left, right, duration_ms) })
 }
 
 /// SDL's standard gamepad axes.
@@ -7373,7 +7404,71 @@ pub mod audio {
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
         // SAFETY: the caller's obligation.
-        unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }
+        unsafe { open_device(recording_device(), spec, callback, userdata) }
+    }
+
+    /// Part of the name of the recording device to use in place of SDL's
+    /// default. SDL's PipeWire backend lists no virtual source, so when the
+    /// host's default is one (a filter such as EasyEffects) it falls back to
+    /// the first device it has, which can be a webcam's microphone.
+    const INPUT_CHOICE_VARIABLE: &str = "ROSEMARY_AUDIO_INPUT";
+
+    /// The first recording device whose name contains `ROSEMARY_AUDIO_INPUT`,
+    /// ignoring case, or SDL's default.
+    fn recording_device() -> u32 {
+        let Some(choice) = std::env::var(INPUT_CHOICE_VARIABLE)
+            .ok()
+            .filter(|choice| !choice.trim().is_empty())
+        else {
+            return DEFAULT_RECORDING;
+        };
+        match pick(&choice, &recording_devices()) {
+            Some(id) => id,
+            None => {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| {
+                    eprintln!(
+                        "rosemary: no recording device's name contains {INPUT_CHOICE_VARIABLE}={choice:?}; using the default"
+                    )
+                });
+                DEFAULT_RECORDING
+            }
+        }
+    }
+
+    fn pick(choice: &str, devices: &[(u32, String)]) -> Option<u32> {
+        let choice = choice.trim().to_lowercase();
+        devices
+            .iter()
+            .find(|(_, name)| name.to_lowercase().contains(&choice))
+            .map(|&(id, _)| id)
+    }
+
+    fn recording_devices() -> Vec<(u32, String)> {
+        if !init_audio() {
+            return Vec::new();
+        }
+        let Some(api) = api() else {
+            return Vec::new();
+        };
+        let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
+            return Vec::new();
+        };
+        let mut count: c_int = 0;
+        // SAFETY: SDL writes the count and returns an array of that many ids
+        // from its own allocator, freed after they are copied.
+        let ids = unsafe {
+            let ids = get(&mut count);
+            if ids.is_null() {
+                return Vec::new();
+            }
+            let copied = std::slice::from_raw_parts(ids, count.max(0) as usize).to_vec();
+            free(ids.cast());
+            copied
+        };
+        ids.into_iter()
+            .filter_map(|id| Some((id, name_of(id)?)))
+            .collect()
     }
 
     /// # Safety
@@ -7402,7 +7497,7 @@ pub mod audio {
 
     /// What the default recording device is actually running at.
     pub fn recording_format() -> Option<AudioSpec> {
-        format_of(DEFAULT_RECORDING)
+        format_of(recording_device())
     }
 
     fn format_of(device: u32) -> Option<AudioSpec> {
@@ -7500,7 +7595,7 @@ pub mod audio {
 
     /// The default recording device's name.
     pub fn recording_name() -> Option<String> {
-        name_of(DEFAULT_RECORDING)
+        name_of(recording_device())
     }
 
     fn name_of(device: u32) -> Option<String> {
@@ -7598,6 +7693,22 @@ pub mod audio {
             return 0;
         };
         unsafe { f(stream) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_recording_device_is_picked_by_part_of_its_name_ignoring_case() {
+            let devices = [
+                (22, "USB PHY 2.0 Mono".to_string()),
+                (30, "Áudio interno Estéreo analógico".to_string()),
+            ];
+            assert_eq!(pick("ÁUDIO INTERNO", &devices), Some(30));
+            assert_eq!(pick(" usb ", &devices), Some(22));
+            assert_eq!(pick("HyperX", &devices), None);
+        }
     }
 }
 

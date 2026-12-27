@@ -135,6 +135,30 @@ fn latching_decr_should_deallocate(flags: &AtomicI32) -> bool {
     }
 }
 
+/// Whether `block`'s last release has happened.
+pub(crate) fn is_dying(block: Id) -> bool {
+    // SAFETY: a block literal still in memory.
+    let flags = unsafe { (*(block as *const Block)).flags.load(Ordering::Acquire) };
+    flags & flag::NEEDS_FREE != 0 && flags & flag::DEALLOCATING != 0
+}
+
+/// Add a reference unless `block`'s last release has happened, saying whether
+/// it did. A global or stack block counts none, and is not copied.
+pub(crate) fn try_retain(block: Id) -> bool {
+    // SAFETY: a block literal still in memory.
+    let flags = unsafe { &(*(block as *const Block)).flags };
+    flags
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            if current & flag::NEEDS_FREE == 0
+                || current & flag::REFCOUNT_MASK == flag::REFCOUNT_MASK
+            {
+                return Some(current);
+            }
+            (current & flag::DEALLOCATING == 0).then_some(current + 2)
+        })
+        .is_ok()
+}
+
 /// The two helpers a descriptor carries, if it carries any.
 ///
 /// # Safety
@@ -271,6 +295,7 @@ pub fn release(block: Id) {
         return;
     }
     crate::debug::begin_deallocation(block as Id);
+    crate::arc::clear_weak_references(block as Id);
     // SAFETY: nothing holds a reference; the dispose helper is the compiler's
     // and undoes exactly what the copy helper did.
     unsafe {
@@ -734,6 +759,35 @@ mod tests {
         release(copied);
         assert_eq!(disposals(), 1, "the dispose helper ran");
         assert_eq!(crate::arc::retain_count(captured), 1);
+        crate::arc::release(captured);
+    }
+
+    /// A weak reference to a heap block loads nil from the last release on,
+    /// also before that release has nulled it, and is nulled by it.
+    #[test]
+    fn a_weak_reference_to_a_heap_block_ends_with_its_last_release() {
+        let (descriptor, _, _) = descriptor!();
+        let captured = object();
+        let block = stack_block(captured, descriptor);
+        let mut slot: Id = std::ptr::null_mut();
+
+        let heap = copy(&block as *const Literal as Id);
+        crate::arc::store_weak(&mut slot, heap);
+        assert_eq!(crate::arc::load_weak_retained(&mut slot), heap);
+        release(heap);
+        // SAFETY: a live block.
+        let flags = unsafe { &(*(heap as *const Block)).flags };
+        assert!(latching_decr_should_deallocate(flags));
+        assert_eq!(slot, heap, "the slot is not nulled yet");
+        assert!(crate::arc::load_weak_retained(&mut slot).is_null());
+
+        // The same block, whole again, and released as a program does.
+        flags.store(
+            flags.load(Ordering::Relaxed) + 2 - flag::DEALLOCATING,
+            Ordering::Relaxed,
+        );
+        release(heap);
+        assert!(slot.is_null());
         crate::arc::release(captured);
     }
 

@@ -1,7 +1,7 @@
 use crate::gpu::{Gpu, GpuBuffer};
 use ash::vk;
 use static_init::dynamic;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 struct Batch {
     gpu: &'static Gpu,
@@ -106,7 +106,34 @@ pub(crate) fn claim() -> Option<u64> {
             .unwrap_or(64);
     }
     *remaining -= 1;
+    NOTING.store(*remaining > 0, Ordering::Relaxed);
     Some(SERIAL.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Whether a burst of passes is being captured.
+static NOTING: AtomicBool = AtomicBool::new(false);
+
+/// Append what else the program does while passes are captured to `passes.log`,
+/// in the order it is recorded.
+pub(crate) fn note(what: impl FnOnce() -> String) {
+    if NOTING.load(Ordering::Relaxed) {
+        append(&format!("  {:.6} {}\n", darwin::mach::media_time(), what()));
+    }
+}
+
+fn append(line: &str) {
+    use std::io::Write;
+    let Some(directory) = directory() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(directory);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(directory.join("passes.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 /// Bytes one texel of `format` occupies, for the formats a pass renders into.
@@ -189,10 +216,6 @@ pub(crate) fn record(
 /// read to `passes.log`, so which pass samples which can be followed by the
 /// image ids the capture files carry.
 pub(crate) fn log_pass(pass: u64, targets: &[Target], reads: &[Read], stage_names: &[&str]) {
-    use std::io::Write;
-    let Some(directory) = directory() else {
-        return;
-    };
     let mut line = format!("pass{pass:04}");
     for target in targets {
         line += &format!(
@@ -217,14 +240,7 @@ pub(crate) fn log_pass(pass: u64, targets: &[Target], reads: &[Read], stage_name
         );
     }
     line.push('\n');
-    let _ = std::fs::create_dir_all(directory);
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(directory.join("passes.log"))
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    append(&line);
 }
 
 /// Write a captured pass's constants, in the order they were bound, as

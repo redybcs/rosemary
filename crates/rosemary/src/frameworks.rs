@@ -467,6 +467,18 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "CoreHaptics",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(gamecontroller::haptics::data_symbols),
+        symbol: Some(gamecontroller::haptics::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[framework!("Foundation"), LIBOBJC, LIBSYSTEM],
+        },
+    },
+    Framework {
         leaf: "GameController",
         version: 'A',
         umbrellas: &[],

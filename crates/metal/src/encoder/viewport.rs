@@ -11,6 +11,8 @@ enum Scissors {
 pub(super) struct ViewportState {
     viewports: Vec<vk::Viewport>,
     scissors: Scissors,
+    /// `ROSEMARY_DLSS`: how far every viewport is moved, in pixels.
+    jitter: [f32; 2],
     dirty: bool,
 }
 
@@ -19,6 +21,7 @@ impl Default for ViewportState {
         Self {
             viewports: Vec::new(),
             scissors: Scissors::Broadcast(vk::Rect2D::default()),
+            jitter: [0.0; 2],
             dirty: true,
         }
     }
@@ -36,8 +39,14 @@ impl ViewportState {
                 max_depth: 1.0,
             }],
             scissors: Scissors::Broadcast(area),
+            jitter: [0.0; 2],
             dirty: true,
         }
+    }
+
+    pub(super) fn set_jitter(&mut self, jitter: [f32; 2]) {
+        self.dirty |= self.jitter != jitter;
+        self.jitter = jitter;
     }
 
     pub(super) fn set_one(&mut self, viewport: vk::Viewport) {
@@ -76,9 +85,18 @@ impl ViewportState {
                 self.viewports.len()
             );
         }
+        let moved;
+        let viewports = if self.jitter == [0.0; 2] {
+            &self.viewports
+        } else {
+            let [x, y] = self.jitter;
+            let shift = |v: &vk::Viewport| v.x(v.x + x).y(v.y + y);
+            moved = self.viewports.iter().map(shift).collect();
+            &moved
+        };
         // SAFETY: recording owned arrays whose counts fit the enabled device limit.
         unsafe {
-            device.cmd_set_viewport(command, 0, &self.viewports);
+            device.cmd_set_viewport(command, 0, viewports);
             device.cmd_set_scissor(command, 0, scissors);
         }
         self.dirty = false;

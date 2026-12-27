@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::block;
 use super::object::{self, Function, Header, Kind};
@@ -119,7 +119,7 @@ impl Drop for Handler {
 }
 
 struct State {
-    event: Option<std::sync::Arc<Handler>>,
+    event: Option<Arc<Handler>>,
     cancel: Option<Handler>,
     /// Starts at one: a source does nothing until its first resume.
     suspended: u32,
@@ -164,6 +164,10 @@ impl Default for State {
 pub struct Source {
     #[allow(dead_code)]
     header: Header,
+    /// What keeps the memory: one for all the guest's references, which the
+    /// header counts, and one for each use inside this module. Apart, so that
+    /// a timer or a registration cannot keep a source the guest let go of.
+    uses: AtomicUsize,
     kind: Type,
     handle: u64,
     mask: u64,
@@ -200,6 +204,11 @@ impl Source {
         self as *const Source as u64
     }
 
+    /// Keep the source in memory until a matching [`end_use`].
+    fn begin_use(&self) {
+        self.uses.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn merge(&self, value: u64) {
         let mut state = self.lock();
         state.pending = match self.kind {
@@ -217,26 +226,30 @@ impl Source {
             return;
         }
         state.scheduled = true;
-        let handle = self.self_handle();
-        object::retain(handle);
+        self.begin_use();
         // SAFETY: `deliver` is a `dispatch_function_t` taking the handle,
-        // which holds the reference just taken.
-        unsafe { queue::async_f(self.queue, handle, deliver as *const () as u64) };
+        // which the use just begun keeps in memory.
+        unsafe { queue::async_f(self.queue, self.self_handle(), deliver as *const () as u64) };
     }
 
     /// Queue the cancel handler, once, when nothing else is in flight.
-    fn finish_cancel(&self, state: &mut State) {
+    ///
+    /// Answers with the event handler, to be dropped without the state's lock:
+    /// what it captured may hold the last reference to this source.
+    #[must_use]
+    fn finish_cancel(&self, state: &mut State) -> Option<Arc<Handler>> {
         if !state.cancelled || state.scheduled || state.cancel_queued || state.suspended > 0 {
-            return;
+            return None;
         }
         state.cancel_queued = true;
-        state.event = None;
-        let Some(handler) = state.cancel.take() else {
-            return;
-        };
-        let work = Box::into_raw(Box::new((handler, self.context())));
-        // SAFETY: `run_cancel` takes ownership of the box.
-        unsafe { queue::async_f(self.queue, work as u64, run_cancel as *const () as u64) };
+        let event = state.event.take();
+        if let Some(handler) = state.cancel.take() {
+            self.begin_use();
+            let work = Box::into_raw(Box::new((handler, self.self_handle())));
+            // SAFETY: `run_cancel` takes ownership of the box.
+            unsafe { queue::async_f(self.queue, work as u64, run_cancel as *const () as u64) };
+        }
+        event
     }
 
     fn context(&self) -> u64 {
@@ -245,16 +258,81 @@ impl Source {
     }
 }
 
+/// End a use of a source, freeing it after the last.
+///
+/// # Safety
+///
+/// `handle` is a source, and the caller ends a use it holds.
+unsafe fn end_use(handle: u64) {
+    // SAFETY: the caller's use keeps the source in memory; after the last one
+    // nothing refers to it.
+    unsafe {
+        if let Some(s) = source(handle)
+            && s.uses.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            object::dispose(handle);
+        }
+    }
+}
+
+/// The guest's last reference has gone. As in libdispatch, the source stops as
+/// if cancelled, but a cancel handler is only called for a real cancel.
+///
+/// FIXME (ACCURACY): libdispatch crashes the program if the source is
+/// suspended; here it stops like any other.
+///
+/// # Safety
+///
+/// `handle` is a source, whose guest references this ends the use of.
+pub(super) unsafe fn released(handle: u64) {
+    // SAFETY: the guest's use is ended only below.
+    let Some(s) = (unsafe { source(handle) }) else {
+        return;
+    };
+    let mut state = s.lock();
+    let id = state.id.take();
+    // Freed here rather than with the source, whose last use may end on a
+    // thread that cannot run guest code.
+    let handlers = match std::mem::replace(&mut state.cancelled, true) {
+        true => None,
+        false => Some((state.event.take(), state.cancel.take())),
+    };
+    s.timer_changed.notify_all();
+    drop(state);
+    if let Some(id) = id {
+        monitor().disarm(s, id);
+    }
+    drop(handlers);
+    // SAFETY: the use `create` began for the guest.
+    unsafe { end_use(handle) };
+}
+
 unsafe extern "C" fn run_cancel(work: *mut c_void) {
     // SAFETY: boxed by `finish_cancel` and run once.
-    let work = unsafe { Box::from_raw(work as *mut (Handler, u64)) };
-    unsafe { work.0.run(work.1) };
+    let (handler, handle) = *unsafe { Box::from_raw(work as *mut (Handler, u64)) };
+    // SAFETY: the use `finish_cancel` began, ended once the handler is done with
+    // the source and its context.
+    unsafe {
+        handler.run(object::get_context(handle) as u64);
+        drop(handler);
+        end_use(handle);
+    }
+}
+
+/// The queue a source's handlers run on, and so its finalizer.
+///
+/// # Safety
+///
+/// `handle` is a live source.
+pub(super) unsafe fn target(handle: u64) -> u64 {
+    // SAFETY: the caller's guarantee.
+    unsafe { source(handle) }.map_or(0, |s| s.queue)
 }
 
 /// Run one delivery on the target queue.
 unsafe extern "C" fn deliver(context: *mut c_void) {
     let handle = context as u64;
-    // SAFETY: `schedule` took a reference for this call.
+    // SAFETY: `schedule` began a use for this call.
     let Some(s) = (unsafe { source(handle) }) else {
         return;
     };
@@ -272,11 +350,11 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
         // SAFETY: guest code, as the setter received it.
         unsafe { handler.run(s.context()) };
     }
-    {
+    let finished = {
         let mut state = s.lock();
         state.scheduled = false;
         if state.cancelled {
-            s.finish_cancel(&mut state);
+            s.finish_cancel(&mut state)
         } else {
             // Level-triggered readiness was disabled when it fired, so the
             // handler had the chance to consume it first.
@@ -286,15 +364,18 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
                 monitor().change(s, id, EV_ENABLE);
             }
             s.schedule(&mut state);
+            None
         }
-    }
-    // SAFETY: the reference `schedule` took.
-    unsafe { object::release(handle) };
+    };
+    drop(finished);
+    // SAFETY: the use `schedule` began.
+    unsafe { end_use(handle) };
 }
 
 struct Monitor {
     kq: c_int,
-    /// Armed sources by id, each holding a reference.
+    /// Armed sources by id, each a use of the source. Held across the changes
+    /// to the kqueue that go with it.
     sources: Mutex<HashMap<u64, u64>>,
     next: AtomicU64,
 }
@@ -376,13 +457,8 @@ impl Monitor {
     /// Start watching `s`, answering with its id.
     fn arm(&self, s: &Source) -> Option<u64> {
         let filter = Self::filter(s.kind)?;
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let handle = s.self_handle();
-        object::retain(handle);
-        self.sources
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, handle);
         let flags = match filter {
             EVFILT_SIGNAL => EV_ADD,
             _ => EV_ADD | EV_DISPATCH,
@@ -395,15 +471,29 @@ impl Monitor {
             ..Kevent::default()
         });
         if !added {
-            self.disarm(s, id);
             return None;
         }
+        s.begin_use();
+        sources.insert(id, s.self_handle());
+        drop(sources);
         self.wake();
         Some(id)
     }
 
     fn disarm(&self, s: &Source, id: u64) {
-        if let Some(filter) = Self::filter(s.kind) {
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = sources.remove(&id);
+        // A source armed later on the same thing took the registration over,
+        // as when a guest stores a new source and so releases the old one.
+        let taken_over = sources.iter().any(|(other, handle)| {
+            // SAFETY: a source in the table is in use.
+            *other > id
+                && unsafe { source(*handle) }
+                    .is_some_and(|other| other.kind == s.kind && other.handle == s.handle)
+        });
+        if let Some(filter) = Self::filter(s.kind)
+            && !taken_over
+        {
             self.submit(&Kevent {
                 ident: s.handle as usize,
                 filter,
@@ -411,19 +501,16 @@ impl Monitor {
                 ..Kevent::default()
             });
         }
-        let handle = self
-            .sources
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        if let Some(handle) = handle {
-            // SAFETY: the reference `arm` took.
-            unsafe { object::release(handle) };
+        drop(sources);
+        if let Some(handle) = removed {
+            // SAFETY: the use `arm` began.
+            unsafe { end_use(handle) };
         }
     }
 }
 
 fn run_monitor(kq: c_int) {
+    crate::pthread::apply_start_qos(crate::pthread::QOS_CLASS_UNSPECIFIED, 0);
     let mut events = [Kevent::default(); 16];
     loop {
         // SAFETY: room for `events.len()` events and no timeout.
@@ -452,15 +539,16 @@ fn run_monitor(kq: c_int) {
             let handle = {
                 let sources = monitor.sources.lock().unwrap_or_else(|e| e.into_inner());
                 let handle = sources.get(&id).copied();
-                if let Some(handle) = handle {
-                    object::retain(handle);
+                // SAFETY: a source in the table is in use.
+                if let Some(s) = handle.and_then(|handle| unsafe { source(handle) }) {
+                    s.begin_use();
                 }
                 handle
             };
             let Some(handle) = handle else {
                 continue;
             };
-            // SAFETY: the reference just taken.
+            // SAFETY: the use just begun.
             if let Some(s) = unsafe { source(handle) } {
                 // Zero readable bytes at end of file is still an event.
                 let value = match s.kind {
@@ -470,7 +558,7 @@ fn run_monitor(kq: c_int) {
                 s.merge(value);
             }
             // SAFETY: as above.
-            unsafe { object::release(handle) };
+            unsafe { end_use(handle) };
         }
     }
 }
@@ -495,6 +583,7 @@ pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) 
     object::retain(target);
     let source = Box::new(Source {
         header: Header::new(Kind::Source),
+        uses: AtomicUsize::new(1),
         kind,
         handle,
         mask,
@@ -514,11 +603,14 @@ fn set_handler(handle: u64, handler: Option<Handler>, cancel: bool) {
     let Some(s) = (unsafe { source(handle) }) else {
         return;
     };
+    // The one replaced is dropped after the lock, as in `finish_cancel`.
     let mut state = s.lock();
     if cancel {
-        state.cancel = handler;
+        let _replaced = std::mem::replace(&mut state.cancel, handler);
+        drop(state);
     } else {
-        state.event = handler.map(std::sync::Arc::new);
+        let _replaced = std::mem::replace(&mut state.event, handler.map(Arc::new));
+        drop(state);
     }
 }
 
@@ -571,7 +663,8 @@ pub unsafe extern "C" fn cancel(handle: u64) {
         monitor().disarm(s, id);
     }
     let mut state = s.lock();
-    s.finish_cancel(&mut state);
+    let _finished = s.finish_cancel(&mut state);
+    drop(state);
 }
 
 /// `long dispatch_source_testcancel(dispatch_source_t)`.
@@ -643,30 +736,32 @@ pub(crate) fn resume(handle: u64) -> bool {
         state.id = id;
     }
     s.schedule(&mut state);
-    s.finish_cancel(&mut state);
+    let _finished = s.finish_cancel(&mut state);
+    drop(state);
     true
 }
 
-/// Run `s`'s timer on a thread of its own, holding a reference until cancelled.
+/// Run `s`'s timer on a thread of its own, until cancelled or released.
 ///
 /// The monitor's kqueue has no `EVFILT_TIMER`, and a thread blocked on a condition
 /// variable is what lets a changed deadline take effect at once.
 fn start_timer(s: &Source) {
     let handle = s.self_handle();
-    object::retain(handle);
+    s.begin_use();
     let spawned = std::thread::Builder::new()
         .name("dispatch-timer".into())
         .spawn(move || {
-            // SAFETY: the reference taken above is held until this thread ends.
+            crate::pthread::apply_start_qos(crate::pthread::QOS_CLASS_UNSPECIFIED, 0);
+            // SAFETY: the use begun above lasts until this thread ends.
             if let Some(s) = unsafe { source(handle) } {
                 run_timer(s);
             }
             // SAFETY: as above.
-            unsafe { object::release(handle) };
+            unsafe { end_use(handle) };
         });
     if spawned.is_err() {
-        // SAFETY: the reference taken above.
-        unsafe { object::release(handle) };
+        // SAFETY: the use begun above.
+        unsafe { end_use(handle) };
     }
 }
 
@@ -726,7 +821,11 @@ pub unsafe extern "C" fn set_timer(handle: u64, start: u64, interval: u64, _leew
         return;
     }
     let mut state = s.lock();
-    state.deadline = start;
+    state.deadline = if start == time::NOW {
+        time::now()
+    } else {
+        start
+    };
     // A forever interval is a one-shot.
     state.interval = if interval == time::FOREVER {
         0
@@ -848,6 +947,235 @@ mod tests {
             object::release(s);
             object::release(queue);
         }
+    }
+
+    /// What a released source's handlers did, as its context.
+    #[derive(Default)]
+    struct Seen {
+        source: AtomicU64,
+        events: AtomicU32,
+        cancels: AtomicU32,
+        freed: AtomicU32,
+    }
+
+    unsafe fn seen<'a>(context: *mut c_void) -> &'a Seen {
+        // SAFETY: the context `watched` set, which outlives its source.
+        unsafe { &*(context as *const Seen) }
+    }
+
+    unsafe extern "C" fn count_event(context: *mut c_void) {
+        unsafe { seen(context) }
+            .events
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    unsafe extern "C" fn release_own_source(context: *mut c_void) {
+        let seen = unsafe { seen(context) };
+        seen.events.fetch_add(1, Ordering::AcqRel);
+        unsafe { object::release(seen.source.load(Ordering::Acquire)) };
+    }
+
+    unsafe extern "C" fn count_cancel(context: *mut c_void) {
+        unsafe { seen(context) }
+            .cancels
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    unsafe extern "C" fn count_free(context: *mut c_void) {
+        unsafe { seen(context) }
+            .freed
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A source of `kind` reporting to `seen`, which hears of its end through
+    /// the finalizer. A timer fires every millisecond.
+    unsafe fn watched(kind: u64, about: u64, queue: u64, event: Function, seen: &Seen) -> u64 {
+        const INTERVAL: u64 = 1_000_000;
+        unsafe {
+            let s = create(kind, about, 0, queue);
+            seen.source.store(s, Ordering::Release);
+            object::set_context(s, seen as *const Seen as *mut c_void);
+            object::set_finalizer_f(s, count_free as *const () as u64);
+            set_event_handler_f(s, event as *const () as u64);
+            set_cancel_handler_f(s, count_cancel as *const () as u64);
+            set_timer(s, time::time(time::NOW, INTERVAL as i64), INTERVAL, 0);
+            s
+        }
+    }
+
+    /// The timer's thread and a queued delivery are uses of the source, so it
+    /// is only freed once both have ended.
+    #[test]
+    fn a_released_timer_stops_without_its_cancel_handler() {
+        let queue = queue::create_serial("released timer test");
+        for suspended in [false, true] {
+            let seen = Seen::default();
+            // SAFETY: entry points called as a guest would.
+            unsafe {
+                let s = watched(type_timer(), 0, queue, count_event, &seen);
+                let handler = Arc::downgrade(source(s).unwrap().lock().event.as_ref().unwrap());
+                let mut slot: objc::object::Id = std::ptr::null_mut();
+                objc::arc::store_weak(&mut slot, s as objc::object::Id);
+                resume(s);
+                wait_for(|| seen.events.load(Ordering::Acquire) >= 2);
+                if suspended {
+                    suspend(s);
+                }
+                object::release(s);
+                assert!(objc::arc::load_weak_retained(&mut slot).is_null());
+                wait_for(|| seen.freed.load(Ordering::Acquire) == 1);
+                assert!(handler.upgrade().is_none(), "the handler is freed");
+            }
+            let events = seen.events.load(Ordering::Acquire);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(seen.events.load(Ordering::Acquire), events);
+            assert_eq!(seen.cancels.load(Ordering::Acquire), 0);
+        }
+        unsafe { object::release(queue) };
+    }
+
+    /// The handler of a source cancelled and released at once still finds the
+    /// source, and the finalizer comes after it, on the same queue.
+    #[test]
+    fn a_cancel_handler_runs_before_its_released_source_is_freed() {
+        #[derive(Default)]
+        struct Cancelled {
+            source: AtomicU64,
+            about: AtomicU64,
+            freed: AtomicU32,
+            label: Mutex<String>,
+        }
+        unsafe extern "C" fn cancelled(context: *mut c_void) {
+            // Long enough for a finalizer on another queue to overtake this.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // SAFETY: the context outlives the source.
+            let seen = unsafe { &*(context as *const Cancelled) };
+            assert_eq!(seen.freed.load(Ordering::Acquire), 0);
+            let about = unsafe { get_handle(seen.source.load(Ordering::Acquire)) };
+            seen.about.store(about, Ordering::Release);
+        }
+        unsafe extern "C" fn finalized(context: *mut c_void) {
+            // SAFETY: as above, and the label of the running queue.
+            let seen = unsafe { &*(context as *const Cancelled) };
+            let label = unsafe { std::ffi::CStr::from_ptr(queue::queue_get_label(0)) };
+            *seen.label.lock().unwrap() = label.to_str().unwrap().into();
+            seen.freed.store(1, Ordering::Release);
+        }
+        let seen = Cancelled::default();
+        let queue = queue::create_serial("cancel and release test");
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            queue::suspend(queue);
+            let s = create(type_data_add(), 0x1234, 0, queue);
+            seen.source.store(s, Ordering::Release);
+            object::set_context(s, &seen as *const Cancelled as *mut c_void);
+            object::set_finalizer_f(s, finalized as *const () as u64);
+            set_cancel_handler_f(s, cancelled as *const () as u64);
+            resume(s);
+            cancel(s);
+            object::release(s);
+            assert_eq!(
+                source(s).unwrap().uses.load(Ordering::Acquire),
+                1,
+                "the queued handler keeps the source"
+            );
+            queue::resume(queue);
+            wait_for(|| seen.freed.load(Ordering::Acquire) == 1);
+            object::release(queue);
+        }
+        assert_eq!(seen.about.load(Ordering::Acquire), 0x1234);
+        assert_eq!(*seen.label.lock().unwrap(), "cancel and release test");
+    }
+
+    #[test]
+    fn a_timer_started_now_reports_one_expiry() {
+        static DATA: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn record(context: *mut c_void) {
+            DATA.store(unsafe { get_data(context as u64) }, Ordering::Release);
+        }
+        let queue = queue::create_serial("timer now test");
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            let s = create(type_timer(), 0, 0, queue);
+            object::set_context(s, s as *mut c_void);
+            set_event_handler_f(s, record as *const () as u64);
+            // Short beside the time since boot, long beside this test.
+            set_timer(s, time::NOW, 10_000_000_000, 0);
+            resume(s);
+            wait_for(|| DATA.load(Ordering::Acquire) != 0);
+            assert_eq!(DATA.load(Ordering::Acquire), 1);
+            cancel(s);
+            object::release(s);
+            object::release(queue);
+        }
+    }
+
+    #[test]
+    fn a_timer_released_by_its_own_handler_fires_no_more() {
+        let queue = queue::create_serial("self released timer test");
+        let seen = Seen::default();
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            let s = watched(type_timer(), 0, queue, release_own_source, &seen);
+            resume(s);
+            wait_for(|| seen.freed.load(Ordering::Acquire) == 1);
+            object::release(queue);
+        }
+        assert_eq!(seen.events.load(Ordering::Acquire), 1);
+        assert_eq!(seen.cancels.load(Ordering::Acquire), 0);
+    }
+
+    /// The registration goes with the source, unless a later source on the same
+    /// descriptor has taken it over.
+    #[test]
+    fn releasing_a_descriptor_source_ends_only_its_own_registration() {
+        let mut fds = [0; 2];
+        // SAFETY: room for two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let queue = queue::create_serial("released read source test");
+        let registered = |filter, ident| {
+            monitor().submit(&Kevent {
+                ident,
+                filter,
+                flags: EV_ENABLE,
+                ..Kevent::default()
+            })
+        };
+        let (old, new) = (Seen::default(), Seen::default());
+        // SAFETY: entry points called as a guest would.
+        unsafe {
+            let (reader, writer) = (fds[0] as u64, fds[1] as u64);
+            let first = watched(type_read(), reader, queue, count_event, &old);
+            resume(first);
+            let second = watched(type_read(), reader, queue, count_event, &new);
+            resume(second);
+            object::release(first);
+            wait_for(|| old.freed.load(Ordering::Acquire) == 1);
+            libc::write(fds[1], b"x".as_ptr().cast(), 1);
+            wait_for(|| new.events.load(Ordering::Acquire) >= 1);
+            object::release(second);
+            wait_for(|| new.freed.load(Ordering::Acquire) == 1);
+            assert!(!registered(EVFILT_READ, fds[0] as usize));
+
+            let signal = crate::signal::signum::SIGWINCH as u64;
+            for (kind, filter, about) in [
+                (type_write(), EVFILT_WRITE, writer),
+                (type_signal(), EVFILT_SIGNAL, signal),
+            ] {
+                let seen = Seen::default();
+                let s = watched(kind, about, queue, count_event, &seen);
+                resume(s);
+                assert!(registered(filter, about as usize));
+                object::release(s);
+                wait_for(|| seen.freed.load(Ordering::Acquire) == 1);
+                assert!(!registered(filter, about as usize));
+            }
+            object::release(queue);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert_eq!(old.cancels.load(Ordering::Acquire), 0);
+        assert_eq!(new.cancels.load(Ordering::Acquire), 0);
     }
 
     #[test]

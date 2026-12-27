@@ -773,7 +773,7 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
         &payload,
     );
     // A destination that is gone has nothing left to tell.
-    let _ = wire::send(destination, &bytes, &[]);
+    let _ = wire::send(destination, &bytes, &[], -1);
 }
 
 /// Put the descriptors a right travels with beside `fds`, and say where they are.
@@ -839,10 +839,26 @@ fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
+/// The send half of [`mach_msg`], waiting for room up to `timeout` when
+/// `option` has `MACH_SEND_TIMEOUT` and forever otherwise.
+///
+/// A message that times out leaves the caller holding every right it names,
+/// under the dispositions it states, so that sending it again or
+/// `mach_msg_destroy` does what it does on Darwin.
+///
+/// FIXME (ACCURACY): Darwin gets there by receiving the message back, so a
+/// `COPY_SEND` or `MAKE_` right in it has become a `MOVE_` of a reference the
+/// caller did not have before, and out-of-line memory has moved. Nor does it
+/// limit a send-once right by the queue, which here can time out.
+///
 /// # Safety
 ///
 /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes.
-unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
+unsafe fn send(msg: *const u8, send_size: u32, option: i32, timeout: u32) -> i32 {
+    let timeout_ms = match option & SEND_TIMEOUT != 0 {
+        true => timeout.min(i32::MAX as u32) as i32,
+        false => -1,
+    };
     let size = send_size as usize;
     if !(HEADER..=wire::MAX_MESSAGE).contains(&size) {
         return MACH_SEND_TOO_LARGE;
@@ -1030,7 +1046,7 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
         return failure(pending, MACH_SEND_TOO_LARGE);
     }
 
-    match wire::send(destination, &wire_bytes, &fds) {
+    match wire::send(destination, &wire_bytes, &fds, timeout_ms) {
         Ok(()) => {
             let mut moved = Vec::new();
             for held in pending {
@@ -1051,10 +1067,13 @@ unsafe fn send(msg: *const u8, send_size: u32) -> i32 {
             }
             MACH_MSG_SUCCESS
         }
-        Err(error) => failure(
-            pending,
-            send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED)),
-        ),
+        Err(error) => {
+            let code = match send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED)) {
+                MACH_SEND_NO_BUFFER if timeout_ms >= 0 => MACH_SEND_TIMED_OUT,
+                code => code,
+            };
+            failure(pending, code)
+        }
     }
 }
 
@@ -1469,12 +1488,9 @@ pub unsafe extern "C" fn mach_msg(
     let msg = msg.cast::<u8>();
     if option & SEND_MSG != 0 {
         // SAFETY: the caller's message, of the size it passed.
-        let sent = unsafe { send(msg, send_size) };
+        let sent = unsafe { send(msg, send_size, option, timeout) };
         if sent != MACH_MSG_SUCCESS {
-            return match option & SEND_TIMEOUT != 0 && sent == MACH_SEND_NO_BUFFER {
-                true => MACH_SEND_TIMED_OUT,
-                false => sent,
-            };
+            return sent;
         }
     }
     if option & RCV_MSG != 0 {
@@ -1516,7 +1532,7 @@ pub unsafe extern "C" fn mach_msg_overwrite(
     }
     if option & SEND_MSG != 0 {
         // SAFETY: the caller's message, of the size it passed.
-        let sent = unsafe { send(msg.cast(), send_size) };
+        let sent = unsafe { send(msg.cast(), send_size, option, timeout) };
         if sent != MACH_MSG_SUCCESS {
             return sent;
         }
@@ -1743,6 +1759,85 @@ mod tests {
             assert!(space::receiver(carried).is_some());
             space::mach_port_destroy(space::TASK_SELF, service);
             space::mach_port_destroy(space::TASK_SELF, carried);
+        }
+    }
+
+    /// Send an empty message to `port`, or with `carried` one moving that
+    /// receive right.
+    fn send_with(port: Name, carried: Option<Name>, option: i32, timeout: u32) -> i32 {
+        let mut body = Vec::new();
+        if let Some(carried) = carried {
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&carried.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, descriptor::PORT]);
+        }
+        let bits = if carried.is_some() { BITS_COMPLEX } else { 0 };
+        let mut sent = message(bits, port, MACH_PORT_NULL, 1, &body);
+        // SAFETY: `sent` is a whole message of the size in its header.
+        unsafe {
+            mach_msg(
+                sent.as_mut_ptr().cast(),
+                SEND_MSG | option,
+                sent.len() as u32,
+                0,
+                MACH_PORT_NULL,
+                timeout,
+                MACH_PORT_NULL,
+            )
+        }
+    }
+
+    /// A port whose queue has no room left.
+    fn full_port() -> Name {
+        const FAR_MORE_THAN_FIT: usize = 100_000;
+        let port = allocate_receive();
+        let refused = (0..FAR_MORE_THAN_FIT)
+            .map(|_| send_with(port, None, SEND_TIMEOUT, 0))
+            .find(|code| *code != MACH_MSG_SUCCESS);
+        assert_eq!(refused, Some(MACH_SEND_TIMED_OUT));
+        port
+    }
+
+    #[test]
+    fn a_timed_send_to_a_full_port_gives_up_and_keeps_its_rights() {
+        let full = full_port();
+        let carried = allocate_receive();
+        let address = space::address_of(carried);
+        for timeout in [0, 50] {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                send_with(full, Some(carried), SEND_TIMEOUT, timeout),
+                MACH_SEND_TIMED_OUT
+            );
+            assert!(started.elapsed() >= std::time::Duration::from_millis(timeout.into()));
+            assert_eq!(space::address_of(carried), address);
+            assert!(space::receiver(carried).is_some());
+        }
+        // The backlog is that port's alone.
+        assert_eq!(send_with(carried, None, SEND_TIMEOUT, 0), MACH_MSG_SUCCESS);
+        space::destroy(full);
+        space::destroy(carried);
+    }
+
+    #[test]
+    fn a_send_to_a_full_port_waits_for_room() {
+        for (option, timeout) in [(0, 0), (SEND_TIMEOUT, 60_000)] {
+            let full = full_port();
+            let (done, sent) = std::sync::mpsc::channel();
+            let sender =
+                std::thread::spawn(move || done.send(send_with(full, None, option, timeout)));
+            let early = sent.recv_timeout(std::time::Duration::from_millis(50));
+            assert!(early.is_err(), "nothing was read, so it is still waiting");
+            // The host lets a waiting sender go once enough was read.
+            let port = space::receiver(full).expect("the full port");
+            while port.receive(0).expect("receive").is_some() {}
+            assert_eq!(
+                sent.recv_timeout(std::time::Duration::from_secs(10)),
+                Ok(MACH_MSG_SUCCESS)
+            );
+            sender.join().unwrap().unwrap();
+            space::destroy(full);
         }
     }
 

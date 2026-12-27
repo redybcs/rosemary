@@ -118,6 +118,12 @@ impl Occlusion {
         self.segments.append(&mut child.segments);
     }
 
+    /// Every pool this recording has taken so far.
+    pub(super) fn pools(&self) -> Vec<vk::QueryPool> {
+        let current = self.current.map(|(pool, _)| pool);
+        self.spent.iter().copied().chain(current).collect()
+    }
+
     /// Every pool this recording took, to be released once its work is done.
     pub(super) fn take_pools(&mut self) -> Vec<vk::QueryPool> {
         let mut pools = std::mem::take(&mut self.spent);
@@ -171,6 +177,7 @@ fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
             "setVisibilityResultMode: offset {offset} is not a result in a {length}-byte buffer"
         ));
     }
+    crate::capture::note(|| format!("counts samples into {offset}"));
     encoder.visibility_run = Some((offset, flags));
 }
 
@@ -230,6 +237,8 @@ pub(super) fn resolve(encoder: &Encoder) {
     if segments.is_empty() {
         return;
     }
+    // The program is told what its own frame counted, once.
+    command.leave_redrawing();
     match record_resolve(command, target, segments) {
         Ok(()) => command.hazards.note_results(target.buffer),
         Err(reason) => gpu::trace(format!("visibility results are not written: {reason}")),
@@ -283,6 +292,9 @@ fn record_resolve(
         .ok_or("no descriptor set for the summation")?;
     // SAFETY: a buffer of this crate's, retained when the pass began.
     let visibility = unsafe { object::body::<Buffer>(target.buffer) }.device_buffer();
+    if visibility == vk::Buffer::null() {
+        return Err("the visibility result buffer could not be imported".to_string());
+    }
 
     let infos = [
         [vk::DescriptorBufferInfo::default()

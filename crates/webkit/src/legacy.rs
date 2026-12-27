@@ -462,6 +462,12 @@ unsafe fn send_words(receiver: Id, sel: Sel, args: &[usize]) -> Option<usize> {
     }
 }
 
+/// A number from the page's JSON; it may have sent anything in its place.
+fn integer(value: Id) -> Option<i64> {
+    // SAFETY: nil or an object from the JSON reader.
+    unsafe { corefoundation::collections::number(value as _) }.map(|n| n.as_i64())
+}
+
 /// A JSON value from the page as the argument a type code asks for.
 fn argument(value: Id, code: u8) -> Result<usize, String> {
     let value = match value == foundation::value::null_object() {
@@ -474,9 +480,11 @@ fn argument(value: Id, code: u8) -> Result<usize, String> {
             if value.is_null() {
                 return Ok(0);
             }
-            // SAFETY: a number from the JSON reader; `-longLongValue` answers
-            // a boolean as 0 or 1.
-            Ok(unsafe { send!(value, "longLongValue"; i64) } as usize)
+            integer(value)
+                // JavaScript reads a string as the number it spells.
+                .or_else(|| Some(engine::text_of(value).trim().parse::<f64>().ok()? as i64))
+                .map(|number| number as usize)
+                .ok_or_else(|| "a script argument is not a number".to_string())
         }
         other => Err(format!(
             "a script argument of type '{}' cannot be passed through the bridge",
@@ -518,12 +526,7 @@ fn answer(value: usize, code: u8) -> Result<Option<String>, String> {
 
 /// A page's call of an exported object's method.
 fn call(object: Id, message: Id) -> Result<Option<String>, String> {
-    // SAFETY: members of a parsed request; `-longLongValue` of a number.
-    let target = member(message, "o");
-    let id = match target.is_null() {
-        true => 0,
-        false => (unsafe { send!(target, "longLongValue"; i64) }) as usize,
-    };
+    let id = integer(member(message, "o")).ok_or("a bridge call names no object")? as usize;
     let name = engine::text_of(member(message, "m"));
     let found = with(object, |v| {
         let exported = v.exported.iter().find(|e| e.id == id)?;
@@ -1519,6 +1522,23 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_sending_no_number_gets_an_error() {
+        crate::bootstrap();
+        for id in ["[]", "{}", "\"1\"", "null"] {
+            let request = format!(r#"{{"t": "call", "o": {id}, "m": "x", "a": []}}"#);
+            let answer = handle(std::ptr::null_mut(), &request);
+            assert!(answer.contains("names no object"), "{id}: {answer}");
+        }
+        let passed = |json: &str| argument(foundation::json::from_text(json).unwrap(), b'i');
+        for json in ["[]", "{}", "\"one\""] {
+            assert!(passed(json).is_err(), "{json}");
+        }
+        for (json, number) in [("7", 7), ("7.9", 7), ("true", 1), ("null", 0), ("\"7\"", 7)] {
+            assert_eq!(passed(json), Ok(number), "{json}");
+        }
+    }
 
     #[test]
     fn a_signature_lists_the_return_and_each_argument() {

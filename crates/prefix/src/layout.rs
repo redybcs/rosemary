@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::format::manifest::{DIR_MODE, Entry, Kind, Manifest};
+use crate::state::State;
 
 /// The directory holding the prefix's own bookkeeping.
 pub const CONTROL: &str = ".rosemary";
@@ -139,15 +140,22 @@ pub fn state_path(directory: &Path) -> PathBuf {
 /// a separate step - and one a guest does not need to have taken, because the
 /// system libraries it links against are this runtime's own.
 ///
-/// `Ok(false)` means there was already a prefix here and nothing was written.
+/// One whose creation was cut short, or whose `state.yaml` was, is finished:
+/// what is there already is kept.
+///
+/// `Ok(false)` means there was already a prefix here, with its base if it ever
+/// had one.
 pub fn create(directory: &Path) -> std::io::Result<bool> {
-    if created(directory) {
+    let state_path = state_path(directory);
+    let finished = || State::read(&state_path).is_ok();
+    if finished() {
         return Ok(false);
     }
     // Two processes started together on a fresh prefix would otherwise both
     // make its symlinks, and the second fails with EEXIST.
-    let _lock = crate::repair::lock(&Prefix::at(directory))?;
-    if created(directory) {
+    let prefix = Prefix::at(directory);
+    let _lock = crate::repair::lock(&prefix)?;
+    if finished() {
         return Ok(false);
     }
     let drive = directory.join(DRIVE);
@@ -155,7 +163,16 @@ pub fn create(directory: &Path) -> std::io::Result<bool> {
     fill_in(directory)?;
     for (path, target) in SYMLINKS {
         // `original` should not be absolute because that would make the prefix unmovable from folder to folder
-        std::os::unix::fs::symlink(target, drive.join(path.trim_start_matches('/')))?;
+        let at = drive.join(path.trim_start_matches('/'));
+        match std::os::unix::fs::symlink(target, &at) {
+            // Made before an earlier creation was cut short.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::fs::read_link(&at).is_ok_and(|to| to == Path::new(target)) => {}
+            result => result.map_err(|e| {
+                std::io::Error::new(e.kind(), format!("{} -> {target}: {e}", at.display()))
+            })?,
+        }
     }
     // The `~/Library` subtree every Mac ships. `foundation::paths` creates
     // these too, for a guest that runs before anything made a prefix; listing
@@ -163,11 +180,15 @@ pub fn create(directory: &Path) -> std::io::Result<bool> {
     for relative in USER_DIRECTORIES {
         std::fs::create_dir_all(drive.join("Users").join(&user).join(relative))?;
     }
-    std::fs::create_dir_all(directory.join(CONTROL))?;
-    // Written last: it is what [`created`] looks for, so a prefix that is
-    // half-made is not one this will later mistake for finished.
-    std::fs::write(state_path(directory), state_file())?;
-    Ok(true)
+    // Kept for whoever wants to know what it said; there is usually none.
+    match std::fs::copy(&state_path, state_path.with_extension("damaged")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // Written last: it is what says the prefix is finished.
+    let state = crate::provision::recover(&prefix);
+    state.write(&state_path)?;
+    Ok(state.base.is_none())
 }
 
 /// Make any prefix-owned directory a prefix created by an older runtime lacks.
@@ -180,25 +201,6 @@ pub fn fill_in(directory: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(drive.join(path.trim_start_matches('/')))?;
     }
     Ok(())
-}
-
-/// The contents of a new `state.yaml`.
-///
-/// Hand-written, and deliberately small: the fields that say which base a
-/// prefix was made from belong to provisioning, and inventing empty ones now
-/// would make a file that claims more than it knows.
-fn state_file() -> String {
-    // Written as separate lines rather than one continued literal: a `\` at the
-    // end of a line in a Rust string eats the indentation on the next one, and
-    // indentation is what makes this YAML.
-    [
-        "# Written by `rosemary prefix create`. See docs/prefixes.md.",
-        "version: 1",
-        "created_with:",
-        &format!("  runtime_version: {}", env!("CARGO_PKG_VERSION")),
-        "",
-    ]
-    .join("\n")
 }
 
 /// `$XDG_DATA_HOME/rosemary/prefixes/default`, or `$HOME/.local/share/...`.
@@ -330,6 +332,47 @@ mod tests {
         // Making one twice is not an error and does not write again.
         assert!(!create(&at).expect("the second call is a no-op"));
 
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// Stopped after the links and while `state.yaml` was written in place, as
+    /// an older build did it.
+    #[test]
+    fn a_half_made_prefix_is_finished_at_the_next_start() {
+        for (index, cut) in ["", "# Written by", "version: 1\ncreated_with:\n  runt"]
+            .into_iter()
+            .enumerate()
+        {
+            let at = crate::verify::tests::scratch(&format!("layout-half-{index}"));
+            std::fs::create_dir_all(at.join("root/private/tmp")).unwrap();
+            std::os::unix::fs::symlink("private/tmp", at.join("root/tmp")).unwrap();
+            std::fs::write(at.join("root/private/tmp/mine"), b"user data").unwrap();
+            std::fs::create_dir(at.join(CONTROL)).unwrap();
+            std::fs::write(state_path(&at), cut).unwrap();
+
+            assert!(create(&at).unwrap(), "{cut:?}");
+            assert_eq!(State::read(&state_path(&at)).unwrap().base, None);
+            assert_eq!(
+                std::fs::read(at.join("root/tmp/mine")).unwrap(),
+                b"user data"
+            );
+            assert!(at.join("root/var/tmp").is_dir());
+            assert!(!create(&at).unwrap());
+            let _ = std::fs::remove_dir_all(&at);
+        }
+    }
+
+    #[test]
+    fn a_link_which_points_elsewhere_is_not_taken_for_the_prefix_s_own() {
+        let at = crate::verify::tests::scratch("layout-link");
+        std::fs::create_dir(at.join(DRIVE)).unwrap();
+        std::os::unix::fs::symlink("elsewhere", at.join("root/tmp")).unwrap();
+        assert!(create(&at).is_err());
+        assert!(!created(&at));
+        assert_eq!(
+            std::fs::read_link(at.join("root/tmp")).unwrap(),
+            Path::new("elsewhere")
+        );
         let _ = std::fs::remove_dir_all(&at);
     }
 

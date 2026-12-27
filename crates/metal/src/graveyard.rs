@@ -66,6 +66,20 @@ impl Epoch {
         }
         modified
     }
+
+    /// Puts back changes [`Self::take_modified`] gave which were not carried after
+    /// all, for the next command buffer to. This one must not be done yet.
+    pub fn mark_again(&self, changes: Vec<(Id, u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut graves = graves();
+        // Those that are dead must now outlast that next command buffer too.
+        graves.settled = 0;
+        for (buffer, start, end) in changes {
+            crate::resource::mark_modified(buffer, start, end);
+        }
+    }
 }
 
 impl Drop for Epoch {

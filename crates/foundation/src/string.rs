@@ -329,6 +329,20 @@ unsafe extern "C" fn description(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn copy(receiver: Id, _sel: Sel) -> Id {
+    let string = receiver as CFTypeRef;
+    // SAFETY: an `NSString`.
+    unsafe {
+        if corefoundation::string::is_mutable(string) {
+            return api::CFStringCreateCopy(std::ptr::null(), string) as Id;
+        }
+        // A guest's own subclass keeps its characters where only it knows.
+        if corefoundation::string::as_string(string).is_none()
+            && is_mutable_receiver(receiver)
+            && let Some(units) = subclass_units(receiver)
+        {
+            return corefoundation::string::from_utf16(&units) as Id;
+        }
+    }
     // A copy of an immutable string is the string, which is what Apple's does
     // and why `-copy` on one is free.
     objc::arc::retain(receiver)
@@ -1581,38 +1595,24 @@ fn numeric_order(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-unsafe extern "C" fn int_value(receiver: Id, _sel: Sel) -> i32 {
+unsafe extern "C" fn int_value(receiver: Id, sel: Sel) -> i32 {
     // SAFETY: an `NSString`.
-    parse_leading(&unsafe { bytes(receiver) }).map_or(0, |v| v as i32)
+    unsafe { integer_value(receiver, sel) }.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 
 unsafe extern "C" fn integer_value(receiver: Id, _sel: Sel) -> i64 {
     // SAFETY: an `NSString`.
-    parse_leading(&unsafe { bytes(receiver) }).unwrap_or(0)
+    api::scan_integer(&String::from_utf8_lossy(&unsafe { bytes(receiver) }))
 }
 
 unsafe extern "C" fn double_value(receiver: Id, _sel: Sel) -> f64 {
     // SAFETY: an `NSString`.
-    let text = unsafe { bytes(receiver) };
-    let text = String::from_utf8_lossy(&text);
-    let end = text
-        .char_indices()
-        .position(|(_, c)| !(c.is_ascii_digit() || "+-.eE".contains(c)))
-        .unwrap_or(text.len());
-    text[..end].parse().unwrap_or(0.0)
+    api::scan_double(&String::from_utf8_lossy(&unsafe { bytes(receiver) })).unwrap_or(0.0)
 }
 
-/// The leading integer, as `-intValue` reads one: skip spaces, take a sign and
-/// digits, and answer zero for anything else. Never an error - Foundation's
-/// does not have one.
-fn parse_leading(bytes: &[u8]) -> Option<i64> {
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim_start();
-    let end = text
-        .char_indices()
-        .position(|(i, c)| !(c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+'))))
-        .unwrap_or(text.len());
-    text[..end].parse().ok()
+unsafe extern "C" fn float_value(receiver: Id, sel: Sel) -> f32 {
+    // SAFETY: an `NSString`.
+    unsafe { double_value(receiver, sel) as f32 }
 }
 
 unsafe extern "C" fn last_path_component(receiver: Id, _sel: Sel) -> Id {
@@ -2048,7 +2048,7 @@ pub(crate) fn install() {
         "integerValue" => integer_value, c"q16@0:8";
         "longLongValue" => integer_value, c"q16@0:8";
         "doubleValue" => double_value, c"d16@0:8";
-        "floatValue" => double_value, c"d16@0:8";
+        "floatValue" => float_value, c"f16@0:8";
         "lastPathComponent" => last_path_component, c"@16@0:8";
         "pathComponents" => path_components, c"@16@0:8";
         "stringByDeletingLastPathComponent" => delete_last_path_component, c"@16@0:8";
@@ -2195,6 +2195,81 @@ mod tests {
         assert_eq!(compare("file 10", "File 9"), 1);
         assert_eq!(compare("Alpha", "beta"), -1);
         assert_eq!(compare("abc", "abc"), 0);
+    }
+
+    #[test]
+    fn numeric_values_read_the_leading_number() {
+        crate::bootstrap();
+        // Sent, because the registered method has to answer in a float register.
+        // SAFETY: each selector's declared prototype.
+        let (float, double, int, integer) = unsafe {
+            (
+                std::mem::transmute::<_, unsafe extern "C" fn(Id, Sel) -> f32>(objc::msg::entry()),
+                std::mem::transmute::<_, unsafe extern "C" fn(Id, Sel) -> f64>(objc::msg::entry()),
+                std::mem::transmute::<_, unsafe extern "C" fn(Id, Sel) -> i32>(objc::msg::entry()),
+                std::mem::transmute::<_, unsafe extern "C" fn(Id, Sel) -> i64>(objc::msg::entry()),
+            )
+        };
+        let sel = objc::sel::get;
+        for (text, expected) in [
+            ("0.5", 0.5),
+            ("10.15.7", 10.15),
+            (" \t3.5", 3.5),
+            ("x", 0.0),
+        ] {
+            let string = from_str(text);
+            // SAFETY: a live string.
+            unsafe {
+                assert_eq!(double(string, sel("doubleValue")), expected, "{text}");
+                assert_eq!(float(string, sel("floatValue")), expected as f32, "{text}");
+            }
+            objc::arc::release(string);
+        }
+        for (text, narrow, wide) in [
+            (" -12px", -12, -12),
+            ("3000000000", i32::MAX, 3_000_000_000),
+            ("-3000000000", i32::MIN, -3_000_000_000),
+            ("9223372036854775808", i32::MAX, i64::MAX),
+            ("-9223372036854775809", i32::MIN, i64::MIN),
+        ] {
+            let string = from_str(text);
+            // SAFETY: a live string.
+            unsafe {
+                assert_eq!(int(string, sel("intValue")), narrow, "{text}");
+                assert_eq!(integer(string, sel("integerValue")), wide, "{text}");
+                assert_eq!(integer(string, sel("longLongValue")), wide, "{text}");
+            }
+            objc::arc::release(string);
+        }
+    }
+
+    #[test]
+    fn a_copy_of_a_mutable_string_does_not_change_with_it() {
+        crate::bootstrap();
+        // SAFETY: strings this test makes, sent `-copy` and `-copyWithZone:`,
+        // whose zone is ignored.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            for selector in ["copy", "copyWithZone:"] {
+                for text in ["before", "caf\u{e9}"] {
+                    let copied =
+                        |string| send(string, objc::sel::get(selector), std::ptr::null_mut());
+                    let buffer = corefoundation::string::new_mutable();
+                    corefoundation::string::set_bytes(buffer, text.as_bytes());
+                    let saved = copied(buffer as Id);
+                    corefoundation::string::set_bytes(buffer, b"after");
+                    assert_eq!(bytes(saved), text.as_bytes());
+                    assert!(!corefoundation::string::is_mutable(saved as CFTypeRef));
+
+                    let again = copied(saved);
+                    assert_eq!(again, saved);
+                    objc::arc::release(again);
+                    objc::arc::release(saved);
+                    objc::arc::release(buffer as Id);
+                }
+            }
+        }
     }
 
     /// `-isLike:` matches case exactly, as `-isCaseSensitiveLike:` does;

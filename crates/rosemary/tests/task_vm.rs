@@ -16,6 +16,7 @@ mach_port_t mach_task_self(void);
 kern_return_t task_for_pid(mach_port_t, int, mach_port_t *);
 kern_return_t mach_vm_read(mach_port_t, mach_vm_address_t, mach_vm_address_t, vm_offset_t *, unsigned int *);
 kern_return_t mach_vm_write(mach_port_t, mach_vm_address_t, vm_offset_t, unsigned int);
+kern_return_t mach_vm_read_overwrite(mach_port_t, mach_vm_address_t, mach_vm_address_t, mach_vm_address_t, mach_vm_address_t *);
 kern_return_t mach_vm_deallocate(mach_port_t, mach_vm_address_t, mach_vm_address_t);
 kern_return_t task_suspend(mach_port_t);
 kern_return_t task_resume(mach_port_t);
@@ -48,6 +49,19 @@ static volatile char marker[16] = "child-side";
 static volatile int continued;
 static int parent;
 static const char constant[16] = "read-only";
+// More than one message to the process server can carry.
+#define BIG (20ul << 20)
+static unsigned char big[BIG];
+
+static int big_is(const unsigned char *bytes, unsigned char salt) {
+    for (unsigned long i = 0; i < BIG; i += 4093)
+        if (bytes[i] != (unsigned char)(i / 4093 + salt)) return 0;
+    return 1;
+}
+
+static void fill_big(unsigned char salt) {
+    for (unsigned long i = 0; i < BIG; i += 4093) big[i] = (unsigned char)(i / 4093 + salt);
+}
 
 static void on_continue(int signo) { (void)signo; continued = 1; }
 
@@ -82,6 +96,7 @@ int main(int argc, char **argv) {
     }
     parent = getpid();
     int ready[2];
+    fill_big(1);
     CHECK(pipe(ready) == 0);
     int child = fork();
     CHECK(child >= 0);
@@ -99,6 +114,21 @@ int main(int argc, char **argv) {
     CHECK(mach_vm_deallocate(mach_task_self(), data, count) == KERN_SUCCESS);
     CHECK(mach_vm_read(task, 16, 4, &data, &count) == KERN_INVALID_ADDRESS);
     CHECK(mach_vm_write(task, (mach_vm_address_t)constant, (vm_offset_t)"x", 2) == KERN_PROTECTION_FAILURE);
+
+    // The child's copy has the first salt still, and then this one's bytes.
+    fill_big(7);
+    CHECK(mach_vm_read(task, (mach_vm_address_t)big, BIG, &data, &count) == KERN_SUCCESS);
+    CHECK(count == BIG && big_is((const unsigned char *)data, 1));
+    CHECK(mach_vm_deallocate(mach_task_self(), data, count) == KERN_SUCCESS);
+    CHECK(mach_vm_write(task, (mach_vm_address_t)big, (vm_offset_t)big, BIG) == KERN_SUCCESS);
+    CHECK(mach_vm_read(task, (mach_vm_address_t)big, BIG, &data, &count) == KERN_SUCCESS);
+    CHECK(big_is((const unsigned char *)data, 7));
+    CHECK(mach_vm_deallocate(mach_task_self(), data, count) == KERN_SUCCESS);
+    // A wrong size is refused, and nothing is put in the caller's buffer.
+    mach_vm_address_t got = 0;
+    big[0] = 99;
+    CHECK(mach_vm_read_overwrite(task, (mach_vm_address_t)big, 1ull << 40, (mach_vm_address_t)big, &got) == KERN_INVALID_ADDRESS);
+    CHECK(got == 0 && big[0] == 99);
 
     // Suspended, it stops counting and still answers.
     CHECK(task_suspend(task) == KERN_SUCCESS);

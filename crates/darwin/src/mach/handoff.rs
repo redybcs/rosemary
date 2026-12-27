@@ -216,7 +216,7 @@ mod tests {
 
     /// Whether a port is still bound at `address`: a send there succeeds.
     fn bound(address: crate::mach::wire::Address) -> bool {
-        send(address, b"probe", &[]).is_ok()
+        send(address, b"probe", &[], -1).is_ok()
     }
 
     fn wait_unbound(address: crate::mach::wire::Address) -> bool {
@@ -233,7 +233,13 @@ mod tests {
         let address = port.address();
         let moved = port.into_parts();
         let token = Token::new().expect("token");
-        send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
+        send(
+            destination.address(),
+            b"right",
+            &[moved.fd, token.far()],
+            -1,
+        )
+        .expect("send");
         hold(token, vec![moved]);
 
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -257,7 +263,13 @@ mod tests {
         let address = port.address();
         let moved = port.into_parts();
         let token = Token::new().expect("token");
-        send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
+        send(
+            destination.address(),
+            b"right",
+            &[moved.fd, token.far()],
+            -1,
+        )
+        .expect("send");
         hold(token, vec![moved]);
 
         drop(destination);
@@ -272,7 +284,7 @@ mod tests {
     fn run_the_collector() {
         let carrier = Receiver::bind().expect("bind");
         let passenger = Receiver::bind().expect("bind");
-        send(carrier.address(), b"x", &[passenger.fd()]).expect("send");
+        send(carrier.address(), b"x", &[passenger.fd()], -1).expect("send");
         drop(passenger);
         drop(carrier);
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -285,7 +297,13 @@ mod tests {
         let address = port.address();
         let moved = port.into_parts();
         let token = Token::new().expect("token");
-        send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
+        send(
+            destination.address(),
+            b"right",
+            &[moved.fd, token.far()],
+            -1,
+        )
+        .expect("send");
         match NEEDED {
             true => hold(token, vec![moved]),
             false => moved.close(),
@@ -300,7 +318,7 @@ mod tests {
         drop(message);
         // SAFETY: the descriptor just taken, for the socket bound to `address`.
         let adopted = unsafe { Receiver::adopt(fd, -1, Vec::new(), true, address) };
-        send(address, b"after", &[]).expect("send");
+        send(address, b"after", &[], -1).expect("send");
         let arrived = adopted.receive(1000).expect("receive").expect("a message");
         assert_eq!(arrived.bytes, b"after");
     }

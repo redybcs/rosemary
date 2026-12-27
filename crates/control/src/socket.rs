@@ -330,13 +330,10 @@ struct Client {
     buffer: Buffer,
 }
 
-/// The overlay text next drawn with its centre in `area`.
-fn overlay_text([x, y, width, height]: [f32; 4]) -> Result<String, String> {
-    let (sender, reader) = mpsc::channel();
-    overlay::read(sender);
-    let text = reader
-        .recv_timeout(OVERLAY_TIMEOUT)
-        .map_err(|_| "timeout: the program is drawing no overlay text")?;
+/// The overlay text next drawn with its centre in `area`, for `client`.
+fn overlay_text(client: u64, [x, y, width, height]: [f32; 4]) -> Result<String, String> {
+    let text = overlay::read(client, OVERLAY_TIMEOUT)
+        .ok_or("timeout: the program is drawing no overlay text")?;
     let glyphs: Vec<String> = text
         .glyphs
         .iter()
@@ -437,7 +434,7 @@ impl Client {
                 overlay::hide(self.id, hidden);
                 Ok("ok".to_owned().into())
             }
-            Request::Overlay(area) => overlay_text(area).map(Reply::from),
+            Request::Overlay(area) => overlay_text(self.id, area).map(Reply::from),
             Request::Camera => camera().map(Reply::from),
             Request::Frame { after, timeout_ms } => self.frame(after, timeout_ms),
             Request::Input(inputs) => self.input(inputs).map(Reply::from),

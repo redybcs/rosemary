@@ -82,7 +82,7 @@ pub(super) fn configure(bridge: &Bridge, id: usize) {
     // SAFETY: as above.
     let agent = custom.unwrap_or_else(|| unsafe { user_agent(configuration) });
     let header = header_user_agent(&agent);
-    let mut scripts = Vec::new();
+    let mut scripts = vec![configuration::frame_marker()];
     if header != agent {
         scripts.push(configuration::user_agent_override(&agent));
     }
@@ -250,9 +250,9 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
                 allow(bridge, decision, true);
                 return;
             }
-            let action = remote_action(
+            let action = navigation_action(
+                id,
                 text(message, "url"),
-                &url_of(id),
                 message["type"].as_i64().unwrap_or(-1),
                 message["newWindow"].as_bool().unwrap_or_default(),
             );
@@ -264,6 +264,8 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
         }
         "response" => {
             const SELECTOR: &str = "webView:decidePolicyForNavigationResponse:decisionHandler:";
+            let main = message["main"].as_bool().unwrap_or_default();
+            with_view(id, |v| v.document.respond(text(message, "url"), main));
             let Some(decision) = decision else { return };
             if !engine::responds(view.navigation, SELECTOR) {
                 allow(bridge, decision, true);
@@ -277,7 +279,7 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
             let object = autoreleased(
                 response_class(),
                 NavigationResponse {
-                    main: message["main"].as_bool().unwrap_or_default(),
+                    main,
                     objects: Owned::new(&[response]),
                 },
             );
@@ -287,7 +289,12 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
                     view.object => Id, object => Id, remote_handler(decision) => Id; ())
             };
         }
-        "load" => load_event(&view, id, message["stage"].as_i64().unwrap_or(-1) as c_int),
+        "load" => load_event(
+            &view,
+            id,
+            message["stage"].as_i64().unwrap_or(-1) as c_int,
+            &url_of(id),
+        ),
         "failed" => report_load_failure(
             &view,
             id,
@@ -298,7 +305,7 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
         ),
         "terminated" => content_process_terminated(&view),
         "new-window" => {
-            let action = remote_action(text(message, "url"), &url_of(id), -1, true);
+            let action = navigation_action(id, text(message, "url"), -1, true);
             ask_for_new_window(&view, action);
         }
         "message" => {
@@ -309,12 +316,8 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
             let Some(handler) = (unsafe { configuration::handler_named(controller, name) }) else {
                 return;
             };
-            let object = message_object(
-                view.object,
-                &url_of(id),
-                name,
-                object_from(&message["body"]),
-            );
+            let (address, body) = sender(&message["body"]);
+            let object = message_object(view.object, address, name, object_from(body));
             // SAFETY: a handler answers the `WKScriptMessageHandler` method.
             unsafe {
                 send!(handler, "userContentController:didReceiveScriptMessage:",
@@ -328,24 +331,12 @@ pub(crate) fn handle(bridge: &Bridge, message: &Value) {
     }
 }
 
-fn remote_action(url: &str, page: &str, kind: i64, new_window: bool) -> Id {
-    let url = guest_url(url);
-    let source_url = match page.is_empty() || page == "about:blank" {
-        true => url.clone(),
-        false => guest_url(page),
-    };
-    let request = foundation::urlsession::request_for(&url);
-    let mut objects = vec![request, frame_info(&source_url, true)];
-    if !new_window {
-        objects.push(frame_info(&url, true));
+/// The main frame's address, if a message came from there, and what was posted.
+fn sender(body: &Value) -> (Option<&str>, &Value) {
+    match body["key"] == configuration::marker_key() {
+        true => (Some(text(body, "url")), &body["body"]),
+        false => (None, body),
     }
-    autoreleased(
-        action_class(),
-        NavigationAction {
-            navigation_type: navigation_type(kind),
-            objects: Owned::new(&objects),
-        },
-    )
 }
 
 /// The person closed the page's window, which on a Mac they could only do
@@ -395,6 +386,25 @@ pub(crate) fn tick(bridge: &Bridge) {
         if shown != was_shown {
             with_page(id, |p| p.shown = shown);
             bridge.send(json!({ "op": "visible", "view": id, "visible": shown }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_without_the_marker_names_no_sender() {
+        let marked = json!({
+            "key": configuration::marker_key(), "url": "https://page.example/", "body": 7
+        });
+        assert_eq!(sender(&marked), (Some("https://page.example/"), &json!(7)));
+        for body in [
+            json!(7),
+            json!({ "key": "guess", "url": "https://page.example/" }),
+        ] {
+            assert_eq!(sender(&body), (None, &body));
         }
     }
 }

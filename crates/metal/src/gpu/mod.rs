@@ -96,6 +96,8 @@ struct DeviceCapabilities {
     dynamic_raster: bool,
     /// `VK_KHR_present_id`'s feature, which Reflex's markers are keyed by.
     present_id: bool,
+    /// Vulkan 1.2's `bufferDeviceAddress`, which DLSS needs.
+    buffer_device_address: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -220,6 +222,10 @@ pub struct Gpu {
     pub(crate) timeline_semaphores: bool,
     /// Reflex pacing, when `ROSEMARY_REFLEX` asks for it and the device has it.
     pub(crate) latency: Option<crate::latency::Latency>,
+    /// What a frame drawn again changed could not be put back, once.
+    restore_failed: AtomicBool,
+    /// Whether `ROSEMARY_DLSS` asks for DLSS and the device has what it needs.
+    pub(crate) dlss: bool,
     /// Command pools, descriptor pools and upload chunks whose submission has
     /// retired, kept for the next command buffer. A game commits several
     /// command buffers a frame, and creating and destroying each one's pool,
@@ -282,8 +288,6 @@ pub struct Gpu {
     host_import: Option<host::HostImport>,
     /// Bytes of host pages imported, for `ROSEMARY_METAL_STATS`.
     host_imported: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    pub(crate) refuse_host_import: bool,
 }
 
 /// What importing a dma-buf as an image takes.
@@ -408,8 +412,8 @@ pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(f
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
 
-/// Makes the next device refuse every host memory import, as a driver which
-/// lists `VK_EXT_external_memory_host` but cannot pin user memory does.
+/// Makes devices refuse every host memory import, as a driver which lists
+/// `VK_EXT_external_memory_host` but cannot pin user memory, or no more, does.
 #[cfg(test)]
 pub(crate) static TEST_REFUSE_HOST_IMPORT: AtomicBool = AtomicBool::new(false);
 
@@ -450,6 +454,7 @@ fn create_device(
         sampler_mirror_clamp_to_edge: capabilities.sampler_mirror_clamp_to_edge.into(),
         host_query_reset: capabilities.host_query_reset.into(),
         timeline_semaphore: capabilities.timeline_semaphores.into(),
+        buffer_device_address: capabilities.buffer_device_address.into(),
         ..Default::default()
     };
     let mut v13 = vk::PhysicalDeviceVulkan13Features {
@@ -782,6 +787,13 @@ impl Gpu {
         let host_query_reset = v12.is_some_and(|v12| v12.host_query_reset == vk::TRUE);
         // `MTLEvent`s are timeline semaphores, which Vulkan 1.2 requires.
         let timeline_semaphores = v12.is_some_and(|v12| v12.timeline_semaphore == vk::TRUE);
+        let dlss = crate::dlss::requested()
+            && pushes
+            && v12.is_some_and(|v12| v12.buffer_device_address == vk::TRUE)
+            && crate::dlss::EXTENSIONS.iter().all(|name| has(name));
+        if dlss {
+            enabled.extend(crate::dlss::EXTENSIONS.map(|name| name.as_ptr()));
+        }
         let (mirror_clamp_feature, mirror_clamp_extension) = mirror_clamp_support(
             mirror_clamp_feature,
             has(ash::khr::sampler_mirror_clamp_to_edge::NAME),
@@ -990,6 +1002,7 @@ impl Gpu {
                 dynamic_rendering,
                 dynamic_raster,
                 present_id: reflex.is_some(),
+                buffer_device_address: dlss,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -1109,6 +1122,8 @@ impl Gpu {
             host_query_reset,
             timeline_semaphores,
             latency,
+            restore_failed: AtomicBool::new(false),
+            dlss,
             contexts: Mutex::new(Vec::new()),
             secondaries: Mutex::new(Vec::new()),
             context_budget: ContextBudget::new(),
@@ -1131,8 +1146,6 @@ impl Gpu {
             dmabuf,
             host_import,
             host_imported: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            refuse_host_import: TEST_REFUSE_HOST_IMPORT.load(std::sync::atomic::Ordering::Acquire),
             calibration,
         };
         gpu.check_host_import();

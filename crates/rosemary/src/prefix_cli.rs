@@ -16,10 +16,11 @@ use prefix::verify::{self, Difference, Problem, Scope};
 const USAGE: &str = "\
 usage: rosemary prefix create [PREFIX] [--arch ARCH] [--spec FILE] [--bundle FILE]
                               [--system-files repair|warn|immutable] [--no-base]
+                              [--allow-downgrade]
        rosemary prefix info [PREFIX]
        rosemary prefix verify [PREFIX]
        rosemary prefix repair [PREFIX] [--dry-run]
-       rosemary prefix reset-system [PREFIX] [--dry-run]
+       rosemary prefix reset-system [PREFIX] [--dry-run] [--allow-downgrade]
        rosemary prefix update [PREFIX] [--allow-downgrade]
        rosemary prefix cache list|gc";
 
@@ -184,6 +185,7 @@ pub fn settle_prefix() {
                 &Chosen::pinned(prefix::pinned::host_arch()),
                 None,
                 true,
+                false,
             ) {
                 eprintln!("rosemary: the prefix has no Darwin base: {e}");
             }
@@ -194,7 +196,7 @@ pub fn settle_prefix() {
             }
             let prefix = Prefix::at(&directory);
             if named.is_none() {
-                offer_update(&prefix);
+                offer_update(&prefix, ask_update);
             }
             check_at_startup(&prefix);
         }
@@ -215,9 +217,14 @@ pub fn settle_prefix() {
 
 const UPDATE_TIP: &str = "Tip: You can update manually with `rosemary prefix update`. You are responsible for future MiniDarwin updates.";
 
-fn offer_update(prefix: &Prefix) {
-    let state_path = prefix::layout::state_path(prefix.directory());
-    let Ok(mut state) = State::read(&state_path) else {
+/// Offer the base this build pins, if it is newer. `ask` is told what the
+/// prefix has and what it could have, and answers whether to update and
+/// whether to stop asking.
+fn offer_update(
+    prefix: &Prefix,
+    ask: impl FnOnce(&str, &prefix::format::Spec) -> Option<(bool, bool)>,
+) {
+    let Ok(state) = State::read(&prefix::layout::state_path(prefix.directory())) else {
         return;
     };
     let Some(base) = &state.base else { return };
@@ -227,6 +234,10 @@ fn offer_update(prefix: &Prefix) {
     if !update_needed(&state, chosen.spec.manifest.sha256.as_deref()) {
         return;
     }
+    // `check_at_startup` says what a prefix which cannot be read needs.
+    let Ok(Provisioned { policy, .. }) = provision::load(prefix) else {
+        return;
+    };
     let from = base.tag.clone().unwrap_or_else(|| {
         format!(
             "release {}",
@@ -234,15 +245,11 @@ fn offer_update(prefix: &Prefix) {
         )
     });
     let to = chosen.spec.describe();
-    let choice = match setup() {
-        Setup::Download => Some((true, false)),
-        Setup::Fail => None,
-        Setup::Ask => ask_update(&from, &chosen.spec),
+    let Some((update, skip)) = ask(&from, &chosen.spec) else {
+        return;
     };
-    let Some((update, skip)) = choice else { return };
     if skip {
-        state.skip_update_prompts = true;
-        if let Err(e) = state.write(&state_path) {
+        if let Err(e) = skip_updates(prefix) {
             eprintln!("rosemary: prefix: could not save update preference: {e}");
         }
         eprintln!("rosemary: {UPDATE_TIP}");
@@ -262,7 +269,7 @@ fn offer_update(prefix: &Prefix) {
             &chosen,
             &obtained,
             &Options {
-                policy: provision::load(prefix).map_err(|e| e.to_string())?.policy,
+                policy,
                 allow_downgrade: false,
             },
         )
@@ -280,6 +287,16 @@ fn offer_update(prefix: &Prefix) {
     }
 }
 
+/// Record that the user wants no more update questions. The state is read
+/// again: another process may have updated the prefix while this one asked.
+fn skip_updates(prefix: &Prefix) -> Result<(), prefix::format::Invalid> {
+    let _lock = prefix::repair::lock(prefix)?;
+    let state_path = prefix::layout::state_path(prefix.directory());
+    let mut state = State::read(&state_path)?;
+    state.skip_update_prompts = true;
+    Ok(state.write(&state_path)?)
+}
+
 fn update_needed(state: &State, pinned_manifest: Option<&str>) -> bool {
     let Some(base) = &state.base else {
         return false;
@@ -290,6 +307,11 @@ fn update_needed(state: &State, pinned_manifest: Option<&str>) -> bool {
 }
 
 fn ask_update(from: &str, spec: &prefix::format::Spec) -> Option<(bool, bool)> {
+    match setup() {
+        Setup::Download => return Some((true, false)),
+        Setup::Fail => return None,
+        Setup::Ask => {}
+    }
     let size = download_size(spec.artifact.size);
     let source = spec.artifact.sources.first().map(String::as_str);
     let summary = format!(
@@ -348,8 +370,17 @@ fn ask_update(from: &str, spec: &prefix::format::Spec) -> Option<(bool, bool)> {
 /// The cheap check a start makes: nothing, unless a guest was seen writing a
 /// system file, and then only those files.
 fn check_at_startup(prefix: &Prefix) {
-    let Ok(provisioned) = provision::load(prefix) else {
-        return;
+    let provisioned = match provision::load(prefix) {
+        Ok(provisioned) => provisioned,
+        Err(e) => {
+            // Having no base is a choice; one which cannot be read is damage.
+            if State::read(&prefix::layout::state_path(prefix.directory()))
+                .is_ok_and(|state| state.base.is_some())
+            {
+                eprintln!("rosemary: prefix: the system files are not protected: {e}");
+            }
+            return;
+        }
     };
     if provisioned.spec.policy == Policy::Insecure {
         eprintln!(
@@ -371,7 +402,7 @@ fn check_at_startup(prefix: &Prefix) {
         }
     };
     if problems.is_empty() {
-        let _ = system::clear_dirty(prefix);
+        let _ = provision::clear_dirty(prefix, &provisioned);
         return;
     }
     if provisioned.policy == SystemFiles::Warn {
@@ -397,7 +428,7 @@ fn check_at_startup(prefix: &Prefix) {
     ) {
         Ok(outcome) => {
             eprintln!(
-                "rosemary: prefix: restored {} system file(s) a guest had changed",
+                "rosemary: prefix: restored {} system file(s) that differed from the base",
                 outcome.restored.len()
             );
             for (path, to) in &outcome.displaced {
@@ -406,7 +437,7 @@ fn check_at_startup(prefix: &Prefix) {
                     to.display()
                 );
             }
-            let _ = system::clear_dirty(prefix);
+            let _ = provision::clear_dirty(prefix, &provisioned);
         }
         Err(e) => eprintln!(
             "rosemary: prefix: {} system file(s) differ from the base, and could not be \
@@ -476,13 +507,14 @@ pub fn ensure_cxx_runtime(engine: rosemary::exec::Engine) -> Result<(), String> 
     cxxlib::locate(flavor).map(|_| ())
 }
 
-/// Obtain and install a base; the one path `create`, `update` and a first run
-/// share.
+/// Obtain and install a base; the one path `create`, `reset-system` and a first
+/// run share.
 fn provision_base(
     directory: &Path,
     chosen: &Result<Chosen, prefix::format::Invalid>,
     policy: Option<SystemFiles>,
     gui: bool,
+    allow_downgrade: bool,
 ) -> Result<provision::Installed, String> {
     let chosen = chosen.as_ref().map_err(|e| e.to_string())?;
     let cache = Cache::from_env().ok_or("no $HOME, so there is nowhere to cache a base")?;
@@ -511,7 +543,7 @@ fn provision_base(
         &obtained,
         &Options {
             policy,
-            allow_downgrade: false,
+            allow_downgrade,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -633,6 +665,8 @@ fn create(prefix: &Prefix, flags: &Flags) -> Result<ExitCode, String> {
     if let Some(existing) = &existing
         && !asked_for_base
         && flags.policy.is_none_or(|p| p == existing.policy)
+        // No guest writes these, so one listed is an install cut short.
+        && (existing.policy != SystemFiles::Immutable || system::dirty(prefix).is_empty())
     {
         println!("base:    {}", existing.spec.describe());
         return Ok(ExitCode::SUCCESS);
@@ -663,7 +697,13 @@ fn create(prefix: &Prefix, flags: &Flags) -> Result<ExitCode, String> {
             println!("spec:    ignoring '{key}' (not part of the minidarwin format)");
         }
     }
-    let installed = provision_base(directory, &chosen, flags.policy, false)?;
+    let installed = provision_base(
+        directory,
+        &chosen,
+        flags.policy,
+        false,
+        flags.allow_downgrade,
+    )?;
     for (path, to) in &installed.outcome.displaced {
         println!("moved aside: {path} -> {}", to.display());
     }
@@ -780,7 +820,7 @@ fn check(prefix: &Prefix) -> Result<ExitCode, String> {
     println!("  unexpected: not checked (a prefix holds the user's own files)");
     println!("user state: not checked");
     if problems.is_empty() {
-        let _ = system::clear_dirty(prefix);
+        let _ = provision::clear_dirty(prefix, &provisioned);
         println!("OK");
         Ok(ExitCode::SUCCESS)
     } else {
@@ -816,7 +856,7 @@ fn repair(prefix: &Prefix, flags: &Flags, reset: bool) -> Result<ExitCode, Strin
             "nothing to repair: {} entries match the base",
             expected.entries.len()
         );
-        let _ = system::clear_dirty(prefix);
+        let _ = provision::clear_dirty(prefix, &provisioned);
         return Ok(ExitCode::SUCCESS);
     }
     for p in &problems {
@@ -845,7 +885,7 @@ fn repair(prefix: &Prefix, flags: &Flags, reset: bool) -> Result<ExitCode, Strin
             provision::describe(&after)
         ));
     }
-    let _ = system::clear_dirty(prefix);
+    let _ = provision::clear_dirty(prefix, &provisioned);
     println!(
         "repaired: {} restored by {}, {} moved aside; {} entries match the base",
         outcome.restored.len(),
@@ -866,25 +906,23 @@ fn reset_from_scratch(prefix: &Prefix, flags: &Flags, why: &str) -> Result<ExitC
     if flags.dry_run {
         return Ok(ExitCode::SUCCESS);
     }
+    // An interrupted install leaves either base's spec here, and both are whole.
+    let written = Chosen::written(prefix);
+    let policy = written
+        .as_ref()
+        .ok()
+        .and_then(|written| SystemFiles::of(&written.spec).ok());
     let chosen = match base.trust {
         Trust::Pinned => Chosen::pinned(&base.arch),
-        Trust::User => Chosen::user(&prefix.control().join("spec.yaml")),
+        Trust::User => written,
     };
-    if let Ok(chosen) = &chosen
-        && chosen
-            .spec
-            .manifest
-            .sha256
-            .as_deref()
-            .is_some_and(|sha| sha != base.manifest_sha256)
-    {
-        return Err(
-            "the spec that installed this base is no longer available; `rosemary prefix update` \
-             installs the one this build pins"
-                .into(),
-        );
-    }
-    provision_base(prefix.directory(), &chosen, None, false)?;
+    provision_base(
+        prefix.directory(),
+        &chosen,
+        policy,
+        false,
+        flags.allow_downgrade,
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1004,7 +1042,251 @@ fn cache_command(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prefix::format::manifest::{Entry, Kind, Manifest};
+    use prefix::format::sha256_hex;
     use prefix::state::Base;
+
+    fn scratch(name: &str) -> PathBuf {
+        let at = std::env::temp_dir().join(format!("rosemary-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        at
+    }
+
+    /// The commands' own cache, private to this process and never downloaded to.
+    fn offline_cache() -> Cache {
+        static CACHE: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+            let at = scratch("cache");
+            // SAFETY: the tests which read these come here first, and every
+            // access is through `std::env`, which takes a lock.
+            unsafe {
+                std::env::set_var("ROSEMARY_ROOTFS_CACHE", &at);
+                std::env::set_var("ROSEMARY_PREFIX_SETUP", "fail");
+            }
+            at
+        });
+        Cache::at(CACHE.as_path())
+    }
+
+    /// A user's spec for a cached base holding one file, `/usr/NAME`.
+    fn cached_base(cache: &Cache, at: &Path, name: &str) -> Chosen {
+        use std::os::unix::fs::PermissionsExt;
+        let entry = |path: String, kind| Entry { path, kind };
+        let directory = Kind::Directory {
+            mode: 0o755,
+            digest: String::new(),
+        };
+        let file = Kind::File {
+            mode: 0o644,
+            size: name.len() as u64,
+            sha256: sha256_hex(name.as_bytes()),
+        };
+        let identity = [("arch", "x86_64"), ("project", "minidarwin")]
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+        let manifest = Manifest::new(
+            identity.into(),
+            None,
+            vec![
+                entry("/usr".into(), directory),
+                entry(format!("/usr/{name}"), file),
+            ],
+        );
+        let usr = cache.tree(&manifest.tree).join("usr");
+        std::fs::create_dir_all(&usr).unwrap();
+        std::fs::set_permissions(&usr, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(usr.join(name), name).unwrap();
+        std::fs::set_permissions(usr.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let raw = manifest.render();
+        let sha = sha256_hex(raw.as_bytes());
+        std::fs::create_dir_all(cache.manifest(&sha).parent().unwrap()).unwrap();
+        std::fs::write(cache.manifest(&sha), &raw).unwrap();
+        let spec = at.join(format!("{name}.spec.yaml"));
+        std::fs::write(
+            &spec,
+            format!(
+                "format: 1\nidentity:\n  arch: \"x86_64\"\n  project: \"minidarwin\"\n\
+                 artifact:\n  format: \"tar+gzip\"\n  size: 1\n  sha256: \"{sha}\"\n\
+                 \x20 sources:\n    - \"file:///nowhere\"\n\
+                 manifest:\n  size: {}\n  sha256: \"{sha}\"\n  tree: \"{}\"\n\
+                 \x20 sources:\n    - \"file:///nowhere\"\n",
+                raw.len(),
+                manifest.tree,
+            ),
+        )
+        .unwrap();
+        Chosen::user(&spec).unwrap()
+    }
+
+    #[test]
+    fn reset_system_repairs_an_install_interrupted_at_any_write() {
+        let cache = offline_cache();
+        let at = scratch("interrupted");
+        let bases = ["old", "new"].map(|name| cached_base(&cache, &at, name));
+        let writes = ["manifest.new", "spec.new", "state.new"];
+        let policies = [SystemFiles::Warn, SystemFiles::Immutable];
+        for (policy, write) in policies.iter().flat_map(|p| writes.map(|w| (*p, w))) {
+            let prefix = Prefix::at(at.join(policy.name()).join(write));
+            prefix::layout::create(prefix.directory()).unwrap();
+            let install = |chosen: &Chosen| {
+                let obtained = provision::obtain(&cache, chosen, &mut asker(false), &mut |_| {})
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let options = Options {
+                    policy,
+                    allow_downgrade: false,
+                };
+                provision::install(&prefix, &cache, chosen, &obtained, &options).map(|_| ())
+            };
+            install(&bases[0]).unwrap();
+            // A directory where the file is staged stops the install there.
+            let block = prefix.control().join(write);
+            std::fs::create_dir(&block).unwrap();
+            assert!(install(&bases[1]).is_err(), "{write}");
+            std::fs::remove_dir(&block).unwrap();
+
+            let reset = repair(&prefix, &Flags::default(), true);
+            assert!(reset.is_ok(), "{write}: {reset:?}");
+            let provisioned = provision::load(&prefix).unwrap();
+            assert_eq!(provisioned.policy, policy);
+            let expected = prefix::layout::expected_manifest(&provisioned.manifest);
+            assert_eq!(
+                verify::compare(&prefix.drive(), &expected, true, &Scope::All).unwrap(),
+                [],
+                "{write}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// Install `chosen` into `prefix`, as another process would.
+    fn install(prefix: &Prefix, cache: &Cache, chosen: &Chosen) {
+        let obtained = provision::obtain(cache, chosen, &mut asker(false), &mut |_| {}).unwrap();
+        let options = Options {
+            policy: SystemFiles::Repair,
+            allow_downgrade: false,
+        };
+        provision::install(prefix, cache, chosen, &obtained, &options).unwrap();
+    }
+
+    #[test]
+    fn declining_updates_for_good_keeps_an_update_made_while_asking() {
+        let cache = offline_cache();
+        let at = scratch("skip-updates");
+        let [old, new] = ["skip-old", "skip-new"].map(|name| {
+            let mut chosen = cached_base(&cache, &at, name);
+            chosen.trust = Trust::Pinned;
+            chosen
+        });
+        let prefix = Prefix::at(at.join("prefix"));
+        prefix::layout::create(prefix.directory()).unwrap();
+        install(&prefix, &cache, &old);
+
+        let mut asked = false;
+        offer_update(&prefix, |_, _| {
+            asked = true;
+            install(&prefix, &cache, &new);
+            Some((false, true))
+        });
+        assert!(asked);
+        let provisioned = provision::load(&prefix).expect("the state names the new manifest");
+        assert_eq!(
+            Some(provisioned.base.manifest_sha256),
+            new.spec.manifest.sha256
+        );
+        assert!(provisioned.state.skip_update_prompts);
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn a_repair_overtaken_by_an_update_leaves_the_new_base_alone() {
+        let cache = offline_cache();
+        let at = scratch("overtaken");
+        let [old, new] = ["race-old", "race-new"].map(|name| cached_base(&cache, &at, name));
+        let prefix = Prefix::at(at.join("prefix"));
+        prefix::layout::create(prefix.directory()).unwrap();
+        install(&prefix, &cache, &old);
+        let file = prefix.drive().join("usr/race-old");
+        std::fs::remove_file(&file).unwrap();
+        let provisioned = provision::load(&prefix).unwrap();
+        let expected = prefix::layout::expected_manifest(&provisioned.manifest);
+        let problems = verify::compare(&prefix.drive(), &expected, true, &Scope::All).unwrap();
+        assert!(!problems.is_empty());
+
+        install(&prefix, &cache, &new);
+        system::mark(&system::dirty_path(&prefix), "/usr/race-new").unwrap();
+        let repaired = provision::repair(
+            &prefix,
+            &cache,
+            &provisioned,
+            &problems,
+            &mut asker(false),
+            &mut |_| {},
+        );
+        assert!(repaired.is_err());
+        assert!(!file.exists(), "an old file was put into the new base");
+        assert!(provision::clear_dirty(&prefix, &provisioned).is_err());
+        assert!(!system::dirty(&prefix).is_empty());
+
+        // The new base's own check takes the lock, and lets it go again.
+        check_at_startup(&prefix);
+        assert!(system::dirty(&prefix).is_empty());
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn create_finishes_a_first_immutable_install_which_was_cut_short() {
+        let cache = offline_cache();
+        let at = scratch("first-immutable");
+        let chosen = cached_base(&cache, &at, "first");
+        let prefix = Prefix::at(at.join("prefix"));
+        prefix::layout::create(prefix.directory()).unwrap();
+        let obtained = provision::obtain(&cache, &chosen, &mut asker(false), &mut |_| {}).unwrap();
+        let options = Options {
+            policy: SystemFiles::Immutable,
+            allow_downgrade: false,
+        };
+        // Something in the file's place, and nowhere to move it to.
+        std::fs::create_dir(prefix.drive().join("usr/first")).unwrap();
+        let block = prefix.control().join("displaced");
+        std::fs::write(&block, b"").unwrap();
+        assert!(provision::install(&prefix, &cache, &chosen, &obtained, &options).is_err());
+        std::fs::remove_file(&block).unwrap();
+
+        let _ = create(&prefix, &Flags::default()).unwrap();
+        assert_eq!(
+            std::fs::read(prefix.drive().join("usr/first")).unwrap(),
+            b"first"
+        );
+        assert!(system::dirty(&prefix).is_empty());
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn reset_system_goes_to_the_pinned_release_when_the_old_one_is_gone() {
+        offline_cache();
+        let at = scratch("reset-pinned");
+        let prefix = Prefix::at(&at);
+        prefix::layout::create(&at).unwrap();
+        let state = State {
+            base: Some(Base {
+                project: "minidarwin".into(),
+                arch: "x86_64".into(),
+                sequence: Some(1),
+                tag: None,
+                tree: "tree".into(),
+                manifest_sha256: "older".into(),
+                artifact_sha256: None,
+                trust: Trust::Pinned,
+                policy: Policy::Strict,
+                materialised: vec![],
+            }),
+            ..State::default()
+        };
+        state.write(&prefix::layout::state_path(&at)).unwrap();
+        let error = repair(&prefix, &Flags::default(), true).unwrap_err();
+        // As far as this gets offline: it wanted the release, not a refusal.
+        assert!(error.contains("not cached"), "{error}");
+        let _ = std::fs::remove_dir_all(&at);
+    }
 
     #[test]
     fn prompts_only_for_outdated_pinned_bases_with_updates_enabled() {

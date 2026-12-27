@@ -13,6 +13,7 @@ corefoundation.workspace = true
 foundation.workspace = true
 chrome.workspace = true
 prefix.workspace = true
+server.workspace = true
 owned_ttf_parser.workspace = true
 
 [lints]

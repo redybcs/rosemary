@@ -680,7 +680,23 @@ fn moved_main_stack(thread: u64) -> Option<core::ops::Range<u64>> {
 /// # Safety
 ///
 /// As [`get_stackaddr_np`].
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "openbsd")]
+unsafe fn stack_of(thread: u64) -> Option<(u64, usize)> {
+    unsafe extern "C" {
+        fn pthread_stackseg_np(thread: libc::pthread_t, stack: *mut libc::stack_t) -> libc::c_int;
+    }
+    // SAFETY: all-zero is a valid `stack_t` to be written over.
+    let mut stack: libc::stack_t = unsafe { core::mem::zeroed() };
+    // SAFETY: a handle this process issued and a live local.
+    if unsafe { pthread_stackseg_np(thread_of(thread), &mut stack) } != 0 {
+        return None;
+    }
+    // OpenBSD names the top of the stack, not its lowest address.
+    let low = stack.ss_sp as usize - stack.ss_size;
+    Some((low as u64, stack.ss_size))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "openbsd")))]
 unsafe fn stack_of(thread: u64) -> Option<(u64, usize)> {
     // SAFETY: zeroed is not a valid `pthread_attr_t` to *read*, but it is what
     // `pthread_getattr_np` is given to fill in, and it is only read on success.
@@ -741,9 +757,7 @@ pub unsafe extern "C" fn setname_np(name: u64) -> i32 {
         let n = bytes.len().min(buf.len() - 1);
         buf[..n].copy_from_slice(&bytes[..n]);
         // SAFETY: `buf` is NUL-terminated by construction and outlives the call.
-        err::from_host(unsafe {
-            libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr() as *const libc::c_char)
-        })
+        err::from_host(unsafe { host_setname(buf.as_ptr() as *const libc::c_char) })
     }
 }
 
@@ -753,12 +767,43 @@ pub unsafe extern "C" fn getname_np(thread: u64, name: u64, len: u64) -> i32 {
         return err::EINVAL;
     }
     err::from_host(unsafe {
-        libc::pthread_getname_np(
+        host_getname(
             thread_of(thread),
             name as usize as *mut libc::c_char,
             len as usize,
         )
     })
+}
+
+/// Name the calling thread.
+#[cfg(not(any(target_os = "macos", target_os = "openbsd")))]
+unsafe fn host_setname(name: *const libc::c_char) -> i32 {
+    // SAFETY: the caller's NUL-terminated name.
+    unsafe { libc::pthread_setname_np(libc::pthread_self(), name) }
+}
+
+#[cfg(not(target_os = "openbsd"))]
+use libc::pthread_getname_np as host_getname;
+
+// OpenBSD's own spellings, which cannot fail.
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" {
+    fn pthread_set_name_np(thread: libc::pthread_t, name: *const libc::c_char);
+    fn pthread_get_name_np(thread: libc::pthread_t, name: *mut libc::c_char, len: usize);
+}
+
+#[cfg(target_os = "openbsd")]
+unsafe fn host_setname(name: *const libc::c_char) -> i32 {
+    // SAFETY: the caller's NUL-terminated name.
+    unsafe { pthread_set_name_np(libc::pthread_self(), name) };
+    0
+}
+
+#[cfg(target_os = "openbsd")]
+unsafe fn host_getname(thread: libc::pthread_t, name: *mut libc::c_char, len: usize) -> i32 {
+    // SAFETY: the caller's thread and `len` writable bytes.
+    unsafe { pthread_get_name_np(thread, name, len) };
+    0
 }
 
 /// `void pthread_jit_write_protect_np(int enabled)`
@@ -887,19 +932,59 @@ pub(crate) const BACKGROUND_NICE: i32 = 10;
 static PIN_PERFORMANCE_CORES: bool =
     std::env::var_os("ROSEMARY_PIN_PERFORMANCE_CORES").is_some_and(|value| value != "0");
 
+/// Give the calling thread, which has just started, the class it was created with.
+///
+/// One created without a class gets the process's base priority: Linux would leave it
+/// at its creator's, and Darwin does not.
 pub fn apply_start_qos(class: u32, relative: i32) {
     if class != QOS_CLASS_UNSPECIFIED || relative != 0 {
         unsafe { set_qos_class_self_np(class, relative) };
+    } else {
+        #[cfg(target_os = "linux")]
+        set_nice(unsafe { main_np() } != 0, PRIO_MIN, 0);
+    }
+}
+
+/// Undo a class the last work of a pool's thread gave it.
+pub(crate) fn reset_qos() {
+    if thread_ids::current_qos() != 0 {
+        unsafe { set_qos_class_self_np(QOS_CLASS_UNSPECIFIED, 0) };
+    }
+}
+
+/// The highest priority there is, so no floor at all.
+#[cfg(target_os = "linux")]
+const PRIO_MIN: i32 = -20;
+
+/// Run the calling thread `below` nice values under the process's base priority, or
+/// under `floor` if that is lower still.
+///
+/// The base is whatever the main thread runs at now, since `nice` and gamemode move
+/// every thread of the process, or what it ran at before the guest lowered it.
+#[cfg(target_os = "linux")]
+fn set_nice(main: bool, floor: i32, below: i32) {
+    static BEFORE_LOWERING: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+    // Held throughout, so that no thread takes a lowered main thread for the base.
+    let mut before = BEFORE_LOWERING.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: reads the niceness of the main thread, whose id is the process's.
+    let base = before
+        .unwrap_or_else(|| unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::getpid() as u32) });
+    let nice = base.max(floor) + below;
+    // SAFETY: names the calling thread alone. A refusal, as raising a thread needs
+    // `RLIMIT_NICE`, is a scheduling hint not taken, not the guest's error to see.
+    let set = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } == 0;
+    if main {
+        *before = (!set || nice != base).then_some(base);
     }
 }
 
 /// `int pthread_set_qos_class_self_np(qos_class_t, int)`.
 ///
 /// A QoS class is one name for what Linux splits across a nice value, an I/O class and
-/// a timer slack, so only the part a host can honour without privilege is applied: the
-/// classes at or below the default become a nice value, and the two above it are
-/// accepted and left alone, since raising a thread's priority needs `CAP_SYS_NICE` and
-/// a guest that asks to run *faster* must not be failed for it.
+/// a timer slack, of which only the nice value is applied. The classes below the default
+/// lower the thread; the default and those above it give it the process's own base
+/// priority, which is the main thread's. A host that refuses to raise a lowered thread
+/// again leaves it low, and the guest is not failed for it.
 ///
 /// Darwin's validation is kept, so a guest computing a class or a relative priority
 /// wrongly still hears about it - and unlike the rest of the `pthread_` family this
@@ -907,16 +992,7 @@ pub fn apply_start_qos(class: u32, relative: i32) {
 /// itself. That is what libpthread does, and a caller reading `errno` after a `-1`
 /// would otherwise see whatever was there before.
 pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32 {
-    // `None` for the two classes above the default: recognised, so not an error, but
-    // nothing a host can apply.
-    let nice = match class {
-        QOS_CLASS_BACKGROUND => Some(BACKGROUND_NICE),
-        QOS_CLASS_UTILITY => Some(5),
-        QOS_CLASS_DEFAULT | QOS_CLASS_UNSPECIFIED => Some(0),
-        QOS_CLASS_USER_INITIATED | QOS_CLASS_USER_INTERACTIVE => None,
-        _ => return qos_einval(),
-    };
-    if !(QOS_MIN_RELATIVE_PRIORITY..=0).contains(&relative) {
+    if !valid_qos(class, relative) {
         return qos_einval();
     }
     if *PIN_PERFORMANCE_CORES {
@@ -926,17 +1002,18 @@ pub unsafe extern "C" fn set_qos_class_self_np(class: u32, relative: i32) -> i32
         ));
     }
     #[cfg(target_os = "linux")]
-    if let Some(nice) = nice {
+    {
         // A relative priority runs 0 down to -15 within a class, so it lowers this
         // thread a little further inside the band the class already chose.
-        //
-        // SAFETY: `PRIO_PROCESS` with a `who` of zero names the calling thread on
-        // Linux, so this touches no other thread and no memory. A failure here is a
-        // scheduling hint not taken, which is not the guest's error to see.
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice - relative / 4) };
+        let below = -relative / 4;
+        let (floor, below) = match class {
+            QOS_CLASS_BACKGROUND => (BACKGROUND_NICE, below),
+            QOS_CLASS_UTILITY => (5, below),
+            QOS_CLASS_USER_INITIATED | QOS_CLASS_USER_INTERACTIVE => (PRIO_MIN, 0),
+            _ => (PRIO_MIN, below),
+        };
+        set_nice(unsafe { main_np() } != 0, floor, below);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = nice;
     // A Darwin host takes the class itself, which decides between performance and
     // efficiency cores as it would for the program running natively.
     #[cfg(target_os = "macos")]
@@ -1220,15 +1297,15 @@ extern "C" fn run(context: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         registered,
     } = *unsafe { Box::from_raw(context as *mut Start) };
     publish_self();
-    if let Some(cpus) = unrestricted {
-        cpus.apply();
-    }
     apply_start_qos(qos_class, qos_relative_priority);
     // Before the guest runs: the server may ask this task for something at
     // any moment, and this thread may be the one the signal lands on.
     crate::mach::service::prepare_thread();
     registered.store(true, std::sync::atomic::Ordering::Release);
     drop(registered);
+    if let Some(cpus) = unrestricted {
+        cpus.apply();
+    }
     // SAFETY: `create` refused a null, and a start routine is `void *(void *)` -
     // one pointer in, one out, which is what this signature is in the guest's
     // integer registers.
@@ -2214,6 +2291,86 @@ mod tests {
                 (PTHREAD_EXPLICIT_SCHED, PTHREAD_SCOPE_SYSTEM)
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nice() -> i32 {
+        // SAFETY: reads the calling thread's niceness.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lowered_thread_returns_to_the_process_base() {
+        testing::at_base(3, || {
+            let set = |class, relative| {
+                // SAFETY: a valid class and relative priority, for this thread.
+                assert_eq!(unsafe { set_qos_class_self_np(class, relative) }, 0);
+                nice()
+            };
+            for class in [
+                QOS_CLASS_UNSPECIFIED,
+                QOS_CLASS_DEFAULT,
+                QOS_CLASS_USER_INITIATED,
+                QOS_CLASS_USER_INTERACTIVE,
+            ] {
+                assert_eq!(set(QOS_CLASS_UTILITY, -4), 6);
+                assert_eq!(set(QOS_CLASS_BACKGROUND, 0), BACKGROUND_NICE);
+                assert_eq!(set(class, 0), 3);
+            }
+        });
+        testing::at_base(12, || {
+            // SAFETY: as above.
+            unsafe { set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) };
+            assert_eq!(nice(), 12, "a low process is not raised");
+        });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_thread_started_by_a_lowered_one_runs_at_the_base() {
+        extern "C" fn started(_: u64) -> u64 {
+            nice() as u64
+        }
+        testing::at_base(3, || {
+            let (mut thread, mut result) = (0u64, 0u64);
+            // SAFETY: valid outputs, no attributes, and a routine of this test's own.
+            unsafe {
+                set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+                assert_eq!(
+                    create((&raw mut thread) as u64, 0, started as *const () as u64, 0),
+                    0
+                );
+                assert_eq!(join(thread, (&raw mut result) as u64), 0);
+            }
+            assert_eq!((nice(), result), (BACKGROUND_NICE, 3));
+        });
+    }
+
+    /// The main thread is what the base is read from, but not once it was lowered.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lowering_the_main_thread_does_not_lower_the_base() {
+        testing::at_base(3, || {
+            // This thread stands in for the main one, which follows it.
+            let as_main = |floor| {
+                set_nice(true, floor, 0);
+                testing::set_main_nice(nice());
+            };
+            let started = || {
+                let thread = std::thread::spawn(|| {
+                    apply_start_qos(QOS_CLASS_UNSPECIFIED, 0);
+                    nice()
+                });
+                thread.join().unwrap()
+            };
+            as_main(BACKGROUND_NICE);
+            assert_eq!((nice(), started()), (BACKGROUND_NICE, 3));
+            as_main(PRIO_MIN);
+            assert_eq!((nice(), started()), (3, 3));
+            testing::set_main_nice(4);
+            assert_eq!(started(), 4, "the base is read again");
+        });
     }
 
     #[test]

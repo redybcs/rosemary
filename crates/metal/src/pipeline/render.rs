@@ -360,6 +360,10 @@ impl RenderPipeline {
         let linked =
             super::link::link_varyings(&vertex.varyings, &fragment.varyings, &fragment.words);
         let fragment_words = linked.as_deref().unwrap_or(&fragment.words);
+        let kept = crate::redraw::on()
+            .then(|| super::clusters::keep_within(fragment_words))
+            .flatten();
+        let fragment_words = kept.as_deref().unwrap_or(fragment_words);
         let fragment_module = gpu.create_shader_module(fragment_words, &fragment.name)?;
         let layouts = layouts_for(gpu, &[&vertex.resources, &fragment.resources])?;
 

@@ -66,7 +66,8 @@ pub fn lock(prefix: &Prefix) -> io::Result<File> {
 /// Repair every problem in `problems` (in manifest order, as
 /// [`crate::verify::compare`] gives them) under `root`, from the pristine tree
 /// at `base`. `displace` additionally moves the listed unexpected paths aside,
-/// for `reset-system`.
+/// for `reset-system`. What was put back is on disk when this returns, so the
+/// caller may record it as done.
 pub fn apply(
     prefix: &Prefix,
     root: &Path,
@@ -172,7 +173,30 @@ pub fn apply(
         outcome.restored.push(problem.path.clone());
     }
     let _ = std::fs::remove_dir_all(&staging);
+    if !outcome.restored.is_empty() {
+        sync(root)?;
+    }
     Ok(outcome)
+}
+
+/// Put everything written to the filesystem of `at` on disk: one call, where
+/// an `fsync` for each of a base's files would take far longer.
+#[cfg(target_os = "linux")]
+fn sync(at: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let directory = File::open(at)?;
+    // SAFETY: a descriptor this function owns.
+    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(annotate(io::Error::last_os_error(), at));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync(_at: &Path) -> io::Result<()> {
+    // SAFETY: no arguments, and no failure.
+    unsafe { libc::sync() };
+    Ok(())
 }
 
 /// Remove what an older base put here and a newer one does not, when it is

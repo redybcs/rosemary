@@ -525,14 +525,26 @@ pub unsafe extern "C" fn CFStringGetIntValue(value: CFTypeRef) -> i32 {
     let Some(value) = (unsafe { string::as_string(value) }) else {
         return 0;
     };
-    let bytes = value.utf8();
-    let text = String::from_utf8_lossy(&bytes);
+    let number = scan_integer(&String::from_utf8_lossy(&value.utf8()));
+    number.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+/// The integer `text` starts with after any white space, held to the limits of
+/// the type, or zero where there is none.
+pub fn scan_integer(text: &str) -> i64 {
+    use std::num::IntErrorKind;
     let text = text.trim_start();
     let end = text
         .char_indices()
         .position(|(index, ch)| !(ch.is_ascii_digit() || (index == 0 && matches!(ch, '+' | '-'))))
         .unwrap_or(text.len());
-    text[..end].parse::<i64>().map_or(0, |number| number as i32)
+    text[..end]
+        .parse()
+        .unwrap_or_else(|why: std::num::ParseIntError| match why.kind() {
+            IntErrorKind::PosOverflow => i64::MAX,
+            IntErrorKind::NegOverflow => i64::MIN,
+            _ => 0,
+        })
 }
 
 pub unsafe extern "C" fn CFStringGetDoubleValue(value: CFTypeRef) -> f64 {
@@ -547,7 +559,7 @@ pub unsafe extern "C" fn CFStringGetDoubleValue(value: CFTypeRef) -> f64 {
 /// CF's double scanner: skip whitespace, then take `nan`/`inf` case-insensitively
 /// or the longest prefix that strtod accepts. Without a locale the decimal
 /// separator is always `.`.
-fn scan_double(text: &str) -> Option<f64> {
+pub fn scan_double(text: &str) -> Option<f64> {
     let text = text.trim_start();
     let special = text.get(..3).and_then(|word| {
         if word.eq_ignore_ascii_case("nan") {
@@ -2183,7 +2195,10 @@ pub type ComparatorFunction = unsafe extern "C" fn(CFTypeRef, CFTypeRef, *mut c_
 
 /// Stable merge sort. A comparator is guest code and may not be a total order,
 /// which `slice::sort_by` is allowed to panic over.
-fn merge_sort(values: &mut Vec<CFTypeRef>, less_or_equal: &impl Fn(CFTypeRef, CFTypeRef) -> bool) {
+pub fn merge_sort(
+    values: &mut Vec<CFTypeRef>,
+    less_or_equal: &impl Fn(CFTypeRef, CFTypeRef) -> bool,
+) {
     if values.len() < 2 {
         return;
     }
@@ -3874,7 +3889,7 @@ pub unsafe extern "C" fn CFRunLoopGetMain() -> CFTypeRef {
 /// # Safety
 ///
 /// `mode` must be null or a `CFStringRef`.
-unsafe fn mode_name(mode: CFTypeRef) -> String {
+pub unsafe fn mode_name(mode: CFTypeRef) -> String {
     match unsafe { string::as_string(mode) } {
         Some(s) => String::from_utf8_lossy(&s.utf8()).into_owned(),
         // Null is `kCFRunLoopDefaultMode` in every call that takes one.
@@ -4815,6 +4830,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn int_value_clamps_to_its_limits() {
+        crate::bootstrap();
+        for (value, expected) in [
+            (c" \t-12px", -12),
+            (c"+7", 7),
+            (c"-", 0),
+            (c"abc", 0),
+            (c"3000000000", i32::MAX),
+            (c"-3000000000", i32::MIN),
+            (c"99999999999999999999", i32::MAX),
+            (c"-99999999999999999999", i32::MIN),
+        ] {
+            // SAFETY: a live string.
+            assert_eq!(unsafe { CFStringGetIntValue(text(value)) }, expected);
+        }
+    }
+
+    #[test]
     fn double_value_reads_the_longest_numeric_prefix() {
         assert_eq!(scan_double("2.5e"), Some(2.5));
         assert_eq!(scan_double("1-2"), Some(1.0));
@@ -5357,7 +5390,10 @@ mod tests {
             // Conjoining jamo are one syllable (GB6-GB8).
             assert_eq!(range("\u{1100}\u{1161}\u{11A8}", 1), (0, 3));
             // An emoji joined by zero-width joiners is one cluster (GB11).
-            assert_eq!(range("\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}", 2), (0, 8));
+            assert_eq!(
+                range("\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F467}", 2),
+                (0, 8)
+            );
             // Outside the string there is no cluster to name.
             assert_eq!(range("abc", 3), (-1, 0));
         }

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use crate::system::{self, SystemFiles};
 
@@ -12,8 +12,6 @@ struct Guard {
     drives: Vec<PathBuf>,
     owned: HashSet<String>,
     policy: SystemFiles,
-    dirty: PathBuf,
-    seen: Mutex<HashSet<String>>,
 }
 
 fn guard() -> Option<&'static Guard> {
@@ -37,8 +35,6 @@ fn guard() -> Option<&'static Guard> {
                 .map(|e| e.path.clone())
                 .collect(),
             policy: provisioned.policy,
-            dirty: system::dirty_path(prefix),
-            seen: Mutex::new(HashSet::new()),
         })
     });
     GUARD.as_ref()
@@ -56,9 +52,9 @@ pub fn may_write(host: &CStr) -> Result<(), libc::c_int> {
 pub fn may_write_at(dirfd: libc::c_int, host: &CStr) -> Result<(), libc::c_int> {
     // Identity mode, or a prefix with no base, has nothing to guard - and
     // answering that must not cost the guest its errno.
-    if super::current().is_none() {
+    let Some(prefix) = super::current() else {
         return Ok(());
-    }
+    };
     let _errno = starnix::errno::Held::now();
     let Some(guard) = guard() else {
         return Ok(());
@@ -75,13 +71,10 @@ pub fn may_write_at(dirfd: libc::c_int, host: &CStr) -> Result<(), libc::c_int> 
     if guard.policy == SystemFiles::Immutable {
         return Err(libc::EROFS);
     }
-    let first = guard
-        .seen
-        .lock()
-        .map(|mut seen| seen.insert(path.clone()))
-        .unwrap_or(true);
-    if first {
-        let _ = system::mark(&guard.dirty, &path);
+    // Asked of the list itself: any other process's start may have put the
+    // file back and dropped the list since this one last wrote it.
+    if !system::dirty(prefix).contains(&path) {
+        let _ = system::mark(&system::dirty_path(prefix), &path);
         if guard.policy == SystemFiles::Warn {
             eprintln!("rosemary: prefix: the guest is writing the system file {path}");
         }
@@ -170,8 +163,6 @@ mod tests {
             ],
             owned: ["/usr/lib/libSystem.B.dylib".to_string()].into(),
             policy: SystemFiles::Repair,
-            dirty: PathBuf::from("/dev/null"),
-            seen: Mutex::new(HashSet::new()),
         };
         for spelled in [
             "/home/u/p/root/usr/lib/libSystem.B.dylib",

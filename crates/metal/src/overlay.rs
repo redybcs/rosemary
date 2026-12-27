@@ -778,7 +778,12 @@ fn import_surface(
     });
     // SAFETY: the buffer was just created by this device.
     let requirements = unsafe { device.get_buffer_memory_requirements(*buffer) };
-    let memory = import_memory(gpu, support, surface.dma_buf.as_fd(), requirements, None,
+    let memory = import_memory(
+        gpu,
+        support,
+        surface.dma_buf.as_fd(),
+        requirements,
+        None,
         // The CPU writes it again and again: through any other memory the device
         // may go on reading what it cached of the first picture.
         vk::MemoryPropertyFlags::HOST_COHERENT,
@@ -807,6 +812,7 @@ fn import_memory(
     wanted: vk::MemoryPropertyFlags,
 ) -> Result<gpu::Guard<vk::DeviceMemory, impl FnOnce(vk::DeviceMemory) + use<>>, ImportMakeError> {
     // The import takes a descriptor of its own, which it owns on success.
+    let original = fd;
     let fd = fd
         .try_clone_to_owned()
         .map_err(|_| "the dma-buf could not be duplicated")?;
@@ -838,10 +844,13 @@ fn import_memory(
     }
     let device = &gpu.device;
     // SAFETY: a well-formed allocate info importing a live descriptor.
-    let memory = unsafe { device.allocate_memory(&allocate, None) }
-        .map_err(|error| vk_import_error("importing a dma-buf", error))?;
-    // The allocation owns the descriptor now.
-    std::mem::forget(fd);
+    let memory = unsafe { device.allocate_memory(&allocate, None) };
+    // The allocation owns the descriptor now. One that failed is to leave it, but
+    // NVIDIA's closes it, and the number may be another file's by now.
+    if memory.is_ok() || !same_file(fd.as_raw_fd(), original.as_raw_fd()) {
+        std::mem::forget(fd);
+    }
+    let memory = memory.map_err(|error| vk_import_error("importing a dma-buf", error))?;
     #[cfg(test)]
     TEST_MEMORY_IMPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(gpu::Guard::new(memory, |memory| {
@@ -1024,7 +1033,14 @@ fn make(gpu: &'static Gpu, picture: &Arc<Dmabuf>) -> Result<Imported, ImportMake
     });
     // SAFETY: the image was just created by this device.
     let requirements = unsafe { device.get_image_memory_requirements(*image) };
-    let memory = import_memory(gpu, support, first.fd.as_fd(), requirements, Some(*image), vk::MemoryPropertyFlags::empty())?;
+    let memory = import_memory(
+        gpu,
+        support,
+        first.fd.as_fd(),
+        requirements,
+        Some(*image),
+        vk::MemoryPropertyFlags::empty(),
+    )?;
     // SAFETY: fresh, unbound image and memory from this device.
     unsafe { device.bind_image_memory(*image, *memory, 0) }
         .map_err(|error| vk_import_error("vkBindImageMemory for a dma-buf", error))?;
@@ -2397,6 +2413,17 @@ fn build_shader(scene: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A number closed behind its owner's back may be another file's.
+    #[test]
+    fn a_descriptor_that_became_another_file_is_told_from_its_own() {
+        let file = || std::fs::File::open("/proc/self/exe").unwrap();
+        let other = std::fs::File::open("/dev/null").unwrap();
+        let (original, copy) = (file(), file());
+        assert!(same_file(copy.as_raw_fd(), original.as_raw_fd()));
+        assert!(!same_file(other.as_raw_fd(), original.as_raw_fd()));
+        assert!(!same_file(-1, original.as_raw_fd()));
+    }
 
     #[test]
     fn overlay_modules_pass_spirv_validation_when_available() {

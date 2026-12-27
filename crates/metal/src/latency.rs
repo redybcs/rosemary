@@ -1,4 +1,5 @@
-//! NVIDIA Reflex through `VK_NV_low_latency2`, opt in with `ROSEMARY_REFLEX`.
+//! NVIDIA Reflex through `VK_NV_low_latency2`, opt in with `ROSEMARY_REFLEX`,
+//! or with `ROSEMARY_LATE_WARP`, as Frame Warp comes only with Reflex.
 //!
 //! Metal has no frame markers of its own, so a frame's edges are inferred: the
 //! guest's commit of a command buffer that presents ends its render
@@ -49,7 +50,10 @@ impl Mode {
 pub(crate) fn requested() -> Option<Mode> {
     #[dynamic]
     static MODE: Option<Mode> = Mode::parse(
-        std::env::var("ROSEMARY_REFLEX").ok().as_deref(),
+        std::env::var("ROSEMARY_REFLEX")
+            .ok()
+            .as_deref()
+            .or(crate::latewarp::enabled().then_some("1")),
         std::env::var("ROSEMARY_REFLEX_FPS").ok().as_deref(),
     );
     *MODE

@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 mod aac;
+mod calls;
 mod capture;
 mod converter;
 mod foreign;
@@ -18,7 +19,9 @@ mod status;
 mod stream;
 pub(crate) mod trace;
 
+pub use calls::Calls;
 pub use status::*;
+pub use stream::{Stream, in_callback};
 
 /// A four-character code as its characters, for a caller naming a component.
 pub fn trace_code(value: u32) -> String {
@@ -175,11 +178,13 @@ pub struct Unit {
     /// The format the guest set on the input scope, which is the format its
     /// render callback will be asked to fill.
     format: Format,
+    /// The program set the input's format itself, so a connection does not.
+    pub(crate) format_set: bool,
     /// The render callback and its cookie, as
     /// `kAudioUnitProperty_SetRenderCallback` gave them.
     callback: Option<render::Callback>,
     /// SDL's stream, once `AudioUnitInitialize` has opened the device.
-    stream: sdl3::AudioStream,
+    stream: Option<Arc<Stream>>,
     running: bool,
     /// Frames pulled so far, which is the `mSampleTime` a guest integrates.
     rendered: u64,
@@ -201,7 +206,7 @@ pub struct Unit {
     /// `kAudioOutputUnitProperty_SetInputCallback`.
     pub(crate) input_callback: Option<render::Callback>,
     /// The recording stream, and the last slice it recorded.
-    pub(crate) capture: sdl3::AudioStream,
+    pub(crate) capture: Option<Arc<Stream>>,
     pub(crate) captured: Vec<u8>,
     pub(crate) recorded: u64,
     /// How much SDL records at once, and which opening of `capture`
@@ -210,11 +215,12 @@ pub struct Unit {
     pub(crate) capture_epoch: u64,
     /// Buffers for an element 1 render whose list brought none.
     pub(crate) lent: Vec<u8>,
+    /// The guest callbacks running for this unit, which a stop waits for.
+    pub(crate) calls: Arc<Calls>,
 }
 
-// SAFETY: `stream` is SDL's own handle, used only through `sdl3::audio`, and the
-// callback is a host-callable pointer this runtime was handed. Both are behind
-// the mutex below.
+// SAFETY: the callbacks are host-callable pointers this runtime was handed,
+// with cookies it only passes back.
 unsafe impl Send for Unit {}
 
 /// Every instance handed out, by the handle the guest holds - the address of
@@ -318,8 +324,9 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         pending: Vec::new(),
         phase: 0.0,
         format: Format::default(),
+        format_set: false,
         callback: None,
-        stream: std::ptr::null_mut(),
+        stream: None,
         running: false,
         rendered: 0,
         playback: true,
@@ -327,12 +334,13 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         device: hal::OUTPUT_DEVICE,
         capture_format: None,
         input_callback: None,
-        capture: std::ptr::null_mut(),
+        capture: None,
         captured: Vec::new(),
         recorded: 0,
         capture_burst: Default::default(),
         capture_epoch: 0,
         lent: Vec::new(),
+        calls: Calls::new(),
     }));
     let handle = Arc::as_ptr(&unit) as *mut c_void;
     let mut units = UNITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,34 +368,30 @@ pub unsafe extern "C" fn AudioComponentInstanceDispose(handle: *mut c_void) -> i
         return foreign::status(c"AudioComponentInstanceDispose", handle)
             .unwrap_or(INVALID_COMPONENT);
     };
-    // SAFETY: `close` owns the streams and leaves none behind.
-    unsafe { close(&unit) };
+    {
+        // A render already past the registry finds nothing left to call.
+        let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+        unit.callback = None;
+        unit.input_callback = None;
+        unit.source = 0;
+        unit.inputs.clear();
+    }
+    close(&unit);
     SUCCESS
 }
 
-/// Close both of a unit's streams, destroying them after the lock is released:
-/// SDL holds a stream's device lock while it calls [`render::feed`], which takes
-/// the unit's lock, so destroying one under the unit's lock deadlocks against a
-/// callback in flight.
-///
-/// # Safety
-///
-/// No other thread may still use the unit's stream handles.
-unsafe fn close(unit: &Mutex<Unit>) {
-    let (stream, capture) = {
+/// Stop a unit and close both its streams, once no other thread is in one of
+/// its callbacks. The streams go after the lock is released, as [`Stream`] asks.
+fn close(unit: &Mutex<Unit>) {
+    let (_streams, calls) = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        let stream = stream::detach(&mut unit);
+        unit.running = false;
         (
-            stream,
-            std::mem::replace(&mut unit.capture, std::ptr::null_mut()),
+            (unit.stream.take(), unit.capture.take()),
+            Arc::clone(&unit.calls),
         )
     };
-    if !stream.is_null() {
-        // SAFETY: taken out of the unit, with its lock released.
-        unsafe { sdl3::audio::destroy(stream) };
-    }
-    // SAFETY: taken out of the unit, with its lock released.
-    unsafe { capture::destroy(capture) };
+    calls.wait();
 }
 
 /// `OSStatus AudioUnitInitialize(AudioUnit)`: open the device.
@@ -399,38 +403,48 @@ pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioUnitInitialize", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+    // The source's format may have been set since the connection was made.
+    carry_format(&unit);
+    let mut state = unit.lock().unwrap_or_else(|e| e.into_inner());
     // A mixer plays through nothing: the unit it feeds is what opens a device,
     // and this one is ready as soon as it exists.
-    if unit.kind != Kind::Output {
+    if state.kind != Kind::Output {
         return SUCCESS;
     }
-    if !unit.stream.is_null() || !unit.capture.is_null() {
+    if state.stream.is_some() || state.capture.is_some() {
         return SUCCESS;
     }
-    if !unit.playback {
-        return match unit.recording {
-            true => capture::open(&mut unit, handle),
+    if !state.playback {
+        return match state.recording {
+            true => capture::open(&mut state, handle),
             false => SUCCESS,
         };
     }
-    let Some(spec) = sdl_spec(&unit.format) else {
+    let Some(spec) = sdl_spec(&state.format) else {
         trace::say(
-            format_args!("initialize {:?}", unit.format),
+            format_args!("initialize {:?}", state.format),
             FORMAT_NOT_SUPPORTED,
         );
         return FORMAT_NOT_SUPPORTED;
     };
-    let mut status = match stream::open(&mut unit, spec, handle) {
-        true => SUCCESS,
-        false => CANNOT_DO_IN_CURRENT_CONTEXT,
+    drop(state);
+    let stream = stream::open(spec, handle);
+    let mut state = unit.lock().unwrap_or_else(|e| e.into_inner());
+    if state.stream.is_some() {
+        // Another thread initialized it meanwhile, and its stream stands.
+        return SUCCESS;
+    }
+    state.stream = stream;
+    let mut status = match state.stream {
+        Some(_) => SUCCESS,
+        None => CANNOT_DO_IN_CURRENT_CONTEXT,
     };
     trace::say(
         format_args!("initialize {} Hz, {} channels", spec.freq, spec.channels),
         status,
     );
-    if status == SUCCESS && unit.recording {
-        status = capture::open(&mut unit, handle);
+    if status == SUCCESS && state.recording {
+        status = capture::open(&mut state, handle);
     }
     status
 }
@@ -440,8 +454,7 @@ pub unsafe extern "C" fn AudioUnitUninitialize(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioUnitUninitialize", handle).unwrap_or(INVALID_COMPONENT);
     };
-    // SAFETY: as `AudioComponentInstanceDispose`.
-    unsafe { close(&unit) };
+    close(&unit);
     SUCCESS
 }
 
@@ -458,18 +471,16 @@ pub unsafe extern "C" fn AudioOutputUnitStart(handle: *mut c_void) -> i32 {
         unit.running = true;
         return SUCCESS;
     }
-    if unit.stream.is_null() && unit.capture.is_null() {
+    if unit.stream.is_none() && unit.capture.is_none() {
         return UNINITIALIZED;
     }
     unit.running = true;
-    let streams = [unit.stream, unit.capture];
+    let streams = [unit.stream.clone(), unit.capture.clone()];
     // Outside the lock, as in `AudioOutputUnitStop`.
     drop(unit);
-    for stream in streams {
-        if !stream.is_null() {
-            // SAFETY: a stream this crate opened.
-            unsafe { sdl3::audio::resume(stream) };
-        }
+    for stream in streams.iter().flatten() {
+        // SAFETY: a stream this crate opened, and owned here.
+        unsafe { sdl3::audio::resume(stream.raw()) };
     }
     trace::say(format_args!("start"), SUCCESS);
     SUCCESS
@@ -484,16 +495,18 @@ pub unsafe extern "C" fn AudioOutputUnitStop(handle: *mut c_void) -> i32 {
     // guest once this returns; the pauses happen outside it, because SDL takes
     // its device lock to pause, and holds that lock while its playback thread
     // waits in `render::feed` for this one.
-    let streams = {
+    let (streams, calls) = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
         unit.running = false;
-        [unit.stream, unit.capture]
+        (
+            [unit.stream.clone(), unit.capture.clone()],
+            Arc::clone(&unit.calls),
+        )
     };
-    for stream in streams {
-        if !stream.is_null() {
-            // SAFETY: a stream this crate opened.
-            unsafe { sdl3::audio::pause(stream) };
-        }
+    calls.wait();
+    for stream in streams.iter().flatten() {
+        // SAFETY: a stream this crate opened, and owned here.
+        unsafe { sdl3::audio::pause(stream.raw()) };
     }
     SUCCESS
 }
@@ -562,22 +575,22 @@ pub unsafe extern "C" fn AudioUnitRender(
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioUnitRender", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = unit.lock().unwrap_or_else(|e| e.into_inner());
     // A mixer or converter renders what feeds it, converted - often another
     // unit a graph connected rather than a callback of its own.
-    if unit.kind != Kind::Output {
-        let format = unit.format;
+    if state.kind != Kind::Output {
+        let format = state.format;
         // `render_into_list` takes the lock again, on this unit and on the
         // units upstream of it.
-        drop(unit);
+        drop(state);
         // SAFETY: the caller's obligation, as this function's.
         return unsafe { render::render_into_list(handle as usize, format, frames as usize, list) };
     }
-    if bus == capture::ELEMENT && !unit.capture.is_null() {
+    if bus == capture::ELEMENT && state.capture.is_some() {
         // SAFETY: the caller's obligation, as this function's.
-        return unsafe { capture::render(&mut unit, frames, list) };
+        return unsafe { capture::render(&mut state, frames, list) };
     }
-    let Some(callback) = unit.callback else {
+    let Some(callback) = state.callback else {
         // A unit with no callback has nothing to render, and the buffers are
         // left as they are: an `AudioUnitRender` that failed has not promised
         // anything about them.
@@ -585,7 +598,7 @@ pub unsafe extern "C" fn AudioUnitRender(
     };
     let now = match timestamp.is_null() {
         true => render::TimeStamp {
-            sample_time: unit.rendered as f64,
+            sample_time: state.rendered as f64,
             host_time: host_time(),
             rate_scalar: 1.0,
             flags: 1 | 2,
@@ -593,6 +606,9 @@ pub unsafe extern "C" fn AudioUnitRender(
         },
         false => unsafe { *timestamp },
     };
+    let _calling = state.calls.enter();
+    // The callback may set a parameter or stop this very unit.
+    drop(state);
     let mut action = 0u32;
     // SAFETY: `callback.proc` is a host-callable pointer this runtime was
     // handed for the guest's function, and every structure it is given outlives
@@ -611,7 +627,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         )
     };
     if status == SUCCESS {
-        unit.rendered += u64::from(frames);
+        unit.lock().unwrap_or_else(|e| e.into_inner()).rendered += u64::from(frames);
     }
     status
 }
@@ -799,18 +815,46 @@ pub fn connect(source: *mut c_void, destination: *mut c_void, destination_bus: u
         let from = from.lock().unwrap_or_else(|e| e.into_inner());
         from.format
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    match unit.kind {
-        Kind::Mixer => match mixer::element_mut(&mut unit.inputs, destination_bus) {
+    let mut state = unit.lock().unwrap_or_else(|e| e.into_inner());
+    match state.kind {
+        Kind::Mixer => match mixer::element_mut(&mut state.inputs, destination_bus) {
             Some(input) => {
                 input.source = source as usize;
                 input.format = carried;
             }
             None => return false,
         },
-        Kind::Output | Kind::Converter => unit.source = source as usize,
+        Kind::Output | Kind::Converter => state.source = source as usize,
     }
+    drop(state);
+    carry_format(&unit);
     true
+}
+
+/// Give an output or converter unit the format of the unit connected to it,
+/// unless the program set one or the device is already open.
+fn carry_format(unit: &Mutex<Unit>) {
+    let source = {
+        let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+        if unit.format_set || unit.stream.is_some() {
+            return;
+        }
+        unit.source
+    };
+    let Some(from) = unit_for(source as *mut c_void) else {
+        return;
+    };
+    let carried = from.lock().unwrap_or_else(|e| e.into_inner()).format;
+    // The source renders into the format this unit already has instead.
+    if !render::renderable(&carried) {
+        return;
+    }
+    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+    match unit.kind {
+        Kind::Output => unit.format = carried,
+        Kind::Converter => unit.input_format = carried,
+        Kind::Mixer => {}
+    }
 }
 
 /// Undo what [`connect`] did to one input bus.
@@ -1076,6 +1120,72 @@ mod tests {
             );
             AudioComponentInstanceDispose(converter);
             assert_eq!(status, status::NO_CONNECTION);
+        }
+    }
+
+    /// Sets the stream format of `scope` on element 0.
+    fn set_rate(unit: *mut c_void, scope: u32, sample_rate: f64) {
+        const STREAM_FORMAT: u32 = 8;
+        let format = Format {
+            sample_rate,
+            ..Format::default()
+        };
+        let size = size_of::<Format>() as u32;
+        let data = (&raw const format).cast();
+        // SAFETY: a live structure of the size declared.
+        let status =
+            unsafe { property::AudioUnitSetProperty(unit, STREAM_FORMAT, scope, 0, data, size) };
+        assert_eq!(status, SUCCESS);
+    }
+
+    #[test]
+    fn a_connection_carries_the_format_the_program_did_not_set() {
+        if !sdl3::isolated::run_here_with_env(&[("SDL_AUDIO_DRIVER", "dummy")]) {
+            return;
+        }
+        const INPUT: u32 = 1;
+        const OUTPUT: u32 = 2;
+        let new = |component| {
+            let mut unit = std::ptr::null_mut();
+            // SAFETY: this crate's own component and a writable slot.
+            unsafe { AudioComponentInstanceNew(component, &mut unit) };
+            unit
+        };
+        let mixer = new(mixer_component());
+        set_rate(mixer, OUTPUT, 48_000.0);
+
+        for (own, wanted) in [(None, 48_000.0), (Some(32_000.0), 32_000.0)] {
+            let (output, converter) = (new(output_component()), new(converter_component()));
+            for unit in [output, converter] {
+                if let Some(rate) = own {
+                    set_rate(unit, INPUT, rate);
+                }
+                assert!(connect(mixer, unit, 0));
+            }
+            let converter_input = unit_for(converter).unwrap().lock().unwrap().input_format;
+            assert_eq!(converter_input.sample_rate, wanted);
+            // SAFETY: the units made above.
+            unsafe {
+                assert_eq!(AudioUnitInitialize(output), SUCCESS);
+                let opened = unit_for(output).unwrap().lock().unwrap().format;
+                assert_eq!(opened.sample_rate, wanted);
+                AudioComponentInstanceDispose(output);
+                AudioComponentInstanceDispose(converter);
+            }
+        }
+
+        // A mixer configured only after it was connected.
+        let (late, output) = (new(mixer_component()), new(output_component()));
+        assert!(connect(late, output, 0));
+        set_rate(late, OUTPUT, 48_000.0);
+        // SAFETY: the units made above.
+        unsafe {
+            assert_eq!(AudioUnitInitialize(output), SUCCESS);
+            let opened = unit_for(output).unwrap().lock().unwrap().format;
+            assert_eq!(opened.sample_rate, 48_000.0);
+            for unit in [output, late, mixer] {
+                AudioComponentInstanceDispose(unit);
+            }
         }
     }
 

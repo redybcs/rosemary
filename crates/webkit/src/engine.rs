@@ -1,6 +1,10 @@
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
-use std::sync::OnceLock;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use objc::object::Id;
 
@@ -14,8 +18,8 @@ pub struct Engine {
     pub compositor: Compositor,
     /// The `WPEDisplay` on the compositor that every view is made on.
     pub display: usize,
-    /// The `WebKitNetworkSession` every view shares, as every `WKWebView` with
-    /// the default data store shares one cookie jar.
+    /// The `WebKitNetworkSession` of the default data store, whose cookies are
+    /// kept on disk.
     pub session: usize,
     thread: u32,
 }
@@ -91,20 +95,11 @@ fn start() -> Result<Engine, String> {
     if !connected {
         return Err("WPE could not connect to the web view compositor".to_string());
     }
-    let identifier = foundation::bundle::main()
-        .and_then(|bundle| bundle.identifier())
-        .unwrap_or("rosemary")
-        .to_string();
-    let home = foundation::host_home_directory();
-    let data = home.join("Library/WebKit").join(&identifier);
-    let cache = home.join("Library/Caches").join(&identifier).join("WebKit");
-    let data = wpe::c_string(&data.to_string_lossy());
-    let cache = wpe::c_string(&cache.to_string_lossy());
-    // SAFETY: two NUL-terminated paths, which the session copies.
-    let session = unsafe { (api.webkit_network_session_new)(data.as_ptr(), cache.as_ptr()) };
-    if session.is_null() {
-        return Err("WPE WebKit made no network session".to_string());
-    }
+    let cache = foundation::host_home_directory()
+        .join("Library/Caches")
+        .join(identifier())
+        .join("WebKit");
+    let session = persistent_session(api, &data_directory(), &cache)?;
     let context = unsafe { (api.webkit_web_context_get_default)() };
     for path in DRIVER_REGISTRIES {
         let path = wpe::c_string(path);
@@ -118,6 +113,124 @@ fn start() -> Result<Engine, String> {
         session: session as usize,
         thread: darwin::pthread::id(),
     })
+}
+
+fn identifier() -> &'static str {
+    foundation::bundle::main()
+        .and_then(|bundle| bundle.identifier())
+        .unwrap_or("rosemary")
+}
+
+/// Where the default session keeps its data.
+fn data_directory() -> PathBuf {
+    foundation::host_home_directory()
+        .join("Library/WebKit")
+        .join(identifier())
+}
+
+/// Whether the engine has run for this program, now or in an earlier run, and
+/// so may have kept something.
+pub fn has_run() -> bool {
+    running().is_some() || data_directory().join(COOKIES).exists()
+}
+
+/// The cookie database in a session's data directory.
+const COOKIES: &str = "cookies.sqlite";
+
+/// A `WebKitNetworkSession` that keeps its files in `data` and `cache`. WebKit
+/// keeps cookies in memory unless it is given a file for them.
+pub(crate) fn persistent_session(api: &Api, data: &Path, cache: &Path) -> Result<Ptr, String> {
+    let c_data = wpe::c_string(&data.to_string_lossy());
+    let c_cache = wpe::c_string(&cache.to_string_lossy());
+    // SAFETY: two NUL-terminated paths, which the session copies.
+    let session = unsafe { (api.webkit_network_session_new)(c_data.as_ptr(), c_cache.as_ptr()) };
+    if session.is_null() {
+        return Err("WPE WebKit made no network session".to_string());
+    }
+    let cookies = data.join(COOKIES);
+    match create_private(&cookies) {
+        Ok(()) => {
+            let path = wpe::c_string(&cookies.to_string_lossy());
+            // SAFETY: the new session's own manager, and a path it copies.
+            unsafe {
+                (api.webkit_cookie_manager_set_persistent_storage)(
+                    (api.webkit_network_session_get_cookie_manager)(session),
+                    path.as_ptr(),
+                    wpe::COOKIE_PERSISTENT_STORAGE_SQLITE,
+                )
+            };
+        }
+        Err(error) => eprintln!("rosemary: webkit: web view cookies will not be kept: {error}"),
+    }
+    Ok(session)
+}
+
+/// Make sure there is a file at `path`, a new one readable by the user alone.
+/// SQLite opens an empty file as a new database, keeps its mode, and gives that
+/// mode to its journal.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    const PRIVATE_MODE: u32 = 0o600;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(PRIVATE_MODE)
+        .open(path)
+        .map(drop)
+}
+
+/// How many changes to what a session keeps WebKit has not yet answered.
+static CHANGES: AtomicUsize = AtomicUsize::new(0);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Held while WebKit's network process makes a change, such as a logout's
+/// removal of a cookie. The program does not exit before it is made.
+pub struct Changing(());
+
+impl Changing {
+    pub fn new() -> Changing {
+        static HOOK: Once = Once::new();
+        HOOK.call_once(|| {
+            darwin::exit::register(finish_changes, std::ptr::null_mut(), 0, 0);
+        });
+        CHANGES.fetch_add(1, Ordering::Relaxed);
+        Changing(())
+    }
+}
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        CHANGES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the program is exiting, when a guest's completion handler is not to
+/// be called.
+pub fn exiting() -> bool {
+    EXITING.load(Ordering::Relaxed)
+}
+
+/// FIXME (ACCURACY): an exit on another thread, by a signal, or by returning
+/// from `main` does not wait.
+unsafe extern "C" fn finish_changes(_: *mut c_void) {
+    const LONGEST: Duration = Duration::from_secs(2);
+    let Some(engine) = running() else {
+        return;
+    };
+    // Past the end of the thread's own state, which WebKit's signals need.
+    if DEFERRED.try_with(|_| ()).is_err() {
+        return;
+    }
+    EXITING.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + LONGEST;
+    while CHANGES.load(Ordering::Relaxed) != 0 && Instant::now() < deadline {
+        // SAFETY: the default context, on the thread WPE runs on.
+        if unsafe { (engine.api.g_main_context_iteration)(std::ptr::null_mut(), 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 /// Get the main thread to the pump, from the compositor's thread.
@@ -536,5 +649,23 @@ mod gl_tests {
         sdl3::video::gl_destroy_context(foreign);
         sdl3::video::gl_destroy_context(guest);
         sdl3::video::destroy_window(window);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_cookie_file_is_the_users_alone_and_is_not_emptied() {
+        let root = std::env::temp_dir().join(format!("rosemary-webkit-{}", std::process::id()));
+        let file = root.join("data/cookies.sqlite");
+        create_private(&file).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(&file, "kept").unwrap();
+        create_private(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

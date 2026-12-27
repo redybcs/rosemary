@@ -82,7 +82,7 @@ impl Registry {
     /// Whether a process checking in as `pid` is launchd or one of its
     /// descendants: an image replacing one that was, or a process whose
     /// nearest guest ancestor was.
-    fn in_launchd_tree(&mut self, pid: i32) -> bool {
+    pub fn in_launchd_tree(&mut self, pid: i32) -> bool {
         let Some(launchd) = self.launchd else {
             return false;
         };
@@ -132,11 +132,6 @@ impl Registry {
             .filter(|(_, record)| record.connection.is_some())
             .map(|(pid, _)| *pid)
             .collect()
-    }
-
-    /// Drop `pid`'s record, for a check-in that was not accepted after all.
-    pub fn forget(&mut self, pid: i32) {
-        self.records.remove(&pid);
     }
 
     pub fn checkin(
@@ -245,11 +240,13 @@ impl Registry {
     /// Make `application` a running application, unless an instance that
     /// already runs is the application for this `launch` (see
     /// [`Application::answers`]): then that one, which the launch is handed to.
+    /// `imaged` says the application's own image has checked in already.
     pub fn launch(
         &mut self,
         application: Application,
         launch: Launch,
         identity: Identity,
+        imaged: bool,
     ) -> Option<Application> {
         self.prune_applications();
         let pid = application.pid;
@@ -265,7 +262,7 @@ impl Registry {
         self.applications.push(Running {
             application,
             identity,
-            imaged: false,
+            imaged,
         });
         None
     }
@@ -523,7 +520,7 @@ mod tests {
     fn launch(registry: &mut Registry, app: Application, how: Launch) -> Option<i32> {
         let identity = host::identity(app.pid).unwrap();
         registry
-            .launch(app, how, identity)
+            .launch(app, how, identity, false)
             .map(|running| running.pid)
     }
 
@@ -544,7 +541,10 @@ mod tests {
         let identity = host::identity(quit).unwrap();
         let mut registry = Registry::new();
         let a = |pid| app(pid, "/Applications/A.app", "com.example.a", false);
-        assert_eq!(registry.launch(a(quit), Launch::Open, identity), None);
+        assert_eq!(
+            registry.launch(a(quit), Launch::Open, identity, false),
+            None
+        );
         // Not collected yet: a zombie until the wait below.
         while host::process(quit).is_some_and(|p| p.state != host::State::Zombie) {
             std::thread::sleep(std::time::Duration::from_millis(5));

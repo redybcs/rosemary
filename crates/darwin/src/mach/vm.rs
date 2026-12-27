@@ -1010,6 +1010,10 @@ fn deliver(address: u64, data: &[u8]) -> i32 {
     }
 }
 
+/// How much of another task's memory one request to the process server moves,
+/// well under the largest message there is.
+const PIECE: usize = 1 << 20;
+
 /// Read `size` bytes of `task` at `address`, a chunk at a time, handing each
 /// to `each` with its offset. Stops at the first failure, all or nothing to
 /// the caller.
@@ -1036,10 +1040,34 @@ fn read_task(task: Name, address: u64, size: u64, mut each: impl FnMut(u64, &[u8
             KERN_SUCCESS
         }
         Ok(Target::Remote { pid, image }) => {
-            match remote::perform(task, pid, image, TaskOp::Read { address, size }) {
-                Ok(TaskOutcome::Data(bytes)) if bytes.len() as u64 == size => each(0, &bytes),
-                Ok(_) => KERN_FAILURE,
-                Err(code) => code,
+            // Checked whole before the first of several pieces is handed over,
+            // so a wrong size overruns nothing of the caller's.
+            if size > PIECE as u64 {
+                match strictest_protection(task, address, size) {
+                    Ok(protection) if protection & VM_PROT_READ == 0 => {
+                        return KERN_PROTECTION_FAILURE;
+                    }
+                    Ok(_) => {}
+                    Err(code) => return code,
+                }
+            }
+            let mut done = 0;
+            // Asked at least once, as an empty read of a dead task still fails.
+            loop {
+                let n = (size - done).min(PIECE as u64);
+                let op = TaskOp::Read {
+                    address: address + done,
+                    size: n,
+                };
+                let rc = match remote::perform(task, pid, image, op) {
+                    Ok(TaskOutcome::Data(bytes)) if bytes.len() as u64 == n => each(done, &bytes),
+                    Ok(_) => KERN_FAILURE,
+                    Err(code) => code,
+                };
+                done += n;
+                if rc != KERN_SUCCESS || done == size {
+                    return rc;
+                }
             }
         }
     }
@@ -1150,11 +1178,21 @@ pub extern "C" fn vm_write(task: Name, address: u64, data: u64, count: u32) -> i
             if let Err(code) = local::read(data, &mut bytes) {
                 return code;
             }
-            let op = TaskOp::Write {
-                address,
-                data: bytes,
-            };
-            remote::done(task, pid, image, op)
+            let (mut address, mut rest) = (address, &bytes[..]);
+            // Asked at least once, as for a read.
+            loop {
+                let (piece, after) = rest.split_at(rest.len().min(PIECE));
+                let op = TaskOp::Write {
+                    address,
+                    data: piece.to_vec(),
+                };
+                let rc = remote::done(task, pid, image, op);
+                if rc != KERN_SUCCESS || after.is_empty() {
+                    return rc;
+                }
+                address += piece.len() as u64;
+                rest = after;
+            }
         }
     }
 }

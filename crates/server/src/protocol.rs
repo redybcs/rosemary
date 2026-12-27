@@ -6,7 +6,10 @@ use crate::task::{Completion, TaskOp, TaskOutcome, Work};
 use crate::wire_struct;
 
 // TODO: make this automatic based on source hashes like `metal_translate`
-pub const VERSION: u32 = 6;
+//
+// A server refuses every other version, so an addition the other side may fail
+// to read without harm, such as `Reply::ShuttingDown`, does not change it.
+pub const VERSION: u32 = 5;
 
 /// What a process tells the server about itself.
 ///
@@ -409,9 +412,10 @@ pub enum Reply {
     /// `None` for a task that is gone.
     Regions(Option<Vec<Region>>),
     Work(Vec<Work>),
-    /// To a check-in: the server was idle and is on its way out. Its successor
-    /// is the one to check in with.
-    Leaving,
+    /// The prefix is shutting down and takes no new process: ask again once
+    /// this server's socket is gone. A client from before this reply cannot
+    /// read it and goes on without a server, as it did when it was refused.
+    ShuttingDown,
 }
 
 impl Wire for Request {
@@ -507,7 +511,7 @@ impl Wire for Reply {
                 .put(&13u8)
                 .put(&list.as_ref().map(|list| List(list.clone()))),
             Reply::Work(list) => out.put(&REPLY_WORK).put(&List(list.clone())),
-            Reply::Leaving => out.put(&15u8),
+            Reply::ShuttingDown => out.put(&15u8),
         };
     }
     fn take(input: &mut Decoder<'_>) -> Result<Self, Malformed> {
@@ -531,7 +535,7 @@ impl Wire for Reply {
             12 => Reply::Task(input.take()?),
             13 => Reply::Regions(input.take::<Option<List<Region>>>()?.map(|list| list.0)),
             REPLY_WORK => Reply::Work(input.take::<List<Work>>()?.0),
-            15 => Reply::Leaving,
+            15 => Reply::ShuttingDown,
             _ => return Err(Malformed),
         })
     }

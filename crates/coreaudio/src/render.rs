@@ -1,7 +1,10 @@
 use std::ffi::c_void;
+use std::sync::{Mutex, MutexGuard};
 
 use static_init::dynamic;
 
+use crate::Unit;
+use crate::mixer::Element;
 use crate::status::SUCCESS;
 use crate::stream::Format;
 
@@ -97,6 +100,30 @@ fn feed_silence(stream: sdl3::AudioStream, bytes: usize) {
     unsafe { sdl3::audio::put(stream, &zeros) };
 }
 
+fn lock(unit: &Mutex<Unit>) -> MutexGuard<'_, Unit> {
+    unit.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The output unit SDL is pulling, and the stream it pulls through.
+struct Device<'a> {
+    unit: &'a Mutex<Unit>,
+    stream: sdl3::AudioStream,
+}
+
+impl Device<'_> {
+    /// The unit while it still plays, which any callback may have ended.
+    fn playing(&self) -> Option<MutexGuard<'_, Unit>> {
+        let unit = lock(self.unit);
+        (unit.running && crate::stream::is_current(&unit.stream, self.stream)).then_some(unit)
+    }
+}
+
+/// Whether a guest may still be called on `device`'s behalf; `None` is a guest
+/// rendering for itself.
+fn wanted_by(device: Option<&Device>) -> bool {
+    device.is_none_or(|device| device.playing().is_some())
+}
+
 /// SDL wants `additional` more bytes: pull them from the guest.
 ///
 /// # Safety
@@ -112,18 +139,24 @@ pub unsafe extern "C" fn feed(
     if additional <= 0 {
         return;
     }
+    let _in_callback = crate::stream::in_callback();
     let Some(unit) = crate::unit_for(userdata) else {
         return;
     };
-    // The lock is held across the guest's callback deliberately: `AudioUnitStop`
-    // and `AudioComponentInstanceDispose` take it too, so a guest cannot free
-    // what it is being asked to fill.
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    if !unit.running {
-        return;
-    }
-    let (format, callback, source) = (unit.format, unit.callback, unit.source);
-    if callback.is_none() && source == 0 {
+    let device = Device {
+        unit: &unit,
+        stream,
+    };
+    // No lock is held across the guest's callback, which may stop this unit or
+    // set a parameter; a stop from another thread waits for `_calling` instead.
+    let (format, silent, _calling) = {
+        let Some(unit) = device.playing() else {
+            return;
+        };
+        let silent = unit.callback.is_none() && unit.source == 0;
+        (unit.format, silent, unit.calls.enter())
+    };
+    if silent {
         feed_silence(stream, additional as usize);
         return;
     }
@@ -145,6 +178,10 @@ pub unsafe extern "C" fn feed(
     let mut wanted = additional as usize;
     let mut scratch = vec![0u8; limit * frame_bytes];
     while wanted > 0 {
+        let (callback, source, mut played) = match device.playing() {
+            Some(unit) => (unit.callback, unit.source, unit.rendered),
+            None => return,
+        };
         let frames = (wanted / frame_bytes).clamp(1, limit);
         let filled = &mut scratch[..frames * frame_bytes];
         filled.fill(0);
@@ -152,10 +189,14 @@ pub unsafe extern "C" fn feed(
         // installs a callback instead. The connection wins, as CoreAudio's does.
         let rendered = match source {
             0 => match callback {
-                Some(callback) => pull(&mut unit.rendered, callback, format, frames, filled),
+                Some(callback) => {
+                    let rendered = pull(&mut played, callback, format, frames, filled);
+                    lock(&unit).rendered = played;
+                    rendered
+                }
                 None => false,
             },
-            source => render_from_unit(source, format, frames, filled, 0),
+            source => render_from_unit(source, Some(&device), format, frames, filled, 0),
         };
         if !rendered {
             // Silence for this slice, and carry on: returning here would leave
@@ -224,7 +265,7 @@ fn pull(
 
     let now = TimeStamp {
         sample_time: *rendered as f64,
-        host_time: 0,
+        host_time: crate::host_time(),
         rate_scalar: 1.0,
         flags: TIME_VALID,
         ..TimeStamp::default()
@@ -390,15 +431,14 @@ pub(crate) unsafe fn render_into_list(
     list: *mut AudioBufferList,
 ) -> i32 {
     let channels = format.channels_per_frame as usize;
-    // `render_from_unit` only produces interleaved 32-bit float, one or two
-    // channels; asking for anything else is refused there too.
-    if !format.is_float32() || !(1..=2).contains(&channels) {
+    // Refused in `render_from_unit` too.
+    if !renderable(&format) {
         report_unmixable(format);
         return crate::status::FORMAT_NOT_SUPPORTED;
     }
     let sample = size_of::<f32>();
     let mut rendered = vec![0u8; frames * channels * sample];
-    if !render_from_unit(handle, format, frames, &mut rendered, 0) {
+    if !render_from_unit(handle, None, format, frames, &mut rendered, 0) {
         return crate::status::NO_CONNECTION;
     }
 
@@ -445,6 +485,12 @@ pub(crate) unsafe fn render_into_list(
     SUCCESS
 }
 
+/// Whether [`render_from_unit`] can produce `format`: 32-bit float, one or two
+/// channels.
+pub(crate) fn renderable(format: &Format) -> bool {
+    format.is_float32() && (1..=2).contains(&format.channels_per_frame)
+}
+
 /// Render `frames` frames of `format` from the unit `handle` names.
 ///
 /// `into` arrives zeroed and is what the caller plays. `depth` is the guard
@@ -452,6 +498,7 @@ pub(crate) unsafe fn render_into_list(
 /// cycle in one would otherwise be an unbounded recursion on the audio thread.
 fn render_from_unit(
     handle: usize,
+    device: Option<&Device>,
     format: Format,
     frames: usize,
     into: &mut [u8],
@@ -463,13 +510,16 @@ fn render_from_unit(
     let Some(unit) = crate::unit_for(handle as *mut c_void) else {
         return false;
     };
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    match unit.kind {
+    let (kind, _calling) = {
+        let unit = lock(&unit);
+        (unit.kind, unit.calls.enter())
+    };
+    match kind {
         // An output unit plays into a device. One connected to another unit's
         // input is a graph this runtime cannot make sense of.
         crate::Kind::Output => false,
-        crate::Kind::Mixer => mix(&mut unit, format, frames, into, depth),
-        crate::Kind::Converter => convert(&mut unit, format, frames, into, depth),
+        crate::Kind::Mixer => mix(&unit, device, format, frames, into, depth),
+        crate::Kind::Converter => convert(&unit, device, format, frames, into, depth),
     }
 }
 
@@ -484,13 +534,15 @@ fn render_from_unit(
 /// than restarting at every buffer - which is a click per buffer, forty times a
 /// second.
 fn convert(
-    unit: &mut crate::Unit,
+    unit: &Mutex<Unit>,
+    device: Option<&Device>,
     format: Format,
     frames: usize,
     into: &mut [u8],
     depth: u32,
 ) -> bool {
-    let source_format = unit.input_format;
+    let state = lock(unit);
+    let source_format = state.input_format;
     let (in_channels, out_channels) = (
         source_format.channels_per_frame as usize,
         format.channels_per_frame as usize,
@@ -516,16 +568,25 @@ fn convert(
     // render call to every buffer, and a guest whose callback decodes a block
     // per call loses the rest of that block to it.
     // A varispeed consumes its input faster or slower by its rate.
-    let ratio = source_format.sample_rate * unit.varispeed.unwrap_or(1.0) / format.sample_rate;
-    let last = unit.phase + ratio * frames.saturating_sub(1) as f64;
+    let ratio = source_format.sample_rate * state.varispeed.unwrap_or(1.0) / format.sample_rate;
+    let last = state.phase + ratio * frames.saturating_sub(1) as f64;
     let between = last.fract() > 0.0;
     let needed = last.floor() as usize + 1 + between as usize;
 
-    let have = unit.pending.len() / in_channels;
-    if have < needed
-        && !fill_pending(unit, source_format, in_channels, needed - have, depth)
-        && unit.pending.is_empty()
-    {
+    let have = state.pending.len() / in_channels;
+    // Filling calls the guest, which may set this very unit's rate.
+    drop(state);
+    let filled = have >= needed
+        || fill_pending(
+            unit,
+            device,
+            source_format,
+            in_channels,
+            needed - have,
+            depth,
+        );
+    let mut unit = lock(unit);
+    if !filled && unit.pending.is_empty() {
         return false;
     }
 
@@ -575,7 +636,8 @@ fn sample_at(pending: &[f32], frame: usize, channels: usize, channel: usize, hav
 
 /// Pull `wanted` more input frames into the converter's pending buffer.
 fn fill_pending(
-    unit: &mut crate::Unit,
+    unit: &Mutex<Unit>,
+    device: Option<&Device>,
     source_format: Format,
     channels: usize,
     wanted: usize,
@@ -593,18 +655,27 @@ fn fill_pending(
     while left > 0 {
         let frames = left.min(FRAMES_PER_PULL);
         let mut scratch = vec![0u8; frames * frame_bytes];
-        let filled = match unit.source {
-            0 => match unit.callback {
-                Some(callback) => pull(
-                    &mut unit.rendered,
-                    callback,
-                    source_format,
-                    frames,
-                    &mut scratch,
-                ),
-                None => false,
+        let (callback, source, mut rendered) = {
+            let unit = lock(unit);
+            (unit.callback, unit.source, unit.rendered)
+        };
+        let filled = match source {
+            0 => match callback {
+                Some(callback) if wanted_by(device) => {
+                    let filled = pull(&mut rendered, callback, source_format, frames, &mut scratch);
+                    lock(unit).rendered = rendered;
+                    filled
+                }
+                _ => false,
             },
-            source => render_from_unit(source, source_format, frames, &mut scratch, depth + 1),
+            source => render_from_unit(
+                source,
+                device,
+                source_format,
+                frames,
+                &mut scratch,
+                depth + 1,
+            ),
         };
         if !filled {
             break;
@@ -614,7 +685,7 @@ fn fill_pending(
             report_unmixable(source_format);
             return false;
         };
-        unit.pending.extend_from_slice(&samples);
+        lock(unit).pending.extend_from_slice(&samples);
         left -= frames;
     }
     got_any
@@ -673,7 +744,14 @@ const MAX_GRAPH_DEPTH: u32 = 8;
 /// every unit here starts at. Anything else is refused rather than summed as if
 /// the bytes meant what this assumed, because a mixer that guesses wrong at the
 /// sample type plays full-scale noise.
-fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], depth: u32) -> bool {
+fn mix(
+    unit: &Mutex<Unit>,
+    device: Option<&Device>,
+    format: Format,
+    frames: usize,
+    into: &mut [u8],
+    depth: u32,
+) -> bool {
     let out_channels = format.channels_per_frame as usize;
     // As in [`convert`]: `into` is interleaved whatever the format says, since
     // it is this runtime's buffer and not one a guest laid out.
@@ -682,14 +760,17 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
         return false;
     }
 
-    // `Element` is `Copy`, so the elements are taken by value and the mixer's
-    // own state is not borrowed across the call into the guest - which may set
-    // a parameter on this very unit from its callback.
-    let mut elements = unit.inputs.clone();
+    let count = lock(unit).inputs.len();
     let mut scratch = vec![0u8; frames * size_of::<f32>() * MAX_BUFFERS];
     let mut voices = 0usize;
 
-    for element in &mut elements {
+    for index in 0..count {
+        // `Element` is `Copy`, so it is taken by value as its turn comes and
+        // the unit is not locked across the call into the guest - which may set
+        // a parameter on this very unit, or remove a later voice.
+        let Some(mut element) = lock(unit).inputs.get(index).copied() else {
+            break;
+        };
         let amplitude = element.amplitude();
         if amplitude == 0.0 || (element.callback.is_none() && element.source == 0) {
             continue;
@@ -701,20 +782,48 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
             continue;
         }
         let bytes = frames * channels * size_of::<f32>();
-        let piece = &mut scratch[..bytes];
+        let (piece, spare) = scratch.split_at_mut(bytes);
         piece.fill(0);
         let filled = match element.source {
             0 => match element.callback {
-                Some(callback) => pull(
-                    &mut element.rendered,
-                    callback,
-                    source_format,
-                    frames,
-                    piece,
-                ),
-                None => false,
+                Some(callback) if wanted_by(device) => {
+                    // A rate of zero is `kAudioStreamAnyRate`.
+                    let resampled = source_format.sample_rate > 0.0
+                        && source_format.sample_rate != format.sample_rate;
+                    let filled = match resampled {
+                        true => pull_resampled(
+                            &mut element,
+                            callback,
+                            device,
+                            format.sample_rate,
+                            frames,
+                            piece,
+                            &mut spare[..bytes],
+                        ),
+                        false => pull(
+                            &mut element.rendered,
+                            callback,
+                            source_format,
+                            frames,
+                            piece,
+                        ),
+                    };
+                    if let Some(input) = lock(unit).inputs.get_mut(index) {
+                        input.rendered = element.rendered;
+                        input.resampler = element.resampler;
+                    }
+                    filled
+                }
+                _ => false,
             },
-            source => render_from_unit(source, source_format, frames, piece, depth + 1),
+            // A unit renders at whatever rate it is asked for.
+            source => {
+                let wanted = Format {
+                    sample_rate: format.sample_rate,
+                    ..source_format
+                };
+                render_from_unit(source, device, wanted, frames, piece, depth + 1)
+            }
         };
         if !filled {
             continue;
@@ -733,11 +842,73 @@ fn mix(unit: &mut crate::Unit, format: Format, frames: usize, into: &mut [u8], d
         voices += 1;
     }
     note_voices(voices);
-    // The counters the pulls advanced are on the copies, so they go back.
-    for (element, updated) in unit.inputs.iter_mut().zip(&elements) {
-        element.rendered = updated.rendered;
+    lock(unit).rendered += frames as u64;
+    true
+}
+
+/// [`pull`] for a mixer element whose callback fills another rate than `rate`.
+///
+/// `input` is scratch as long as `into`: a callback is never asked for more
+/// frames at once than the slice has, which is what it sized its buffers by.
+///
+/// FIXME (ACCURACY): linear interpolation, as in [`convert`], with no filter
+/// against the aliasing of a voice brought down to a lower rate.
+fn pull_resampled(
+    element: &mut Element,
+    callback: Callback,
+    device: Option<&Device>,
+    rate: f64,
+    frames: usize,
+    into: &mut [u8],
+    input: &mut [u8],
+) -> bool {
+    const SAMPLE: usize = size_of::<f32>();
+    let channels = element.format.channels_per_frame as usize;
+    let ratio = element.format.sample_rate / rate;
+    let mut state = element.resampler;
+    let position = |frame: usize| element.resampler.phase + frame as f64 * ratio;
+    let needed = position(frames.saturating_sub(1)) as usize;
+    // Input frames stepped over, pulled, and read of the last pull.
+    let (mut passed, mut pulled, mut read) = (0, 0, 0);
+    for (frame, out) in into.chunks_exact_mut(channels * SAMPLE).enumerate() {
+        let at = position(frame);
+        while passed < at as usize {
+            if read == pulled {
+                if !wanted_by(device) {
+                    return false;
+                }
+                (pulled, read) = ((needed - passed).min(frames), 0);
+                let piece = &mut input[..pulled * channels * SAMPLE];
+                piece.fill(0);
+                if !pull(
+                    &mut element.rendered,
+                    callback,
+                    element.format,
+                    pulled,
+                    piece,
+                ) {
+                    return false;
+                }
+            }
+            state.before = state.after;
+            let from = &input[read * channels * SAMPLE..];
+            for (sample, bytes) in state.after[..channels]
+                .iter_mut()
+                .zip(from.chunks_exact(SAMPLE))
+            {
+                *sample = f32::from_ne_bytes(bytes.try_into().expect("four bytes"));
+            }
+            read += 1;
+            passed += 1;
+        }
+        let fraction = (at - passed as f64) as f32;
+        for (channel, bytes) in out.chunks_exact_mut(SAMPLE).enumerate() {
+            let (before, after) = (state.before[channel], state.after[channel]);
+            bytes.copy_from_slice(&(before + (after - before) * fraction).to_ne_bytes());
+        }
     }
-    unit.rendered += frames as u64;
+    state.phase = position(frames) - passed as f64;
+    element.resampler = state;
     true
 }
 
@@ -897,5 +1068,213 @@ mod tests {
         let mut buffer = *b"L1L2R1R2";
         interleave(&mut buffer, 2, 2, 2);
         assert_eq!(&buffer, b"L1R1L2R2");
+    }
+
+    /// Both channels climb by one a frame from one, times 1/1024.
+    unsafe extern "C" fn ramp(
+        _: *mut c_void,
+        _: *mut u32,
+        now: *const TimeStamp,
+        _: u32,
+        frames: u32,
+        list: *mut AudioBufferList,
+    ) -> i32 {
+        // SAFETY: the timestamp and the two planes of `frames` this crate passed.
+        unsafe {
+            for buffer in &(&(*list).buffers)[..2] {
+                assert_eq!(buffer.byte_size, frames * 4);
+                for frame in 0..frames as usize {
+                    let value = ((*now).sample_time as f32 + frame as f32 + 1.0) / 1024.0;
+                    buffer.data.cast::<f32>().add(frame).write(value);
+                }
+            }
+        }
+        SUCCESS
+    }
+
+    #[test]
+    fn a_voice_at_another_rate_keeps_its_speed_on_a_mixer() {
+        const FRAMES: usize = 256;
+        for rate in [22_050.0, 48_000.0, 192_000.0] {
+            let mut mixer = std::ptr::null_mut();
+            // SAFETY: this crate's own component and a writable slot.
+            unsafe { crate::AudioComponentInstanceNew(crate::mixer_component(), &mut mixer) };
+            lock(&crate::unit_for(mixer).unwrap()).inputs = vec![Element {
+                format: Format {
+                    sample_rate: rate,
+                    ..Format::default()
+                },
+                callback: Some(Callback {
+                    proc: ramp,
+                    ref_con: std::ptr::null_mut(),
+                }),
+                ..Default::default()
+            }];
+            for slice in 0..3 {
+                let mut out = [0u8; FRAMES * 8];
+                assert!(render_from_unit(
+                    mixer as usize,
+                    None,
+                    Format::default(),
+                    FRAMES,
+                    &mut out,
+                    0
+                ));
+                for (frame, got) in out.chunks_exact(8).enumerate() {
+                    let at = (slice * FRAMES + frame) as f64 * rate / 44_100.0;
+                    let got = f32::from_ne_bytes(got[4..].try_into().unwrap());
+                    let wanted = (at / 1024.0) as f32;
+                    assert!(
+                        (got - wanted).abs() < 1e-5,
+                        "{rate} {frame}: {got} {wanted}"
+                    );
+                }
+            }
+            // SAFETY: the unit made above.
+            unsafe { crate::AudioComponentInstanceDispose(mixer) };
+        }
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// What a test's render callback is handed as its cookie.
+    struct Seen {
+        output: *mut c_void,
+        mixer: *mut c_void,
+        calls: AtomicU32,
+        finished: AtomicBool,
+    }
+
+    /// A started output unit on a null stream, which SDL refuses and `feed`
+    /// accepts, pulling a mixer that has two voices calling `proc`.
+    fn playing_mixer(proc: Proc) -> &'static Seen {
+        let (mut output, mut mixer) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: this crate's own components and writable slots.
+        unsafe {
+            crate::AudioComponentInstanceNew(crate::output_component(), &mut output);
+            crate::AudioComponentInstanceNew(crate::mixer_component(), &mut mixer);
+        }
+        let seen: &'static Seen = Box::leak(Box::new(Seen {
+            output,
+            mixer,
+            calls: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        }));
+        let voice = crate::mixer::Element {
+            callback: Some(Callback {
+                proc,
+                ref_con: (&raw const *seen).cast_mut().cast(),
+            }),
+            ..Default::default()
+        };
+        lock(&crate::unit_for(mixer).unwrap()).inputs = vec![voice; 2];
+        assert!(crate::connect(mixer, output, 0));
+        let unit = crate::unit_for(output).unwrap();
+        let mut unit = lock(&unit);
+        // SAFETY: SDL ignores a null stream, including when it is destroyed.
+        unit.stream = Some(unsafe { crate::Stream::new(std::ptr::null_mut()) });
+        unit.running = true;
+        seen
+    }
+
+    /// Several slices' worth of `feed` on another thread; the receiver hears
+    /// when it returns.
+    fn feed_elsewhere(seen: &Seen) -> std::sync::mpsc::Receiver<()> {
+        let (done, returned) = std::sync::mpsc::channel();
+        let output = seen.output as usize;
+        std::thread::spawn(move || {
+            let bytes = 4 * FRAMES_PER_PULL * MAX_BUFFERS;
+            // SAFETY: as SDL calls it, on the stream `playing_mixer` set.
+            unsafe { feed(output as *mut c_void, std::ptr::null_mut(), bytes as i32, 0) };
+            let _ = done.send(());
+        });
+        returned
+    }
+
+    fn dispose(seen: &Seen) {
+        // SAFETY: the units `playing_mixer` made.
+        unsafe {
+            crate::AudioComponentInstanceDispose(seen.output);
+            crate::AudioComponentInstanceDispose(seen.mixer);
+        }
+    }
+
+    const SCOPE_INPUT: u32 = 1;
+
+    unsafe extern "C" fn turns_down_and_stops(
+        ref_con: *mut c_void,
+        _: *mut u32,
+        _: *const TimeStamp,
+        _: u32,
+        _: u32,
+        _: *mut AudioBufferList,
+    ) -> i32 {
+        // SAFETY: the leaked `Seen` this was installed with.
+        let seen = unsafe { &*ref_con.cast::<Seen>() };
+        seen.calls.fetch_add(1, Ordering::SeqCst);
+        let gain = crate::mixer::parameter::GAIN;
+        // SAFETY: the units calling this.
+        unsafe {
+            crate::AudioUnitSetParameter(seen.mixer, gain, SCOPE_INPUT, 0, -6.0, 0);
+            crate::AudioOutputUnitStop(seen.output)
+        }
+    }
+
+    #[test]
+    fn a_render_callback_can_set_a_parameter_and_stop_its_unit() {
+        let seen = playing_mixer(turns_down_and_stops);
+        for _ in 0..2 {
+            feed_elsewhere(seen)
+                .recv_timeout(LIMIT)
+                .expect("the callback deadlocked");
+            // Not the mixer's second voice either.
+            assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
+        }
+        let mixer = crate::unit_for(seen.mixer).unwrap();
+        assert_eq!(lock(&mixer).inputs[0].gain, -6.0);
+        dispose(seen);
+    }
+
+    /// Returns only some time after another thread has begun to stop the unit.
+    unsafe extern "C" fn outlasts_a_stop(
+        ref_con: *mut c_void,
+        _: *mut u32,
+        _: *const TimeStamp,
+        _: u32,
+        _: u32,
+        _: *mut AudioBufferList,
+    ) -> i32 {
+        // SAFETY: the leaked `Seen` this was installed with.
+        let seen = unsafe { &*ref_con.cast::<Seen>() };
+        let output = crate::unit_for(seen.output).unwrap();
+        seen.calls.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + LIMIT;
+        while Instant::now() < deadline && output.try_lock().is_ok_and(|unit| unit.running) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Time for a stop that does not wait to return too early.
+        std::thread::sleep(Duration::from_millis(20));
+        seen.finished.store(true, Ordering::SeqCst);
+        SUCCESS
+    }
+
+    #[test]
+    fn a_stop_from_another_thread_waits_for_the_render_callback() {
+        let seen = playing_mixer(outlasts_a_stop);
+        let returned = feed_elsewhere(seen);
+        let deadline = Instant::now() + LIMIT;
+        while seen.calls.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the callback never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: the unit `playing_mixer` made.
+        assert_eq!(unsafe { crate::AudioOutputUnitStop(seen.output) }, SUCCESS);
+        assert!(seen.finished.load(Ordering::SeqCst));
+        returned.recv_timeout(LIMIT).expect("feed returned");
+        assert_eq!(seen.calls.load(Ordering::SeqCst), 1);
+        dispose(seen);
     }
 }

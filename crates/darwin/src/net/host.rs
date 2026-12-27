@@ -4,6 +4,8 @@ use self::freebsd as imp;
 use self::linux as imp;
 #[cfg(target_os = "macos")]
 use self::macos as imp;
+#[cfg(target_os = "openbsd")]
+use self::openbsd as imp;
 
 pub use imp::*;
 pub use libc::MSG_NOSIGNAL;
@@ -20,7 +22,8 @@ mod linux {
     /// No `IP_RECVDSTADDR`: `IP_PKTINFO`'s header address stands in for it.
     pub const IP_RECVDSTADDR: Option<i32> = None;
     pub const IPV6_2292PKTINFO: Option<i32> = Some(libc::IPV6_2292PKTINFO);
-    pub const IP_RECVTOS: i32 = libc::IP_RECVTOS;
+    pub const IP_RECVTOS: Option<i32> = Some(libc::IP_RECVTOS);
+    pub const IP_RECVTTL: i32 = libc::IP_RECVTTL;
     /// A received TOS arrives under the send-side name.
     pub const IP_TOS_MESSAGE: i32 = libc::IP_TOS;
     pub const IPV6_JOIN_GROUP: i32 = libc::IPV6_ADD_MEMBERSHIP;
@@ -29,7 +32,9 @@ mod linux {
     /// `TCP_NOPUSH` is advisory. Mapped anyway: the failure modes are not
     /// comparable, as a refused option cost the write itself.
     pub const TCP_NOPUSH: i32 = libc::TCP_CORK;
-    pub const TCP_KEEPIDLE: i32 = libc::TCP_KEEPIDLE;
+    pub const TCP_KEEPIDLE: Option<i32> = Some(libc::TCP_KEEPIDLE);
+    pub const TCP_KEEPINTVL: Option<i32> = Some(libc::TCP_KEEPINTVL);
+    pub const TCP_KEEPCNT: Option<i32> = Some(libc::TCP_KEEPCNT);
     pub const TCP_NOTSENT_LOWAT: Option<i32> = Some(libc::TCP_NOTSENT_LOWAT);
     /// No `getsockopt` for bytes waiting to be sent; an ioctl answers it.
     pub const QUEUED_WRITE_IOCTL: Option<libc::c_ulong> = Some(libc::TIOCOUTQ as libc::c_ulong);
@@ -53,13 +58,16 @@ mod freebsd {
     pub const IP_RECVDSTADDR: Option<i32> = Some(libc::IP_RECVDSTADDR);
     /// Not declared for FreeBSD by the `libc` crate; refused rather than assumed.
     pub const IPV6_2292PKTINFO: Option<i32> = None;
-    pub const IP_RECVTOS: i32 = libc::IP_RECVTOS;
+    pub const IP_RECVTOS: Option<i32> = Some(libc::IP_RECVTOS);
+    pub const IP_RECVTTL: i32 = libc::IP_RECVTTL;
     pub const IP_TOS_MESSAGE: i32 = libc::IP_RECVTOS;
     pub const IPV6_JOIN_GROUP: i32 = libc::IPV6_JOIN_GROUP;
     pub const IPV6_LEAVE_GROUP: i32 = libc::IPV6_LEAVE_GROUP;
     /// Darwin's own `TCP_NOPUSH`, with Darwin's own advisory meaning.
     pub const TCP_NOPUSH: i32 = libc::TCP_NOPUSH;
-    pub const TCP_KEEPIDLE: i32 = libc::TCP_KEEPIDLE;
+    pub const TCP_KEEPIDLE: Option<i32> = Some(libc::TCP_KEEPIDLE);
+    pub const TCP_KEEPINTVL: Option<i32> = Some(libc::TCP_KEEPINTVL);
+    pub const TCP_KEEPCNT: Option<i32> = Some(libc::TCP_KEEPCNT);
     /// No FreeBSD counterpart; refused rather than mapped to a nearby option.
     pub const TCP_NOTSENT_LOWAT: Option<i32> = None;
     /// `FIONWRITE`, `_IOR('f', 119, int)`.
@@ -67,6 +75,38 @@ mod freebsd {
     pub const EAI_NODATA: Option<i32> = None;
     pub const SOCK_CLOEXEC: i32 = libc::SOCK_CLOEXEC;
     pub const SOCK_NONBLOCK: i32 = libc::SOCK_NONBLOCK;
+}
+
+#[cfg(target_os = "openbsd")]
+mod openbsd {
+    // Declared by OpenBSD's headers, and not by the `libc` crate.
+    pub const IP_OPTIONS: i32 = 1;
+    pub const IP_RECVOPTS: i32 = 5;
+    /// No `struct in_pktinfo` answer; refused, as on FreeBSD.
+    pub const IP_PKTINFO: Option<i32> = None;
+    pub const IP_RECVIF: Option<i32> = Some(30);
+    /// The same number and `struct in_addr` payload as on FreeBSD.
+    pub const IP_RECVDSTADDR: Option<i32> = Some(7);
+    pub const IPV6_2292PKTINFO: Option<i32> = None;
+    /// OpenBSD cannot report a received TOS.
+    pub const IP_RECVTOS: Option<i32> = None;
+    pub const IP_RECVTTL: i32 = 31;
+    pub const IP_TOS_MESSAGE: i32 = libc::IP_TOS;
+    pub const IPV6_JOIN_GROUP: i32 = 12;
+    pub const IPV6_LEAVE_GROUP: i32 = 13;
+    pub const TCP_NOPUSH: i32 = 0x10;
+    /// Keepalive timing is only system-wide here, through sysctl.
+    pub const TCP_KEEPIDLE: Option<i32> = None;
+    pub const TCP_KEEPINTVL: Option<i32> = None;
+    pub const TCP_KEEPCNT: Option<i32> = None;
+    pub const TCP_NOTSENT_LOWAT: Option<i32> = None;
+    /// `FIONWRITE` is not there.
+    pub const QUEUED_WRITE_IOCTL: Option<libc::c_ulong> = None;
+    pub const EAI_NODATA: Option<i32> = Some(-5);
+    pub const MSG_NOSIGNAL: i32 = 0x400;
+    pub const NOSIGPIPE_SOCKOPT: Option<i32> = None;
+    pub const SOCK_CLOEXEC: i32 = 0x8000;
+    pub const SOCK_NONBLOCK: i32 = 0x4000;
 }
 
 #[cfg(target_os = "macos")]
@@ -79,13 +119,16 @@ mod macos {
     pub const IP_RECVIF: Option<i32> = Some(20);
     pub const IP_RECVDSTADDR: Option<i32> = Some(7);
     pub const IPV6_2292PKTINFO: Option<i32> = Some(19);
-    pub const IP_RECVTOS: i32 = 27;
-    pub const IP_TOS_MESSAGE: i32 = IP_RECVTOS;
+    pub const IP_RECVTOS: Option<i32> = Some(27);
+    pub const IP_RECVTTL: i32 = 24;
+    pub const IP_TOS_MESSAGE: i32 = 27;
     pub const IPV6_JOIN_GROUP: i32 = 12;
     pub const IPV6_LEAVE_GROUP: i32 = 13;
     pub const TCP_NOPUSH: i32 = 0x04;
     /// Darwin's `TCP_KEEPALIVE` is the idle time, which others call `KEEPIDLE`.
-    pub const TCP_KEEPIDLE: i32 = 0x10;
+    pub const TCP_KEEPIDLE: Option<i32> = Some(0x10);
+    pub const TCP_KEEPINTVL: Option<i32> = Some(0x101);
+    pub const TCP_KEEPCNT: Option<i32> = Some(0x102);
     pub const TCP_NOTSENT_LOWAT: Option<i32> = Some(0x201);
     /// `SO_NWRITE` is a socket option here, not an ioctl.
     pub const QUEUED_WRITE_IOCTL: Option<libc::c_ulong> = None;
@@ -253,9 +296,21 @@ pub unsafe fn sendfile(file: i32, socket: i32, offset: &mut libc::off_t, count: 
     advance(rc < 0, moved, offset)
 }
 
+/// OpenBSD has no `sendfile`; refused as Darwin refuses a file it cannot send.
+#[cfg(target_os = "openbsd")]
+pub unsafe fn sendfile(
+    _file: i32,
+    _socket: i32,
+    _offset: &mut libc::off_t,
+    _count: usize,
+) -> isize {
+    crate::errno::set(libc::EOPNOTSUPP);
+    -1
+}
+
 /// The count a BSD `sendfile` reports through its out-parameter, as the
 /// return value Linux's gives, with `offset` moved past it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn advance(failed: bool, moved: libc::off_t, offset: &mut libc::off_t) -> isize {
     if failed && moved == 0 {
         return -1;

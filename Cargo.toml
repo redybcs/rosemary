@@ -65,7 +65,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pki-types = "1"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "cookies"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 static_init = "1.0.4"
 owned_ttf_parser = "0.25"
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }

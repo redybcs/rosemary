@@ -14,7 +14,7 @@ impl Gpu {
         drop(pools);
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
-            .query_count(2);
+            .query_count(crate::redraw::TIMES.end);
         // SAFETY: a well-formed create info on this live device.
         unsafe { self.device.create_query_pool(&info, None) }.unwrap_or(vk::QueryPool::null())
     }

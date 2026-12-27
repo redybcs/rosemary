@@ -8,14 +8,19 @@
 //! camera's world transform; then a pass into a drawable of the same size. It
 //! learns how far the camera turns per unit of mouse motion from the frames
 //! themselves, and does nothing until it has.
+//!
+//! The picture is made as NVIDIA's Reflex 2 Frame Warp was measured to make it;
+//! that library itself is not public. Unlike it, the newest camera is the
+//! mouse's motion through the learned sensitivity, not the program's own.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use ash::vk;
 use static_init::dynamic;
 
-use crate::gpu::{self, Gpu, GpuBuffer, GpuImage, ImageDescription};
+use crate::compute_pass::{self, Binding, ComputePass, barrier, copy_color, copy_depth, image};
+use crate::gpu::{self, Gpu, GpuBuffer, GpuImage};
 use crate::object;
 use crate::resource::Texture;
 
@@ -28,19 +33,19 @@ static ENABLED: bool = std::env::var("ROSEMARY_LATE_WARP").is_ok_and(|value| val
 
 /// `ROSEMARY_LATE_WARP_AHEAD`: how much of a refresh interval to predict the
 /// turn through past the warp, from how fast the mouse is moving, so the frame
-/// is aimed where the view will be when it is shown. `0` predicts nothing.
+/// is aimed where the view will be when it is shown. By default nothing is
+/// predicted, as Frame Warp does not.
 #[dynamic]
 static AHEAD: f32 = std::env::var("ROSEMARY_LATE_WARP_AHEAD")
     .ok()
     .and_then(|value| value.parse::<f32>().ok())
     .filter(|ahead| ahead.is_finite())
-    .map_or(DEFAULT_AHEAD, |ahead| ahead.clamp(0.0, MAX_AHEAD));
-const DEFAULT_AHEAD: f32 = 0.5;
+    .map_or(0.0, |ahead| ahead.clamp(0.0, MAX_AHEAD));
 const MAX_AHEAD: f32 = 2.0;
 /// The mouse's speed is its motion over this much of the recent past: long
 /// enough to span several reports, short enough to stop with the hand.
 const VELOCITY_WINDOW: std::time::Duration = std::time::Duration::from_millis(16);
-const MOTION_SAMPLES: usize = 64;
+const MOTION_SAMPLES: usize = 512;
 
 /// Recent odometer readings and when they were taken, for the mouse's speed.
 static MOTION: Mutex<std::collections::VecDeque<(std::time::Instant, [u32; 2])>> =
@@ -51,6 +56,159 @@ static REFRESH_RATE: AtomicU32 = AtomicU32::new(0);
 /// The refresh rate of the window the program is about to draw a frame for.
 pub(crate) fn note_refresh_rate(rate: f32) {
     REFRESH_RATE.store(rate.to_bits(), Ordering::Relaxed);
+}
+
+/// The display's own time between refreshes, once it is known.
+pub(crate) fn refresh_interval() -> Option<std::time::Duration> {
+    let rate = f32::from_bits(REFRESH_RATE.load(Ordering::Relaxed));
+    (rate > 0.0).then(|| std::time::Duration::from_secs_f32(1.0 / rate))
+}
+
+/// A frame was drawn again from a newer camera.
+pub(crate) fn note_redraw() {
+    state().status.redraws += 1;
+}
+
+/// The device took this many milliseconds for its scene, and for the rest.
+pub(crate) fn note_redraw_took(took: [f32; 2]) {
+    let status = &mut state().status;
+    status.redraws_timed += 1;
+    for (sum, took) in status.redraw_took.iter_mut().zip(took) {
+        *sum += took;
+    }
+    status.redraw_most = status.redraw_most.max(took[0] + took[1]);
+}
+
+/// What the program was made to wait for.
+#[derive(Clone, Copy)]
+pub(crate) enum Wait {
+    /// What it committed.
+    Work,
+    Drawable,
+    Reflex,
+}
+
+pub(crate) fn note_wait(of: Wait, time: std::time::Duration) {
+    // As long as this and it may be why a frame comes late.
+    if crate::redraw::on() && time > std::time::Duration::from_millis(2) {
+        let waited = &mut state().status.waited[of as usize];
+        waited.0 += 1;
+        waited.1 = waited.1.max(time.as_secs_f32() * 1000.0);
+    }
+}
+
+/// The program was let begin a frame early.
+pub(crate) fn note_early() {
+    state().status.early += 1;
+}
+
+/// A frame was drawn again until it might be what the program waited for.
+pub(crate) fn note_unasked() {
+    state().status.unasked += 1;
+}
+
+/// A frame took over from one drawn again that was `off` by this far and these
+/// radians, `late` or not.
+pub(crate) fn note_eased(off: f32, turn: [f32; 2], late: bool) {
+    let status = &mut state().status;
+    let turn = turn[0].hypot(turn[1]).to_degrees();
+    status.eased += 1;
+    status.late += u32::from(late);
+    for (sum, off) in status.off.iter_mut().zip([off, turn]) {
+        *sum += off;
+    }
+    for (most, off) in status.off_most.iter_mut().zip([off, turn]) {
+        *most = most.max(off);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn redraw_took_for_test() -> [f32; 2] {
+    let status = &state().status;
+    status
+        .redraw_took
+        .map(|sum| sum / status.redraws_timed.max(1) as f32)
+}
+
+/// Radians of yaw and pitch per odometer step, once known and while the mouse
+/// turns the camera.
+pub(crate) fn turning() -> Option<[f32; 2]> {
+    if !appkit::screen::pointer_is_captured() {
+        return None;
+    }
+    let (yaw, pitch) = state().calibration.gains()?;
+    Some([yaw, pitch])
+}
+
+/// Move the captured mouse, and give the program the motion at once.
+#[cfg(test)]
+pub(crate) fn move_mouse_for_test(dx: f32, dy: f32) {
+    arrived(dx, dy);
+    delivery().deliver([dx, dy]);
+}
+
+#[cfg(test)]
+pub(crate) fn redraws_for_test() -> u32 {
+    state().status.redraws
+}
+
+/// Milliseconds the mouse is averaged over while frames are drawn again. It is
+/// reported at its own times and in whole steps, so at a high refresh rate one
+/// frame would get more of its motion than the next. Half of this is added delay.
+#[dynamic]
+static MOUSE_SMOOTH: f32 = std::env::var("ROSEMARY_MOUSE_SMOOTH")
+    .ok()
+    .and_then(|value| value.trim().parse::<f32>().ok())
+    .filter(|ms| ms.is_finite())
+    .unwrap_or(8.0)
+    .clamp(0.0, 50.0);
+
+/// Where the mouse is, and how many steps behind that it is on average over the
+/// last while.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Mouse {
+    pub(crate) reading: [u32; 2],
+    pub(crate) behind: [f32; 2],
+}
+
+pub(crate) fn mouse() -> Mouse {
+    let motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    smoothed(
+        motion.iter().rev().copied(),
+        odometer(),
+        std::time::Instant::now(),
+        *MOUSE_SMOOTH / 1000.0,
+    )
+}
+
+/// `motion` is every reading so far, the newest first, and when it was made.
+fn smoothed(
+    motion: impl Iterator<Item = (std::time::Instant, [u32; 2])>,
+    reading: [u32; 2],
+    now: std::time::Instant,
+    seconds: f32,
+) -> Mouse {
+    let mut behind = [0.0; 2];
+    let mut until = 0.0;
+    let mut then = reading;
+    for (at, value) in motion {
+        let ago = now.saturating_duration_since(at).as_secs_f32().min(seconds);
+        for axis in 0..2 {
+            let steps = value[axis].wrapping_sub(reading[axis]) as i32 as f32;
+            behind[axis] += steps * (ago - until);
+        }
+        (until, then) = (ago, value);
+        if ago >= seconds {
+            break;
+        }
+    }
+    // Before all of it is as the oldest has it.
+    for axis in 0..2 {
+        let steps = then[axis].wrapping_sub(reading[axis]) as i32 as f32;
+        behind[axis] += steps * (seconds - until);
+        behind[axis] /= seconds.max(f32::MIN_POSITIVE);
+    }
+    Mouse { reading, behind }
 }
 
 /// Odometer steps per second over the last `VELOCITY_WINDOW`; zero once the
@@ -76,10 +234,10 @@ pub(crate) fn enabled() -> bool {
     *ENABLED
 }
 
-/// Whether to look for scenes and their cameras: to warp them, or to tell a
-/// client of `ROSEMARY_CONTROL_SOCKET`.
+/// Whether to look for scenes and their cameras: to warp them, to antialias
+/// them, or to tell a client of `ROSEMARY_CONTROL_SOCKET`.
 pub(crate) fn watching() -> bool {
-    enabled() || control::requested()
+    enabled() || crate::dlss::requested() || control::requested() || crate::redraw::on()
 }
 
 /// Odometer steps per unit of host relative motion: fixed point, so the
@@ -116,11 +274,99 @@ static ODOMETER: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// The device-visible copy the warp latches as it runs.
 static MAPPED: AtomicPtr<u32> = AtomicPtr::new(std::ptr::null_mut());
 
-fn moved(dx: f32, dy: f32) {
-    // A free cursor turns no camera.
-    if !appkit::screen::pointer_is_captured() {
+/// Motion the host has seen and the program has not been given yet.
+struct Step {
+    motion: [f32; 2],
+    /// The odometer once this motion was added.
+    after: [u32; 2],
+    at: std::time::Instant,
+}
+
+/// How far along the odometer the program itself is: the motion its cameras
+/// can have turned by, where the odometer runs ahead of its event loop.
+struct Delivered {
+    pending: std::collections::VecDeque<Step>,
+    reading: [u32; 2],
+}
+
+/// Motion SDL kept to itself never reaches the program; after this long it is
+/// taken as delivered.
+const DELIVERY_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// The compositor sends motion in steps of 1/256.
+const MOTION_STEP: f32 = 1.0 / 256.0;
+
+static DELIVERED: Mutex<Delivered> = Mutex::new(Delivered {
+    pending: std::collections::VecDeque::new(),
+    reading: [0; 2],
+});
+/// Whether [`arrived`] is told of motion, ahead of [`delivered`].
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+impl Delivered {
+    fn deliver(&mut self, motion: [f32; 2]) {
+        let same = |step: &Step| {
+            (0..2).all(|axis| (step.motion[axis] - motion[axis]).abs() <= MOTION_STEP)
+        };
+        if let Some(found) = self.pending.iter().position(same) {
+            self.reading = self.pending[found].after;
+            self.pending.drain(..=found);
+        }
+    }
+
+    fn settle(&mut self, now: std::time::Instant) {
+        while let Some(step) = self
+            .pending
+            .pop_front_if(|step| now.duration_since(step.at) > DELIVERY_LIMIT)
+        {
+            self.reading = step.after;
+        }
+    }
+}
+
+fn delivery() -> std::sync::MutexGuard<'static, Delivered> {
+    DELIVERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The compositor reported motion, which the program has yet to be given.
+fn arrived(dx: f32, dy: f32) {
+    // A free cursor turns no camera, and nor does the user's mouse while a
+    // client of `ROSEMARY_CONTROL_SOCKET` has the window's input.
+    if !appkit::screen::pointer_is_captured() || sdl3::claim::active() {
         return;
     }
+    let mut delivery = delivery();
+    moved(dx, dy);
+    delivery.pending.push_back(Step {
+        motion: [dx, dy],
+        after: odometer(),
+        at: std::time::Instant::now(),
+    });
+}
+
+/// The program is being given motion.
+fn delivered(dx: f32, dy: f32) {
+    if LISTENING.load(Ordering::Acquire) {
+        // This motion may have been read from the compositor just now.
+        sdl3::wayland::motion::catch_up();
+        delivery().deliver([dx, dy]);
+    } else if appkit::screen::pointer_is_captured() {
+        let mut delivery = delivery();
+        moved(dx, dy);
+        delivery.reading = odometer();
+    }
+}
+
+/// The odometer as far as the program has been given it.
+pub(crate) fn delivered_odometer() -> [u32; 2] {
+    if !watching() {
+        return [0; 2];
+    }
+    let mut delivery = delivery();
+    delivery.settle(std::time::Instant::now());
+    delivery.reading
+}
+
+fn moved(dx: f32, dy: f32) {
     let mapped = MAPPED.load(Ordering::Acquire);
     for (axis, delta) in [dx, dy].into_iter().enumerate() {
         let step = (delta * ODOMETER_SCALE).round() as i32 as u32;
@@ -139,7 +385,7 @@ fn moved(dx: f32, dy: f32) {
     motion.push_back((std::time::Instant::now(), odometer()));
 }
 
-fn odometer() -> [u32; 2] {
+pub(crate) fn odometer() -> [u32; 2] {
     [
         ODOMETER[0].load(Ordering::Relaxed),
         ODOMETER[1].load(Ordering::Relaxed),
@@ -149,13 +395,13 @@ fn odometer() -> [u32; 2] {
 /// A camera found in a frame's constants.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Camera {
-    right: [f32; 3],
-    up: [f32; 3],
-    back: [f32; 3],
-    position: [f32; 3],
-    fx: f32,
-    fy: f32,
-    near: f32,
+    pub(crate) right: [f32; 3],
+    pub(crate) up: [f32; 3],
+    pub(crate) back: [f32; 3],
+    pub(crate) position: [f32; 3],
+    pub(crate) fx: f32,
+    pub(crate) fy: f32,
+    pub(crate) near: f32,
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -225,6 +471,53 @@ impl Camera {
         })
     }
 
+    /// The rows of its view-projection for across, up and away.
+    pub(crate) fn rows(&self) -> [[f32; 4]; 3] {
+        let row = |axis: [f32; 3], scale: f32| {
+            let along: f64 = (0..3)
+                .map(|i| f64::from(axis[i]) * f64::from(self.position[i]))
+                .sum();
+            let [x, y, z] = axis.map(|v| v * scale);
+            [x, y, z, (-along * f64::from(scale)) as f32]
+        };
+        [
+            row(self.right, self.fx),
+            row(self.up, self.fy),
+            row(self.back, -1.0),
+        ]
+    }
+
+    /// The columns of its place in the world: right, up, back and position.
+    pub(crate) fn axis(&self, at: usize) -> [f32; 4] {
+        let [x, y, z] = [self.right, self.up, self.back, self.position][at];
+        [x, y, z, f32::from(u8::from(at == 3))]
+    }
+
+    /// Whether `other` looks from the same place in the same direction.
+    pub(crate) fn sees_as(&self, other: &Self) -> bool {
+        near3(self.back, other.back, 1e-4)
+            && near3(self.position, other.position, 1e-2)
+            && near(self.fx, other.fx, 1e-3)
+    }
+
+    /// This camera turned by `yaw` about the world's up and `pitch` about its
+    /// own right, `pivot` behind what it orbits, as `late_warp.comp` turns it.
+    pub(crate) fn turned(&self, yaw: f32, pitch: f32, pivot: f32) -> Self {
+        let (s, c) = yaw.sin_cos();
+        let about_up = |v: [f32; 3]| [c * v[0] + s * v[2], v[1], c * v[2] - s * v[0]];
+        let from = self.pitch();
+        let (s, c) = ((from + pitch).clamp(-PITCH_LIMIT, PITCH_LIMIT) - from).sin_cos();
+        let (up, forward) = (about_up(self.up), about_up(self.back.map(|b| -b)));
+        let back: [f32; 3] = std::array::from_fn(|i| -(forward[i] * c + up[i] * s));
+        Self {
+            right: about_up(self.right),
+            up: std::array::from_fn(|i| up[i] * c - forward[i] * s),
+            back,
+            position: std::array::from_fn(|i| self.position[i] + pivot * (back[i] - self.back[i])),
+            ..*self
+        }
+    }
+
     /// As [`control`] tells its clients.
     fn described(&self) -> control::frames::Camera {
         control::frames::Camera {
@@ -235,11 +528,18 @@ impl Camera {
         }
     }
 
-    fn yaw(&self) -> f32 {
+    /// Whether this view has nothing to do with `before`, a frame earlier.
+    pub(crate) fn cut_from(&self, before: &Self) -> bool {
+        let shift = sub(self.position, before.position);
+        dot(self.back, before.back) < CUT_RADIANS.cos()
+            || dot(shift, shift) > CUT_DISTANCE * CUT_DISTANCE
+    }
+
+    pub(crate) fn yaw(&self) -> f32 {
         (-self.back[0]).atan2(-self.back[2])
     }
 
-    fn pitch(&self) -> f32 {
+    pub(crate) fn pitch(&self) -> f32 {
         (-self.back[1]).clamp(-1.0, 1.0).asin()
     }
 }
@@ -255,15 +555,19 @@ pub(crate) struct Sighting {
 /// The images of a pass that may be a scene.
 #[derive(Clone, Copy)]
 pub(crate) struct Scene {
-    color: vk::Image,
-    depth: vk::Image,
-    width: u32,
-    height: u32,
+    pub(crate) color: vk::Image,
+    pub(crate) depth: vk::Image,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    /// How far DLSS had the viewport moved, in pixels.
+    pub(crate) jitter: [f32; 2],
 }
 
 /// A render pass being recorded that has a scene's shape.
 pub(crate) struct Candidate {
     scene: Scene,
+    /// How much motion the program had when it began the pass.
+    odometer: [u32; 2],
     sighting: Option<Sighting>,
 }
 
@@ -279,19 +583,28 @@ const COLOR_FORMATS: [vk::Format; 6] = [
 
 fn whole_image(texture: &Texture, level: u64, slice: u64) -> bool {
     let image = &texture.image;
-    level == 0
-        && slice == 0
-        && image.base_level == 0
-        && image.base_layer == 0
-        && image.samples == vk::SampleCountFlags::TYPE_1
+    level == 0 && slice == 0 && image.base_level == 0 && image.base_layer == 0
 }
 
-/// What of `descriptor` could be a scene: one-sample colour 0 and 32-bit
-/// depth of one size.
+/// What of `descriptor` could be a scene: colour 0 and 32-bit depth of one
+/// size, and of one sample for what reads them. Drawing again reads neither.
 pub(crate) fn candidate(descriptor: &crate::encoder::RenderPassDescriptor) -> Option<Candidate> {
     // Calibration needs the motion before there is any warp to make.
     static OBSERVING: std::sync::Once = std::sync::Once::new();
-    OBSERVING.call_once(|| appkit::cgevent::observe_mouse_motion(moved));
+    OBSERVING.call_once(|| {
+        if !enabled() && !crate::redraw::on() {
+            return;
+        }
+        appkit::cgevent::observe_mouse_motion(delivered);
+        let listening = sdl3::video::wayland_display().is_some_and(|display| {
+            sdl3::wayland::motion::observe(display, arrived, crate::redraw::pressed)
+        });
+        LISTENING.store(listening, Ordering::Release);
+        gpu::report_once(match listening {
+            true => "Late warp: reading the mouse as the compositor reports it",
+            false => "Late warp: reading the mouse only as often as the program does",
+        });
+    });
     let color = &descriptor.colors[0];
     let depth = &descriptor.depth;
     if color.texture.is_null() || depth.texture.is_null() {
@@ -305,35 +618,52 @@ pub(crate) fn candidate(descriptor: &crate::encoder::RenderPassDescriptor) -> Op
         )
     };
     let (c, d) = (&color_texture.image, &depth_texture.image);
+    let one = vk::SampleCountFlags::TYPE_1;
+    let readable = COLOR_FORMATS.contains(&c.format) && (c.samples, d.samples) == (one, one);
+    let redrawn = crate::redraw::on() && !enabled() && !crate::dlss::requested();
     let shaped = whole_image(color_texture, color.level, color.slice)
         && whole_image(depth_texture, depth.level, depth.slice)
-        && COLOR_FORMATS.contains(&c.format)
+        && (readable || redrawn)
         && matches!(
             d.format,
             vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT
         )
         && (c.width, c.height) == (d.width, d.height);
+    if !shaped && crate::redraw::on() && state().frame_size == Some((c.width, c.height)) {
+        gpu::report_once(format!(
+            "Not taken for a scene to draw again: {:?} of {:?} with {:?} of {:?}",
+            c.format, c.samples, d.format, d.samples
+        ));
+    }
     shaped.then_some(Candidate {
         scene: Scene {
             color: c.image,
             depth: d.image,
             width: c.width,
             height: c.height,
+            jitter: [0.0; 2],
         },
+        odometer: descriptor.odometer,
         sighting: None,
     })
 }
 
 impl Candidate {
-    /// Look for the camera in the `bytes` bound at vertex buffer 0.
-    pub(crate) fn look(&mut self, bytes: &[u8]) {
+    /// Look for the camera in the `bytes` bound at vertex buffer 0. The answer
+    /// is how far to move the pass's viewport, in pixels.
+    pub(crate) fn look(&mut self, bytes: &[u8]) -> [f32; 2] {
         if self.sighting.is_none() {
             self.sighting = Camera::recognize(bytes).map(|camera| Sighting {
                 camera,
-                odometer: odometer(),
+                odometer: self.odometer,
                 at: std::time::Instant::now(),
             });
+            let size = (self.scene.width, self.scene.height);
+            if self.sighting.is_some() && state().frame_size == Some(size) {
+                self.scene.jitter = crate::dlss::next_jitter();
+            }
         }
+        self.scene.jitter
     }
 
     pub(crate) fn wants_camera(&self) -> bool {
@@ -383,7 +713,7 @@ struct Calibration {
     announced: bool,
 }
 
-fn wrap_angle(angle: f32) -> f32 {
+pub(crate) fn wrap_angle(angle: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     (angle + PI).rem_euclid(TAU) - PI
 }
@@ -464,6 +794,26 @@ struct Status {
     cameras: u32,
     drawable_passes: u32,
     warps: u32,
+    /// Frames drawn again between the program's own.
+    redraws: u32,
+    /// Milliseconds the device took for those timed: scenes and the rest,
+    /// summed, and the longest of both.
+    redraws_timed: u32,
+    redraw_took: [f32; 2],
+    redraw_most: f32,
+    /// Frames that took over from one drawn again, how many came late, and how
+    /// far off, in distance and degrees, those before were: summed, and most.
+    eased: u32,
+    late: u32,
+    off: [f32; 2],
+    off_most: [f32; 2],
+    /// Frames let go of before the next had come.
+    unasked: u32,
+    /// Frames begun early for a button or key.
+    early: u32,
+    /// How often the program waited for each [`Wait`], and the longest, in
+    /// milliseconds.
+    waited: [(u32, f32); 3],
     /// Degrees each warp turned by, as far as the host had seen when it was
     /// recorded; the device latches a little more.
     turned: f32,
@@ -501,13 +851,28 @@ impl State {
         let agreement = |fit: &Fit| fit.xy * fit.xy / (fit.xx * fit.yy);
         gpu::report(format!(
             "Late warp: {} scene-shaped passes, {} with a frame-sized camera, {} drawable passes after one, \
-             {} warped, turning {:.2} deg on average and {:.2} at most, plus {:.2} predicted \
+             {} warped, {} drawn again between \
+             in {:.2} ms of scene and {:.2} of HUD, {:.2} at most, \
+             off by {:.3} and {:.3} deg, {:.2} and {:.2} deg at most, {} late, {} let go of, {} early; \
+             waits for work, a drawable and Reflex {:?} ms, turning {:.2} deg on average and {:.2} at most, plus {:.2} predicted \
              {:.1} ms ahead at {:.0} Hz; mouse {:?}, captured {}; yaw fit {:.1} samples agreeing {:.2}, \
              pitch fit {:.1} agreeing {:.2}, pivot {:.2}",
             s.candidates,
             s.cameras,
             s.drawable_passes,
             s.warps,
+            s.redraws,
+            s.redraw_took[0] / s.redraws_timed.max(1) as f32,
+            s.redraw_took[1] / s.redraws_timed.max(1) as f32,
+            s.redraw_most,
+            s.off[0] / s.eased.max(1) as f32,
+            s.off[1] / s.eased.max(1) as f32,
+            s.off_most[0],
+            s.off_most[1],
+            s.late,
+            s.unasked,
+            s.early,
+            s.waited,
             s.turned / s.warps.max(1) as f32,
             s.turned_most,
             s.predicted / s.warps.max(1) as f32,
@@ -544,6 +909,17 @@ static STATE: Mutex<State> = Mutex::new(State {
         cameras: 0,
         drawable_passes: 0,
         warps: 0,
+        redraws: 0,
+        redraws_timed: 0,
+        redraw_took: [0.0; 2],
+        redraw_most: 0.0,
+        eased: 0,
+        late: 0,
+        off: [0.0; 2],
+        off_most: [0.0; 2],
+        unasked: 0,
+        early: 0,
+        waited: [(0, 0.0); 3],
         turned: 0.0,
         turned_most: 0.0,
         predicted: 0.0,
@@ -565,6 +941,14 @@ pub(crate) fn note_drawable(image: vk::Image) {
         state.drawables.remove(0);
     }
     state.drawables.push(image);
+}
+
+/// One is about to be destroyed, and the driver may give its handle to an image
+/// that is none.
+pub(crate) fn forget_drawable(image: vk::Image) {
+    if watching() {
+        state().drawables.retain(|drawable| *drawable != image);
+    }
 }
 
 /// Whether `image` is one [`note_drawable`] was told of.
@@ -609,44 +993,36 @@ struct Params {
     lens: [f32; 4],
     gain: [f32; 4],
     base: [u32; 4],
-    history_right: [f32; 4],
-    history_back: [f32; 4],
-    history_offset: [f32; 4],
     /// Odometer steps the turn is predicted to add before the frame is shown.
     ahead: [f32; 4],
+    /// Which of [`STAGES`] this dispatch is, and a seed for the dither.
+    stage: [u32; 4],
 }
 
-/// A frame's scene as the warp copied it: what the next frame fills from.
-struct Frame {
-    source: GpuImage,
-    depth: GpuBuffer,
-}
+/// The shader's passes: find the nearest surface to land on each pixel, find
+/// where it came from, and make the picture.
+const STAGES: u32 = 3;
 
 struct Target {
     width: u32,
     height: u32,
-    /// This frame's copy goes to `frames[parity]`; the other is the last one.
-    frames: [Frame; 2],
+    /// The scene as it was drawn, and its depth.
+    source: GpuImage,
+    depth: GpuBuffer,
+    /// What landed on each pixel: a depth key and the index it came from.
+    landed: GpuBuffer,
     warped: GpuImage,
-    /// `sets[i]` reads `frames[i]` as this frame and the other as history.
-    sets: [vk::DescriptorSet; 2],
-    parity: usize,
+    pass: ComputePass<Params>,
     fresh: bool,
 }
 
 struct Warp {
     gpu: &'static Gpu,
-    sampler: vk::Sampler,
-    set_layout: vk::DescriptorSetLayout,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    pool: vk::DescriptorPool,
     /// The odometer as the host last wrote it, and as this frame's warp read it.
     mouse: GpuBuffer,
     latched: GpuBuffer,
     target: Option<Target>,
-    /// The camera of the frame last warped, and when, for the next to fill from.
-    history: Option<(Camera, std::time::Instant)>,
+    frames: u32,
 }
 
 // SAFETY: the handles are the device's, and only used under `WARP`'s lock.
@@ -657,123 +1033,9 @@ static WARP: Mutex<Option<Option<Warp>>> = Mutex::new(None);
 
 const WARPED_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const MOUSE_BYTES: u64 = 8;
-/// A frame older than this has moved on too far to fill a newer one from.
-const HISTORY_AGE: std::time::Duration = std::time::Duration::from_millis(100);
-
-fn image(gpu: &Gpu, (width, height): (u32, u32), usage: u64) -> Result<GpuImage, String> {
-    gpu.create_image(&ImageDescription {
-        image_type: vk::ImageType::TYPE_2D,
-        view_type: vk::ImageViewType::TYPE_2D,
-        format: WARPED_FORMAT,
-        width,
-        height,
-        depth: 1,
-        levels: 1,
-        layers: 1,
-        samples: 1,
-        usage,
-        cube: false,
-        components: vk::ComponentMapping::default(),
-    })
-}
 
 impl Warp {
     fn new(gpu: &'static Gpu) -> Result<Self, String> {
-        let device = &gpu.device;
-        let fail = |what: &str, error: vk::Result| format!("late warp {what}: {error:?}");
-        let pushed = std::mem::size_of::<Params>() as u32;
-        if gpu.limits.max_push_constants_size < pushed {
-            return Err(format!(
-                "the device holds {} bytes of push constants, the warp needs {pushed}",
-                gpu.limits.max_push_constants_size
-            ));
-        }
-        let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::MIRRORED_REPEAT)
-            .address_mode_v(vk::SamplerAddressMode::MIRRORED_REPEAT)
-            .address_mode_w(vk::SamplerAddressMode::MIRRORED_REPEAT)
-            .max_lod(0.0);
-        // SAFETY: well-formed create infos on this live device, here and below.
-        let sampler = unsafe { device.create_sampler(&sampler_info, None) }
-            .map_err(|e| fail("sampler", e))?;
-        let binding = |index: u32, kind: vk::DescriptorType| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(index)
-                .descriptor_type(kind)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        };
-        let bindings = [
-            binding(0, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-            binding(1, vk::DescriptorType::STORAGE_IMAGE),
-            binding(2, vk::DescriptorType::STORAGE_BUFFER),
-            binding(3, vk::DescriptorType::STORAGE_BUFFER),
-            binding(4, vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-            binding(5, vk::DescriptorType::STORAGE_BUFFER),
-        ];
-        let set_layout = unsafe {
-            device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                None,
-            )
-        }
-        .map_err(|e| fail("descriptor set layout", e))?;
-        let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(std::mem::size_of::<Params>() as u32)];
-        let set_layouts = [set_layout];
-        let layout = unsafe {
-            device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&push),
-                None,
-            )
-        }
-        .map_err(|e| fail("pipeline layout", e))?;
-        let words = ash::util::read_spv(&mut std::io::Cursor::new(data::LATE_WARP))
-            .map_err(|e| e.to_string())?;
-        let module = unsafe {
-            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-        }
-        .map_err(|e| fail("shader module", e))?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        let info = [vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(layout)];
-        let pipeline =
-            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }
-                .map_err(|(_, e)| fail("pipeline", e))?[0];
-        unsafe { device.destroy_shader_module(module, None) };
-        let sizes = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 4,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: 2,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 6,
-            },
-        ];
-        let pool = unsafe {
-            device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(2)
-                    .pool_sizes(&sizes),
-                None,
-            )
-        }
-        .map_err(|e| fail("descriptor pool", e))?;
         let mouse = gpu.create_buffer(MOUSE_BYTES)?;
         let latched = gpu.create_private_buffer(MOUSE_BYTES, gpu::Fill::Zero)?;
         let words = mouse.contents.cast::<u32>();
@@ -784,128 +1046,57 @@ impl Warp {
         MAPPED.store(words, Ordering::Release);
         Ok(Self {
             gpu,
-            sampler,
-            set_layout,
-            layout,
-            pipeline,
-            pool,
             mouse,
             latched,
             target: None,
-            history: None,
+            frames: 0,
         })
     }
 
     /// Make sure there is a target of this size.
     fn target_for(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let current = self
+        if self
             .target
             .as_ref()
-            .is_some_and(|t| (t.width, t.height) == (width, height));
-        if !current {
-            let gpu = self.gpu;
-            self.history = None;
-            if let Some(old) = self.target.take() {
-                // A resize, never a frame: what an upscaler waits for too.
-                gpu.wait_queue_idle();
-                for frame in old.frames {
-                    gpu.destroy_image(frame.source);
-                    gpu.destroy_buffer(frame.depth);
-                }
-                gpu.destroy_image(old.warped);
-                // SAFETY: the queue is idle, so no set from this pool is in use.
-                unsafe {
-                    gpu.device
-                        .reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())
-                }
-                .map_err(|e| format!("late warp descriptor pool reset: {e:?}"))?;
-            }
-            let frame = || -> Result<Frame, String> {
-                Ok(Frame {
-                    source: image(gpu, (width, height), gpu::USAGE_SHADER_READ)?,
-                    depth: gpu.create_private_buffer(
-                        u64::from(width) * u64::from(height) * 4,
-                        gpu::Fill::Overwritten,
-                    )?,
-                })
-            };
-            let frames = [frame()?, frame()?];
-            let warped = image(
-                gpu,
-                (width, height),
-                gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE,
-            )?;
-            let layouts = [self.set_layout, self.set_layout];
-            // SAFETY: a pool with room for exactly these sets.
-            let sets = unsafe {
-                gpu.device.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.pool)
-                        .set_layouts(&layouts),
-                )
-            }
-            .map_err(|e| format!("late warp descriptor sets: {e:?}"))?;
-            let sampled = |frame: &Frame| {
-                [vk::DescriptorImageInfo {
-                    sampler: self.sampler,
-                    image_view: frame.source.view,
-                    image_layout: vk::ImageLayout::GENERAL,
-                }]
-            };
-            let depths = |frame: &Frame| {
-                [vk::DescriptorBufferInfo {
-                    buffer: frame.depth.buffer,
-                    offset: 0,
-                    range: vk::WHOLE_SIZE,
-                }]
-            };
-            let written = [vk::DescriptorImageInfo {
-                sampler: vk::Sampler::null(),
-                image_view: warped.view,
-                image_layout: vk::ImageLayout::GENERAL,
-            }];
-            let mouse = [vk::DescriptorBufferInfo {
-                buffer: self.latched.buffer,
-                offset: 0,
-                range: MOUSE_BYTES,
-            }];
-            let infos: Vec<_> = (0..2)
-                .map(|i| {
-                    let (now, before) = (&frames[i], &frames[1 - i]);
-                    (sampled(now), depths(now), sampled(before), depths(before))
-                })
-                .collect();
-            let mut writes = Vec::new();
-            for (i, (scene, depth, history, history_depth)) in infos.iter().enumerate() {
-                let write = |binding: u32, kind: vk::DescriptorType| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[i])
-                        .dst_binding(binding)
-                        .descriptor_type(kind)
-                };
-                let image = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
-                let buffer = vk::DescriptorType::STORAGE_BUFFER;
-                writes.extend([
-                    write(0, image).image_info(scene),
-                    write(1, vk::DescriptorType::STORAGE_IMAGE).image_info(&written),
-                    write(2, buffer).buffer_info(depth),
-                    write(3, buffer).buffer_info(&mouse),
-                    write(4, image).image_info(history),
-                    write(5, buffer).buffer_info(history_depth),
-                ]);
-            }
-            // SAFETY: every set, view, buffer and sampler named is live.
-            unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
-            self.target = Some(Target {
-                width,
-                height,
-                frames,
-                warped,
-                sets: [sets[0], sets[1]],
-                parity: 0,
-                fresh: true,
-            });
+            .is_some_and(|t| (t.width, t.height) == (width, height))
+        {
+            return Ok(());
         }
+        let gpu = self.gpu;
+        if let Some(old) = self.target.take() {
+            // A resize, never a frame: what an upscaler waits for too.
+            gpu.wait_queue_idle();
+            gpu.destroy_image(old.source);
+            gpu.destroy_buffer(old.depth);
+            gpu.destroy_buffer(old.landed);
+            gpu.destroy_image(old.warped);
+        }
+        let texels = u64::from(width) * u64::from(height);
+        let source = image(gpu, WARPED_FORMAT, width, height)?;
+        let warped = image(gpu, WARPED_FORMAT, width, height)?;
+        let depth = gpu.create_private_buffer(texels * 4, gpu::Fill::Overwritten)?;
+        let landed = gpu.create_private_buffer(texels * 8, gpu::Fill::Overwritten)?;
+        let pass = ComputePass::new(
+            gpu,
+            data::LATE_WARP,
+            &[
+                Binding::Image(&source),
+                Binding::Image(&warped),
+                Binding::Buffer(&depth),
+                Binding::Buffer(&self.latched),
+                Binding::Buffer(&landed),
+            ],
+        )?;
+        self.target = Some(Target {
+            width,
+            height,
+            source,
+            depth,
+            landed,
+            warped,
+            pass,
+            fresh: true,
+        });
         Ok(())
     }
 
@@ -914,226 +1105,69 @@ impl Warp {
         &mut self,
         cb: vk::CommandBuffer,
         scene: Scene,
-        camera: Camera,
         mut params: Params,
     ) -> Result<(), String> {
-        let (pipeline, layout) = (self.pipeline, self.layout);
-        let (mouse, latched) = (self.mouse.buffer, self.latched.buffer);
-        let gpu = self.gpu;
-        let device = &gpu.device;
-        self.target_for(scene.width, scene.height)?;
-        // Only a frame through the same lens, and recent enough, fills this one.
-        let past = self.history.filter(|(before, at)| {
-            at.elapsed() < HISTORY_AGE
-                && near(before.fx, camera.fx, 1e-4 * camera.fx)
-                && near(before.fy, camera.fy, 1e-4 * camera.fy)
-                && near(before.near, camera.near, 1e-4 * camera.near)
-        });
-        if let Some((before, _)) = past {
-            let [x, y, z] = sub(before.position, camera.position);
-            let [rx, ry, rz] = before.right;
-            let [bx, by, bz] = before.back;
-            params.history_right = [rx, ry, rz, 1.0];
-            params.history_back = [bx, by, bz, 0.0];
-            params.history_offset = [x, y, z, 0.0];
-        }
+        let (width, height) = (scene.width, scene.height);
+        self.target_for(width, height)?;
+        self.frames = self.frames.wrapping_add(1);
+        let device = &self.gpu.device;
         let target = self.target.as_mut().expect("a target");
-        let frame = &target.frames[target.parity];
-        let memory = |src_stage, src_access, dst_stage, dst_access| {
-            // SAFETY: recording into a command buffer outside a render pass.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    cb,
-                    src_stage,
-                    dst_stage,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(src_access)
-                        .dst_access_mask(dst_access)],
-                    &[],
-                    &[],
-                )
-            }
-        };
-        let everything = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         if std::mem::take(&mut target.fresh) {
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let images = [
-                target.frames[0].source.image,
-                target.frames[1].source.image,
-                target.warped.image,
-            ];
-            let barriers = images.map(|image| {
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image)
-                    .subresource_range(range)
-                    .dst_access_mask(everything)
-            });
-            // SAFETY: as above.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    cb,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &barriers,
-                )
-            };
+            compute_pass::initialize(device, cb, &[&target.source, &target.warped]);
         }
-        // The scene's pass may have been left to order itself against later
-        // work; the warp is later work no tracker knows about.
-        memory(
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            everything,
-            vk::PipelineStageFlags::TRANSFER,
-            everything,
-        );
-        let color = vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let corners = [
-            vk::Offset3D { x: 0, y: 0, z: 0 },
-            vk::Offset3D {
-                x: scene.width as i32,
-                y: scene.height as i32,
-                z: 1,
-            },
-        ];
-        let blit = |from: vk::Image, to: vk::Image| {
-            let region = vk::ImageBlit::default()
-                .src_subresource(color)
-                .src_offsets(corners)
-                .dst_subresource(color)
-                .dst_offsets(corners);
-            // SAFETY: both images are live, whole and in the general layout.
-            unsafe {
-                device.cmd_blit_image(
-                    cb,
-                    from,
-                    vk::ImageLayout::GENERAL,
-                    to,
-                    vk::ImageLayout::GENERAL,
-                    &[region],
-                    vk::Filter::NEAREST,
-                )
-            }
-        };
-        blit(scene.color, frame.source.image);
-        let depth_region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::DEPTH,
-                ..color
-            })
-            .image_extent(vk::Extent3D {
-                width: scene.width,
-                height: scene.height,
-                depth: 1,
-            });
-        // SAFETY: the buffer holds a 32-bit depth texel per pixel.
+        barrier(device, cb);
+        copy_color(device, cb, scene.color, target.source.image, width, height);
+        copy_depth(device, cb, scene.depth, &target.depth, width, height);
+        // SAFETY: live buffers of these sizes, outside any render pass.
         unsafe {
-            device.cmd_copy_image_to_buffer(
-                cb,
-                scene.depth,
-                vk::ImageLayout::GENERAL,
-                frame.depth.buffer,
-                &[depth_region],
-            );
+            device.cmd_fill_buffer(cb, target.landed.buffer, 0, vk::WHOLE_SIZE, 0);
             // Latched once, so every pixel turns by the same motion.
             // FIXME (ACCURACY): this reads host memory the host may still be
             // writing, which Vulkan leaves unordered; that is the point of it.
             device.cmd_copy_buffer(
                 cb,
-                mouse,
-                latched,
+                self.mouse.buffer,
+                self.latched.buffer,
                 &[vk::BufferCopy::default().size(MOUSE_BYTES)],
             );
         }
-        memory(
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::AccessFlags::SHADER_READ,
-        );
-        // SAFETY: `Params` is plain old data of exactly the pushed size.
-        let push = unsafe {
-            std::slice::from_raw_parts(
-                (&params as *const Params).cast::<u8>(),
-                std::mem::size_of::<Params>(),
-            )
-        };
-        // SAFETY: the pipeline, layout and set are live and match.
-        unsafe {
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
-            device.cmd_bind_descriptor_sets(
-                cb,
-                vk::PipelineBindPoint::COMPUTE,
-                layout,
-                0,
-                &[target.sets[target.parity]],
-                &[],
-            );
-            device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, push);
-            device.cmd_dispatch(cb, scene.width.div_ceil(8), scene.height.div_ceil(8), 1);
+        barrier(device, cb);
+        for stage in 0..STAGES {
+            params.stage = [stage, self.frames, 0, 0];
+            target.pass.dispatch(cb, params, width, height);
+            barrier(device, cb);
         }
-        memory(
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::AccessFlags::SHADER_WRITE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::TRANSFER_READ,
-        );
-        blit(target.warped.image, scene.color);
-        memory(
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            everything,
-        );
-        target.parity = 1 - target.parity;
-        self.history = Some((camera, std::time::Instant::now()));
+        copy_color(device, cb, target.warped.image, scene.color, width, height);
+        barrier(device, cb);
         Ok(())
     }
 }
 
-/// Before the pass `descriptor` begins on `cb`: warp the last scene if this
-/// pass draws a frame of its size into a drawable.
+/// Before the pass `descriptor` begins on `cb`: antialias and warp the last
+/// scene if this pass draws a frame of its size into a drawable. The answer is
+/// that frame, if `ROSEMARY_TICK_FPS` is to draw it again, and not this to warp
+/// it: its camera, how far the mouse was then, and the drawable.
 pub(crate) fn before_pass(
     gpu: &'static Gpu,
     cb: vk::CommandBuffer,
     descriptor: &crate::encoder::RenderPassDescriptor,
-) {
+) -> Option<(Camera, [u32; 2], vk::Image)> {
     let texture = descriptor.colors[0].texture;
     if texture.is_null() {
-        return;
+        return None;
     }
     // SAFETY: only textures of this crate's are attached.
     let image = &unsafe { object::body_ref::<Texture>(texture) }.image;
-    let (scene, camera, params) = {
+    let (scene, sighting) = {
         let mut state = state();
         if !state.drawables.contains(&image.image) {
-            return;
+            return None;
         }
         state.frame_size = Some((image.width, image.height));
-        let Some((scene, sighting)) = state.pending.take() else {
-            return;
-        };
+        let (scene, sighting) = state.pending.take()?;
         state.status.drawable_passes += 1;
         if (scene.width, scene.height) != (image.width, image.height) {
-            return;
+            return None;
         }
         if control::requested() {
             let state = &mut *state;
@@ -1142,12 +1176,20 @@ pub(crate) fn before_pass(
                 .retain(|(shown, _)| *shown != image.image && state.drawables.contains(shown));
             state.shown.push((image.image, sighting.camera));
         }
-        if !enabled() || !appkit::screen::pointer_is_captured() {
-            return;
-        }
-        let Some((yaw, pitch)) = state.calibration.gains() else {
-            return;
-        };
+        (scene, sighting)
+    };
+    if crate::dlss::requested() {
+        // It carries its picture from frame to frame, so none is drawn twice.
+        crate::dlss::record(gpu, cb, &scene, sighting.camera);
+    } else if crate::redraw::on() {
+        return Some((sighting.camera, sighting.odometer, image.image));
+    }
+    if !enabled() || !appkit::screen::pointer_is_captured() {
+        return None;
+    }
+    let params = {
+        let mut state = state();
+        let (yaw, pitch) = state.calibration.gains()?;
         state.status.warps += 1;
         let now = odometer();
         let steps = |axis: usize| now[axis].wrapping_sub(sighting.odometer[axis]) as i32 as f32;
@@ -1168,11 +1210,8 @@ pub(crate) fn before_pass(
                 scene.width,
                 scene.height,
             ],
-            // Filled by `Warp::record`, which keeps the frame before.
-            history_right: [0.0; 4],
-            history_back: [0.0; 4],
-            history_offset: [0.0; 4],
             ahead: [0.0; 4],
+            stage: [0; 4],
         };
         let rate = f32::from_bits(REFRESH_RATE.load(Ordering::Relaxed));
         if rate > 0.0 {
@@ -1183,21 +1222,25 @@ pub(crate) fn before_pass(
             state.status.predicted += predicted.to_degrees();
             state.status.horizon = horizon;
         }
-        (scene, camera, params)
+        params
     };
     let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
-    let warp = warp.get_or_insert_with(|| match Warp::new(gpu) {
+    let slot = warp.get_or_insert_with(|| match Warp::new(gpu) {
         Ok(warp) => Some(warp),
         Err(reason) => {
             gpu::report_once(format!("Late warp off: {reason}"));
             None
         }
     });
-    if let Some(warp) = warp.as_mut()
-        && let Err(reason) = warp.record(cb, scene, camera, params)
+    if let Some(warp) = slot.as_mut()
+        && let Err(reason) = warp.record(cb, scene, params)
     {
-        gpu::report_once(format!("Late warp failed: {reason}"));
+        gpu::report_once(format!("Late warp off: {reason}"));
+        // Trying again would allocate again every frame. Work already
+        // submitted may still use what it holds.
+        std::mem::forget(slot.take());
     }
+    None
 }
 
 #[cfg(test)]
@@ -1238,6 +1281,179 @@ mod tests {
         bytes[40..44].copy_from_slice(&1.0f32.to_le_bytes());
         assert_eq!(Camera::recognize(&bytes), None);
         assert_eq!(Camera::recognize(&[0; CAMERA_BYTES]), None);
+    }
+
+    #[test]
+    fn a_program_is_as_far_as_the_motion_it_was_given() {
+        let now = std::time::Instant::now();
+        let step = |dx: f32, after: u32| Step {
+            motion: [dx, 0.0],
+            after: [after, 0],
+            at: now,
+        };
+        let mut delivered = Delivered {
+            pending: [step(1.0, 64), step(2.0, 192), step(1.0, 256)].into(),
+            reading: [0; 2],
+        };
+        delivered.deliver([1.0, 0.0]);
+        assert_eq!((delivered.reading, delivered.pending.len()), ([64, 0], 2));
+        // Motion never seen moves nothing; a skipped one goes with the next.
+        delivered.deliver([9.0, 0.0]);
+        assert_eq!(delivered.reading, [64, 0]);
+        delivered.deliver([1.0, 0.0]);
+        assert_eq!((delivered.reading, delivered.pending.len()), ([256, 0], 0));
+        delivered.pending.push_back(step(3.0, 448));
+        delivered.settle(now + DELIVERY_LIMIT / 2);
+        assert_eq!(delivered.reading, [256, 0]);
+        delivered.settle(now + DELIVERY_LIMIT * 2);
+        assert_eq!(delivered.reading, [448, 0]);
+    }
+
+    /// Warp a wall with a box before it, whose colours are their own pixel's
+    /// coordinates, and see where each pixel of the picture came from.
+    #[test]
+    fn a_smoothed_mouse_moves_evenly_and_gets_there() {
+        let start = std::time::Instant::now();
+        let at = |us: u64| start + std::time::Duration::from_micros(us);
+        // Forty steps every 0.9 ms, from ten milliseconds on for twenty.
+        let reports: Vec<_> = (0..22u32)
+            .map(|i| {
+                (
+                    at(10_000 + 900 * u64::from(i)),
+                    [40 * i, 0u32.wrapping_sub(40 * i)],
+                )
+            })
+            .collect();
+        let seen = |us: u64, seconds: f32| {
+            let past = reports
+                .iter()
+                .rev()
+                .filter(|(when, _)| *when <= at(us))
+                .copied();
+            let reading = past.clone().next().map_or([0; 2], |(_, reading)| reading);
+            let mouse = smoothed(past, reading, at(us), seconds);
+            [0, 1].map(|axis| mouse.reading[axis] as i32 as f32 + mouse.behind[axis])
+        };
+        let steps = |seconds: f32| -> Vec<f32> {
+            let frames: Vec<_> = (0..5)
+                .map(|i| seen(20_000 + 2000 * i, seconds)[0])
+                .collect();
+            frames.windows(2).map(|pair| pair[1] - pair[0]).collect()
+        };
+        let uneven = |steps: Vec<f32>| {
+            steps.iter().copied().fold(0.0, f32::max) - steps.iter().copied().fold(1e9, f32::min)
+        };
+        assert!(uneven(steps(0.0)) >= 39.0 && uneven(steps(0.008)) < 12.0);
+        // It stops where the mouse did, both ways.
+        assert_eq!(seen(60_000, 0.008), [840.0, -840.0]);
+        assert_eq!(seen(20_000, 0.0)[0], 440.0);
+    }
+
+    #[test]
+    fn warps_every_pixel_to_where_the_turned_camera_sees_it() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        let Some(gpu) = crate::compute_pass::testing::gpu() else {
+            return;
+        };
+        const SIZE: (u32, u32) = (640, 360);
+        const YAW: f32 = 0.03;
+        const PIVOT: f32 = 4.0;
+        let (width, height) = SIZE;
+        let near = 0.1;
+        let boxed = |x: u32, y: u32| (260..380).contains(&x) && (120..240).contains(&y);
+        let depth = |x: u32, y: u32| near / if boxed(x, y) { 6.0 } else { 20.0 };
+        let (fx, fy) = (0.8, 0.8 * width as f32 / height as f32);
+        // The shader's own arithmetic for a level camera looking down -z.
+        let lands = |x: u32, y: u32| {
+            let ndc = [
+                (x as f32 + 0.5) / width as f32 * 2.0 - 1.0,
+                1.0 - (y as f32 + 0.5) / height as f32 * 2.0,
+            ];
+            let (s, c) = YAW.sin_cos();
+            let (right, back) = ([c, 0.0, -s], [s, 0.0, c]);
+            let moved = sub(back, [0.0, 0.0, 1.0]).map(|v| v * PIVOT);
+            let nearness = depth(x, y) / near;
+            let seen = sub(
+                [ndc[0] / fx, ndc[1] / fy, -1.0],
+                moved.map(|m| m * nearness),
+            );
+            let away = -dot(back, seen);
+            [
+                (fx * dot(right, seen) / away * 0.5 + 0.5) * width as f32,
+                (0.5 - fy * seen[1] / away * 0.5) * height as f32,
+            ]
+        };
+        moved(1.0, 0.0);
+        let mut warp = Warp::new(gpu).unwrap();
+        let params = Params {
+            right: [1.0, 0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0, 0.0],
+            back: [0.0, 0.0, 1.0, 0.0],
+            lens: [fx, fy, near, PIVOT],
+            gain: [YAW / ODOMETER_SCALE, 0.0, PITCH_LIMIT, 0.0],
+            base: [0, 0, width, height],
+            ahead: [0.0; 4],
+            stage: [0; 4],
+        };
+        let scene = crate::compute_pass::testing::TestScene::new(gpu, width, height);
+        let texels = || (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let colors: Vec<_> = texels()
+            .map(|(x, y)| [x as f32, y as f32, 0.0, 1.0])
+            .collect();
+        let depths: Vec<_> = texels().map(|(x, y)| depth(x, y)).collect();
+        let picture = scene.run(&colors, &depths, |cb, scene| {
+            warp.record(cb, scene, params).unwrap()
+        });
+        let (mut kept, mut kept_in_box, mut worst) = (0, 0, 0.0f32);
+        for ((x, y), pixel) in texels().zip(&picture) {
+            let from = (pixel[0] as u32, pixel[1] as u32);
+            if from == (x, y) {
+                kept += 1;
+                // Well inside the box's new place, where nothing is hidden.
+                let corner = lands(260, 120);
+                let inside = |p: u32, start: f32| (p as f32 - start - 60.0).abs() < 40.0;
+                kept_in_box += u32::from(inside(x, corner[0]) && inside(y, corner[1]));
+                continue;
+            }
+            let at = lands(from.0, from.1);
+            let miss = (at[0] - x as f32 - 0.5)
+                .abs()
+                .max((at[1] - y as f32 - 0.5).abs());
+            worst = worst.max(miss);
+        }
+        eprintln!("kept {kept}, in the box {kept_in_box}, worst miss {worst} px");
+        assert!(worst <= 1.51, "a pixel came from {worst} pixels away");
+        assert_eq!(kept_in_box, 0, "pinholes opened in a whole surface");
+        // The revealed strips and the dither beside them, and no more.
+        assert!(kept > 0 && kept < (width * height / 4) as usize, "{kept}");
+    }
+
+    #[test]
+    fn the_users_mouse_does_not_count_while_a_client_has_the_input() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let window = sdl3::video::create_window(c"claimed", 64, 64, 0).expect("a dummy window");
+        // SAFETY: a flag; the program takes the pointer for mouse look.
+        unsafe { appkit::screen::CGAssociateMouseAndMouseCursorPosition(0) };
+        let pump = || while sdl3::video::poll().is_some() {};
+        let step = ODOMETER_SCALE as u32;
+        arrived(1.0, 0.0);
+        assert_eq!(odometer(), [step, 0]);
+
+        sdl3::claim::claim(sdl3::video::window_id(window));
+        pump();
+        assert!(sdl3::claim::active());
+        arrived(5.0, 5.0);
+        assert_eq!(odometer(), [step, 0]);
+
+        let (taken, _answer) = std::sync::mpsc::channel();
+        sdl3::claim::release(taken);
+        pump();
+        arrived(1.0, 0.0);
+        assert_eq!(odometer(), [2 * step, 0]);
     }
 
     #[test]

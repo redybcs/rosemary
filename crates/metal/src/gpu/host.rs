@@ -222,7 +222,7 @@ impl Gpu {
     fn import(&self, pages: &HostPages, start: u64, end: u64) -> Result<Import, String> {
         let host = self.host_import.as_ref().ok_or("no host memory import")?;
         #[cfg(test)]
-        if self.refuse_host_import {
+        if super::TEST_REFUSE_HOST_IMPORT.load(Ordering::Acquire) {
             return Err("refused for a test".into());
         }
         let size = end - start;

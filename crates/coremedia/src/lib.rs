@@ -1,5 +1,6 @@
 #![allow(clippy::missing_safety_doc)]
 
+mod attachment;
 pub mod block_buffer;
 pub mod format_description;
 mod h264;
@@ -30,6 +31,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
 
 exports::exports! {
     groups {
+        attachment,
         format_description,
         block_buffer,
         sample_buffer,

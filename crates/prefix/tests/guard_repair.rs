@@ -33,5 +33,11 @@ fn a_write_to_a_system_file_is_allowed_and_recorded() {
     // Recorded once, however often it is written.
     let text = std::fs::read_to_string(system::dirty_path(&prefix)).unwrap();
     assert_eq!(text.lines().count(), 1);
+
+    // Another start put it back, and another guest began a new list since.
+    system::clear_dirty(&prefix).unwrap();
+    system::mark(&system::dirty_path(&prefix), "/usr/lib").unwrap();
+    assert_eq!(prefix::ns::may_write(&system_file), Ok(()));
+    assert!(system::dirty(&prefix).contains("/usr/lib/libSystem.B.dylib"));
     let _ = std::fs::remove_dir_all(prefix.directory());
 }

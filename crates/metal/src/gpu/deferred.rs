@@ -45,12 +45,17 @@ pub struct Batch {
     written: HashMap<u64, Option<Vec<(u32, u32)>>>,
     /// Whether anything was recorded since the last barrier.
     unordered: bool,
+    /// Whether it writes an image made before it, which work already on the
+    /// queue may read.
+    rewrites: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Deferred {
     /// Lock order: the Vulkan queue, then this, then `in_flight`.
-    pending: Mutex<Option<Batch>>,
+    ///
+    /// In the order they were begun. Only the last is recorded into.
+    pending: Mutex<Vec<Batch>>,
     in_flight: Mutex<VecDeque<Batch>>,
 }
 
@@ -80,7 +85,7 @@ impl Batch {
         level: u32,
         slice: u32,
     ) {
-        self.images.insert(image);
+        self.rewrites |= self.images.insert(image);
         self.touch_heap(gpu, heap);
         self.order(gpu, vk::Handle::as_raw(image), Some((level, slice)));
     }
@@ -205,12 +210,45 @@ impl Gpu {
         &self,
         body: impl FnOnce(&Gpu, &mut Batch) -> Result<R, String>,
     ) -> Result<R, String> {
+        self.defer_apart(|_| false, body)
+    }
+
+    /// As [`Self::defer`], for an image just made that shares its memory with no
+    /// other: it is not to wait with what [`Self::flush_deferred_beside_frame`]
+    /// keeps back, or that would undo what has been drawn into it by then.
+    pub fn defer_fresh<R>(
+        &self,
+        body: impl FnOnce(&Gpu, &mut Batch) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.defer_apart(|last| last.rewrites, body)
+    }
+
+    /// As [`Self::defer`], for a write to `image`, which has fresh ones wait if
+    /// it is not one itself.
+    pub fn defer_write<R>(
+        &self,
+        image: vk::Image,
+        body: impl FnOnce(&Gpu, &mut Batch) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.defer_apart(|last| !last.rewrites && !last.images.contains(&image), body)
+    }
+
+    /// Into a batch of its own if it is to be `apart` from the last, which only
+    /// matters to frames that are drawn again.
+    fn defer_apart<R>(
+        &self,
+        apart: impl FnOnce(&Batch) -> bool,
+        body: impl FnOnce(&Gpu, &mut Batch) -> Result<R, String>,
+    ) -> Result<R, String> {
         self.retire_deferred();
         let mut pending = self.deferred.pending.lock().expect("deferred transfers");
-        if pending.is_none() {
-            *pending = Some(self.open_batch()?);
+        if pending
+            .last()
+            .is_none_or(|last| crate::redraw::on() && apart(last))
+        {
+            pending.push(self.open_batch()?);
         }
-        let batch = pending.as_mut().expect("just opened");
+        let batch = pending.last_mut().expect("just opened");
         let result = body(self, batch);
         crate::stats::count(crate::stats::Counter::DeferredTransfers);
         result
@@ -242,21 +280,25 @@ impl Gpu {
             doomed_buffers: Vec::new(),
             written: HashMap::new(),
             unordered: false,
+            rewrites: false,
         })
     }
 
-    /// Submit the pending batch, if any, ahead of whatever the caller submits
+    /// Submit the pending batches, if any, ahead of whatever the caller submits
     /// next. `queue` is the Vulkan queue, which the caller holds locked.
     pub(super) fn flush_deferred(&self, queue: vk::Queue) {
-        let Some(mut batch) = self
-            .deferred
-            .pending
-            .lock()
-            .expect("deferred transfers")
-            .take()
-        else {
-            return;
+        while self.flush_first(queue, |_| true) {}
+    }
+
+    /// Submit the first pending batch that is `wanted`, if there is one.
+    fn flush_first(&self, queue: vk::Queue, wanted: impl Fn(&Batch) -> bool) -> bool {
+        // Held until the batch is in `in_flight`: a destroy which found it in
+        // neither would free an image the device is about to write.
+        let mut pending = self.deferred.pending.lock().expect("deferred transfers");
+        let Some(at) = pending.iter().position(wanted) else {
+            return false;
         };
+        let mut batch = pending.remove(at);
         // The work submitted after the batch sees everything it wrote.
         batch.barrier(self);
         let command_buffer = batch.command_buffer();
@@ -281,6 +323,7 @@ impl Gpu {
                 .expect("deferred transfers")
                 .push_back(batch),
             Err(error) => {
+                drop(pending);
                 if error == vk::Result::ERROR_DEVICE_LOST {
                     crate::swapchain::record_device_loss(
                         self,
@@ -295,12 +338,32 @@ impl Gpu {
                 self.retire_batch(batch);
             }
         }
+        true
+    }
+
+    /// As [`Self::flush_deferred`], ahead of what draws or shows a frame again.
+    /// The program changes a texture once it has been told that the frame is
+    /// done, so what does waits until that is no longer drawn.
+    pub(super) fn flush_deferred_beside_frame(&self, queue: vk::Queue) {
+        let held = crate::redraw::holding();
+        while self.flush_first(queue, |batch| !held || !batch.rewrites) {}
+    }
+
+    /// Whether what lays out `image` waits for a frame drawn again.
+    #[cfg(test)]
+    pub(crate) fn waits_beside_frame(&self, image: vk::Image) -> bool {
+        let pending = self.deferred.pending.lock().expect("deferred transfers");
+        let of_it = |batch: &&Batch| batch.images.contains(&image);
+        pending
+            .iter()
+            .find(of_it)
+            .is_some_and(|batch| batch.rewrites)
     }
 
     /// Submit the pending batch now, taking the queue for it.
     fn flush_deferred_now(&self) {
         let queue = self.lock_queue();
-        self.flush_deferred(*queue);
+        self.flush_deferred_beside_frame(*queue);
     }
 
     /// Give back every batch the device has finished, oldest first.
@@ -358,8 +421,8 @@ impl Gpu {
         {
             let mut pending = self.deferred.pending.lock().expect("deferred transfers");
             if let Some(batch) = pending
-                .as_mut()
-                .filter(|batch| batch.images.contains(&image.image))
+                .iter_mut()
+                .find(|batch| batch.images.contains(&image.image))
             {
                 batch.doomed.push(image);
                 drop(pending);
@@ -390,8 +453,8 @@ impl Gpu {
         {
             let mut pending = self.deferred.pending.lock().expect("deferred transfers");
             if let Some(batch) = pending
-                .as_mut()
-                .filter(|batch| batch.buffers_named.contains(&buffer.buffer))
+                .iter_mut()
+                .find(|batch| batch.buffers_named.contains(&buffer.buffer))
             {
                 batch.doomed_buffers.push(buffer);
                 drop(pending);
@@ -410,5 +473,37 @@ impl Gpu {
             }
             None => Some(buffer),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_batch_on_its_way_to_the_device_is_never_out_of_sight() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+            return;
+        }
+        let gpu = crate::vulkan::adapters().unwrap()[0].gpu().unwrap();
+        let fence = gpu.defer(|_, batch| Ok(batch.context.fence)).unwrap();
+        // SAFETY: the batch has not been submitted, so nothing uses its fence.
+        unsafe { gpu.device.reset_fences(&[fence]) }.unwrap();
+
+        // Stop the move after the submission and before the batch lands.
+        let in_flight = gpu.deferred.in_flight.lock().unwrap();
+        let flush = std::thread::spawn(|| gpu.flush_deferred_now());
+        const FIVE_SECONDS: u64 = 5_000_000_000;
+        let submitted = gpu.wait_fence_timeout(fence, FIVE_SECONDS).unwrap();
+        let hidden = gpu.deferred.pending.try_lock().is_ok();
+        let landed = !in_flight.is_empty();
+        drop(in_flight);
+        flush.join().unwrap();
+        assert!(submitted, "the batch never reached the device");
+        assert!(!landed);
+        assert!(!hidden, "a destroy would have found the batch nowhere");
+        gpu.retire_deferred();
+        assert!(gpu.deferred.in_flight.lock().unwrap().is_empty());
     }
 }

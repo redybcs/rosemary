@@ -72,9 +72,10 @@ pub const KEYS: &[(&str, &str)] = &[
 ];
 
 /// `kSecTrustOptionAllowExpired`.
+///
+/// `kSecTrustOptionAllowExpiredRoot` (0x8) needs nothing: `webpki` never checks
+/// a root's dates.
 const ALLOW_EXPIRED: u32 = 0x1;
-/// `kSecTrustOptionAllowExpiredRoot`.
-const ALLOW_EXPIRED_ROOT: u32 = 0x8;
 
 enum Payload {
     Certificate(Vec<u8>),
@@ -862,7 +863,7 @@ fn evaluate<'a>(
                 };
             }
             Err(webpki::Error::CertExpired { not_after, .. })
-                if options & (ALLOW_EXPIRED | ALLOW_EXPIRED_ROOT) != 0 =>
+                if options & ALLOW_EXPIRED != 0 =>
             {
                 time = not_after;
             }
@@ -1314,6 +1315,24 @@ mod tests {
                 assert_eq!(SecTrustSetOCSPResponse(trust, response), UNIMPLEMENTED);
                 assert_eq!(SecTrustSetOCSPResponse(trust, std::ptr::null()), SUCCESS);
                 corefoundation::api::CFRelease(response);
+            }
+        });
+    }
+
+    #[test]
+    fn allowing_an_expired_root_does_not_allow_an_expired_leaf() {
+        const ALLOW_EXPIRED_ROOT: u32 = 0x8;
+        const CENTURIES: f64 = 300.0 * 365.0 * 24.0 * 60.0 * 60.0;
+        with_ssl_trust(&[SERVER], |status, trust| {
+            assert_eq!(status, SUCCESS);
+            // SAFETY: live objects, and no error asked for.
+            unsafe {
+                let late = foundation::timer::date_since_1970(CENTURIES) as CFTypeRef;
+                assert_eq!(SecTrustSetVerifyDate(trust, late), SUCCESS);
+                assert_eq!(SecTrustSetOptions(trust, ALLOW_EXPIRED_ROOT), SUCCESS);
+                assert_eq!(SecTrustEvaluateWithError(trust, std::ptr::null_mut()), 0);
+                assert_eq!(SecTrustSetOptions(trust, ALLOW_EXPIRED), SUCCESS);
+                assert_eq!(SecTrustEvaluateWithError(trust, std::ptr::null_mut()), 1);
             }
         });
     }

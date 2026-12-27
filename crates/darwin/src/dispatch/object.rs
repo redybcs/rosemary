@@ -44,6 +44,7 @@ impl Header {
     pub fn new(kind: Kind) -> Header {
         objc::arc::set_os_object_refcount(objc::arc::OsObjectRefcount {
             retain: |object| retain(object as u64),
+            try_retain: |object| try_retain(object as u64),
             // SAFETY: ARC releases only what it holds a reference to.
             release: |object| unsafe { release(object as u64) },
             count: |object| retain_count(object as u64),
@@ -113,6 +114,21 @@ pub fn retain(handle: u64) {
     }
 }
 
+/// Take one more reference unless the last has gone, answering whether it did:
+/// what loading a `__weak` reference needs.
+fn try_retain(handle: u64) -> bool {
+    // SAFETY: still in memory, as the weak table's lock guarantees.
+    let Some(h) = (unsafe { header(handle) }) else {
+        return false;
+    };
+    h.global.load(Ordering::Acquire)
+        || h.refs
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
+                (refs != 0).then_some(refs + 1)
+            })
+            .is_ok()
+}
+
 /// The reference count, as `-retainCount` reports it.
 pub fn retain_count(handle: u64) -> usize {
     // SAFETY: a live object, by the caller of the entry point above this.
@@ -139,11 +155,36 @@ pub unsafe fn release(handle: u64) {
     if h.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
+    objc::arc::clear_weak_references(handle as objc::object::Id);
+    // SAFETY: the last reference went just now. A source may still be in use
+    // inside, and disposes of itself after that.
+    unsafe {
+        match h.kind {
+            Kind::Source => super::source::released(handle),
+            _ => dispose(handle),
+        }
+    }
+}
+
+/// Free an object nothing refers to any more, and run its finalizer.
+///
+/// # Safety
+///
+/// `handle` is an object of this module's that nothing uses after this.
+pub(super) unsafe fn dispose(handle: u64) {
+    // SAFETY: the caller's guarantee.
+    let Some(h) = (unsafe { header(handle) }) else {
+        return;
+    };
     let (finalizer, context) = (
         h.finalizer.load(Ordering::Acquire),
         h.context.load(Ordering::Acquire),
     );
-    let target = super::queue::target(handle);
+    let target = match h.kind {
+        // SAFETY: still a source, until it is dropped below.
+        Kind::Source => unsafe { super::source::target(handle) },
+        _ => super::queue::target(handle),
+    };
     let target = if target == 0 {
         unsafe { super::queue::get_global_queue(0, 0) }
     } else {
@@ -151,8 +192,8 @@ pub unsafe fn release(handle: u64) {
     };
     retain(target);
     let kind = h.kind;
-    // SAFETY: the refcount reached zero, so this reference is the only one and the
-    // allocation is this module's own. Each arm names the type it was boxed as.
+    // SAFETY: nothing else refers to it, by the caller, and the allocation is this
+    // module's own. Each arm names the type it was boxed as.
     unsafe {
         match kind {
             Kind::Queue => drop(Box::from_raw(handle as *mut super::queue::Queue)),
@@ -277,6 +318,26 @@ mod tests {
             objc::arc::release(queue as objc::object::Id);
         }
         wait_finalized(&finalized);
+    }
+
+    /// A `__weak dispatch_queue_t` loads nil from the last release on, also
+    /// before that release has nulled it, and is nulled by it.
+    #[test]
+    fn a_weak_reference_ends_with_the_last_release() {
+        let queue = super::super::queue::create_serial("weak test");
+        let mut slot: objc::object::Id = std::ptr::null_mut();
+        objc::arc::store_weak(&mut slot, queue as objc::object::Id);
+        assert_eq!(objc::arc::load_weak_retained(&mut slot) as u64, queue);
+        // SAFETY: a live object of this module's, its count put back by hand.
+        unsafe {
+            release(queue);
+            let refs = &header(queue).expect("header").refs;
+            assert_eq!(refs.swap(0, Ordering::AcqRel), 1);
+            assert!(objc::arc::load_weak_retained(&mut slot).is_null());
+            assert_eq!(refs.swap(1, Ordering::AcqRel), 0);
+            release(queue);
+        }
+        assert!(slot.is_null());
     }
 
     /// ARC balances `dispatch_get_main_queue()` with an `objc_release` the

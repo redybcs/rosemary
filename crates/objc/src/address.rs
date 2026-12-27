@@ -70,8 +70,36 @@ impl<V> ShardedAddressMap<V> {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The shards holding `a` and `b`, write-locked in the same order whoever
+    /// asks. The second is `None` when the first holds both.
+    #[allow(clippy::type_complexity)]
+    pub fn write_pair(
+        &self,
+        a: usize,
+        b: usize,
+    ) -> (
+        RwLockWriteGuard<'_, AddressMap<V>>,
+        Option<RwLockWriteGuard<'_, AddressMap<V>>>,
+    ) {
+        match Self::index(a).cmp(&Self::index(b)) {
+            std::cmp::Ordering::Equal => (self.write(a), None),
+            std::cmp::Ordering::Less => {
+                let first = self.write(a);
+                (first, Some(self.write(b)))
+            }
+            std::cmp::Ordering::Greater => {
+                let second = self.write(b);
+                (self.write(a), Some(second))
+            }
+        }
+    }
+
     fn shard(&self, address: usize) -> &RwLock<AddressMap<V>> {
-        &self.shards[(mix(address as u64) >> 58) as usize % SHARDS]
+        &self.shards[Self::index(address)]
+    }
+
+    fn index(address: usize) -> usize {
+        (mix(address as u64) >> 58) as usize % SHARDS
     }
 }
 

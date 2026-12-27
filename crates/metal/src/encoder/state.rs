@@ -295,6 +295,10 @@ impl Encoder {
             self.late_warp_buffer = buffer;
             self.look_for_camera(offset);
         }
+        if index < 2 && crate::redraw::on() {
+            self.redraw_buffers[stage][index] = buffer;
+            self.note_moving(stage, index, offset);
+        }
         if self.captures_constants() {
             self.capture_buffers
                 .retain(|(slot, _)| *slot != (stage, index));
@@ -309,10 +313,15 @@ impl Encoder {
         } else {
             // SAFETY: only a buffer of this crate's is ever bound.
             let body = unsafe { object::body_ref::<Buffer>(buffer) };
+            let (device, base) = self
+                .command()
+                .own_copy(buffer)
+                .unwrap_or_else(|| (body.device_buffer(), 0));
             BufferBinding {
-                buffer: body.device_buffer(),
-                offset,
-                end: body.inner.length,
+                buffer: device,
+                base,
+                offset: base + offset,
+                end: base + body.inner.length,
                 range: vk::WHOLE_SIZE,
                 uploaded: false,
                 object: buffer,
@@ -330,6 +339,9 @@ impl Encoder {
         if self.late_warp.is_some() && (stage, index) == (VERTEX, 0) {
             self.look_for_camera(offset);
         }
+        if index < 2 && crate::redraw::on() {
+            self.note_moving(stage, index, offset);
+        }
         if self.captures_constants()
             && let Some(&(_, buffer)) = self
                 .capture_buffers
@@ -340,7 +352,7 @@ impl Encoder {
         }
         self.dirty.insert(Table::Buffers, stage, index);
         let slot = &mut self.buffers[stage][index];
-        slot.offset = offset;
+        slot.offset = slot.base + offset;
         // Metal allows this only on a buffer set with `-setBuffer:`. On a
         // `-setBytes:` copy it would move a dynamic offset past the bytes the
         // chunk was written with, so it stays an ordinary descriptor.
@@ -360,6 +372,7 @@ impl Encoder {
         if let Some(slot) = self.buffers[stage].get_mut(index) {
             *slot = BufferBinding {
                 buffer,
+                base: 0,
                 offset,
                 end: offset + length,
                 range: length,
@@ -405,7 +418,47 @@ impl Encoder {
         let bytes = unsafe {
             std::slice::from_raw_parts(inner.contents.add(offset as usize), length as usize)
         };
-        candidate.look(bytes);
+        let jitter = candidate.look(bytes);
+        self.viewports.set_jitter(jitter);
+    }
+
+    /// `ROSEMARY_TICK_FPS`: remember what may be a camera at `offset` of the
+    /// buffer at slot 0 of `stage`, or bodies' places at vertex slot 1.
+    fn note_moving(&mut self, stage: usize, index: usize, offset: u64) {
+        let buffer = self.redraw_buffers[stage][index];
+        if buffer.is_null() || !(index == 0 || stage == VERTEX) || self.kind != Kind::Render {
+            return;
+        }
+        // SAFETY: only a buffer of this crate's is ever bound.
+        let body = unsafe { object::body_ref::<Buffer>(buffer) };
+        let inner = &body.inner;
+        if inner.contents.is_null() || offset >= inner.length {
+            return;
+        }
+        // SAFETY: the mapping covers `inner.length` bytes, and the command
+        // buffer keeps the buffer for as long as its frame is held.
+        let own = self.command().own_copy(buffer);
+        let copied = own.is_some() || body.device_copy().is_some();
+        let (at, length, device) = unsafe {
+            (
+                inner.contents.add(offset as usize),
+                (inner.length - offset) as usize,
+                match own {
+                    Some((copy, base)) => (copy, base + offset),
+                    None => body.device_range(offset, inner.length - offset),
+                },
+            )
+        };
+        let drawing = &mut self.command().drawing;
+        // SAFETY: as above.
+        match index {
+            0 => unsafe { crate::redraw::Block::camera_at(at, length, device, copied) }
+                .into_iter()
+                .for_each(|block| drawing.note_camera(block)),
+            _ => unsafe { crate::redraw::Block::bodies_at(at, length, device, copied) }
+                .into_iter()
+                .for_each(|block| drawing.note_bodies(block)),
+        }
     }
 
     /// Whether this pass is captured and has a depth target: a 3D pass, whose

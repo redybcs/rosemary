@@ -136,6 +136,11 @@ fn initialize() -> Result<State, String> {
     let available = unsafe { entry.enumerate_instance_extension_properties(None) }
         .map_err(|error| format!("vkEnumerateInstanceExtensionProperties failed: {error:?}"))?;
     let (surface_extensions, flags) = instance_extensions(&available);
+    // The Vulkan loader asks for Smooth Motion's layer by its bare file name,
+    // which finds the copy already open.
+    if crate::swapchain::smooth_motion() && driver_library(c"libnvidia-present.so").is_null() {
+        crate::gpu::report("Smooth Motion off: the driver has no libnvidia-present.so");
+    }
     let enabled = surface_extensions
         .iter()
         .map(|name| name.as_ptr())
@@ -201,6 +206,7 @@ fn initialize() -> Result<State, String> {
             );
             Some((
                 adapter_rank(&properties, &memory),
+                (properties.vendor_id, properties.device_id),
                 Adapter {
                     handle: handle.as_raw() as usize,
                     name,
@@ -215,10 +221,26 @@ fn initialize() -> Result<State, String> {
     // Vulkan does not promise any useful enumeration order. Metal's default
     // device is the first adapter below, so prefer dedicated graphics hardware
     // and use capacity as a deterministic performance proxy within each class.
-    adapters.sort_by(|(left, _), (right, _)| right.cmp(left));
+    adapters.sort_by(|(left, ..), (right, ..)| right.cmp(left));
+    if let Ok(text) = std::env::var(DEVICE_CHOICE_VARIABLE) {
+        match DeviceChoice::parse(&text) {
+            Some(choice) if put_chosen_first(&mut adapters, |(_, ids, _)| *ids, choice) => {
+                eprintln!(
+                    "rosemary: Metal: {DEVICE_CHOICE_VARIABLE} chose {}",
+                    adapters[0].2.name
+                );
+            }
+            Some(_) => eprintln!(
+                "rosemary: Metal: {DEVICE_CHOICE_VARIABLE}={text} names no Vulkan device; using the default"
+            ),
+            None => eprintln!(
+                "rosemary: Metal: {DEVICE_CHOICE_VARIABLE}={text} is not vendor:device[:n] in hex; using the default"
+            ),
+        }
+    }
     let adapters = adapters
         .into_iter()
-        .map(|(_, adapter)| adapter)
+        .map(|(.., adapter)| adapter)
         .collect::<Vec<_>>();
     if adapters.is_empty() {
         // SAFETY: no child objects were created from the instance.
@@ -239,6 +261,58 @@ fn initialize() -> Result<State, String> {
         entry,
         adapters,
     })
+}
+
+/// Names the GPU that becomes Metal's default device, for a machine whose
+/// best-ranked adapter is not the one the user wants to play on.
+const DEVICE_CHOICE_VARIABLE: &str = "ROSEMARY_METAL_DEVICE";
+
+/// A GPU by its PCI vendor and device ids, and which of several equal cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeviceChoice {
+    vendor: u32,
+    device: u32,
+    index: usize,
+}
+
+impl DeviceChoice {
+    /// `vendor:device[:n]`: the ids in hex as `lspci -nn` prints them, and
+    /// `n` counting equal cards from zero in rank order.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().split(':');
+        let vendor = u32::from_str_radix(parts.next()?, 16).ok()?;
+        let device = u32::from_str_radix(parts.next()?, 16).ok()?;
+        let index = match parts.next() {
+            Some(index) => index.parse().ok()?,
+            None => 0,
+        };
+        parts.next().is_none().then_some(Self {
+            vendor,
+            device,
+            index,
+        })
+    }
+}
+
+/// Move the chosen adapter to the front and leave the rest in rank order.
+/// Whether any adapter matched.
+fn put_chosen_first<T>(
+    adapters: &mut Vec<T>,
+    ids: impl Fn(&T) -> (u32, u32),
+    choice: DeviceChoice,
+) -> bool {
+    let Some(position) = adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, adapter)| ids(adapter) == (choice.vendor, choice.device))
+        .nth(choice.index)
+        .map(|(position, _)| position)
+    else {
+        return false;
+    };
+    let chosen = adapters.remove(position);
+    adapters.insert(0, chosen);
+    true
 }
 
 fn adapter_rank(
@@ -352,6 +426,36 @@ pub(crate) fn instance() -> Option<&'static Instance> {
 pub fn instance_handle() -> Option<u64> {
     use vk::Handle;
     Some(STATE.get()?.as_ref().ok()?.instance.handle().as_raw())
+}
+
+/// The raw `VkInstance` with `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr`,
+/// for a library which calls Vulkan itself.
+pub(crate) fn loader() -> Option<(
+    vk::Instance,
+    vk::PFN_vkGetInstanceProcAddr,
+    vk::PFN_vkGetDeviceProcAddr,
+)> {
+    let state = STATE.get()?.as_ref().ok()?;
+    Some((
+        state.instance.handle(),
+        state.entry.static_fn().get_instance_proc_addr,
+        state.instance.fp_v1_0().get_device_proc_addr,
+    ))
+}
+
+/// Open a library of the graphics driver's, which NixOS keeps outside every
+/// default search path; null where there is none.
+pub(crate) fn driver_library(name: &CStr) -> *mut std::ffi::c_void {
+    let nixos = CString::new([b"/run/opengl-driver/lib/", name.to_bytes()].concat())
+        .expect("a name without NULs");
+    // SAFETY: NUL-terminated names of the driver's own libraries.
+    unsafe {
+        let found = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
+        match found.is_null() {
+            true => libc::dlopen(nixos.as_ptr(), libc::RTLD_NOW),
+            false => found,
+        }
+    }
 }
 
 /// SDL must load the same implementation that owns our instance.
@@ -692,6 +796,84 @@ mod tests {
             adapter_rank(&discrete, &discrete_memory)
                 > adapter_rank(&integrated, &integrated_memory)
         );
+    }
+
+    #[test]
+    fn device_choice_reads_hex_ids_and_an_optional_index() {
+        assert_eq!(
+            DeviceChoice::parse("10de:2d04"),
+            Some(DeviceChoice {
+                vendor: 0x10de,
+                device: 0x2d04,
+                index: 0
+            })
+        );
+        assert_eq!(
+            DeviceChoice::parse("8086:4680:1"),
+            Some(DeviceChoice {
+                vendor: 0x8086,
+                device: 0x4680,
+                index: 1
+            })
+        );
+        assert_eq!(DeviceChoice::parse("nvidia"), None);
+        assert_eq!(DeviceChoice::parse("10de"), None);
+        assert_eq!(DeviceChoice::parse("10de:2d04:0:0"), None);
+    }
+
+    #[test]
+    fn chosen_device_moves_first_and_keeps_the_rest_in_rank_order() {
+        let ranked = [(0x10de, 0x2d04), (0x1002, 0x1638), (0x8086, 0x4680)];
+        let choice = |vendor, device, index| DeviceChoice {
+            vendor,
+            device,
+            index,
+        };
+
+        let mut adapters = ranked.to_vec();
+        assert!(put_chosen_first(
+            &mut adapters,
+            |ids| *ids,
+            choice(0x8086, 0x4680, 0)
+        ));
+        assert_eq!(
+            adapters,
+            [(0x8086, 0x4680), (0x10de, 0x2d04), (0x1002, 0x1638)]
+        );
+
+        let mut adapters = ranked.to_vec();
+        assert!(!put_chosen_first(
+            &mut adapters,
+            |ids| *ids,
+            choice(0x8086, 0x56a0, 0)
+        ));
+        assert_eq!(adapters, ranked);
+    }
+
+    #[test]
+    fn chosen_device_index_picks_among_equal_cards() {
+        let mut adapters = vec![
+            (0x10de, 0x2d04, 'a'),
+            (0x8086, 0x4680, 'b'),
+            (0x10de, 0x2d04, 'c'),
+        ];
+        let choice = DeviceChoice {
+            vendor: 0x10de,
+            device: 0x2d04,
+            index: 1,
+        };
+
+        assert!(put_chosen_first(
+            &mut adapters,
+            |(vendor, device, _)| (*vendor, *device),
+            choice
+        ));
+        assert_eq!(adapters[0].2, 'c');
+        assert!(!put_chosen_first(
+            &mut adapters,
+            |(vendor, device, _)| (*vendor, *device),
+            DeviceChoice { index: 2, ..choice }
+        ));
     }
 
     #[test]

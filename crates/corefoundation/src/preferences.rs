@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime};
+
+use prefix::shared_file::{Edit, SharedFile};
 
 use crate::plist::Value;
 
@@ -30,10 +31,6 @@ use crate::plist::Value;
 /// keys. `NSGlobalDomain` is `.GlobalPreferences.plist` and is the one domain
 /// every application is also searched against.
 pub const GLOBAL: &str = ".GlobalPreferences";
-
-/// How often a domain's file is looked at again for a change another process
-/// made. There is no `cfprefsd` to push one.
-const RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
 
 type ApplicationProvider = fn() -> Option<String>;
 
@@ -89,51 +86,19 @@ pub fn path_of(domain: &str) -> PathBuf {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    modified: SystemTime,
-    length: u64,
-}
+type Values = BTreeMap<String, Value>;
+type Loaded = SharedFile<Values>;
 
-fn stamp(path: &std::path::Path) -> Option<Stamp> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(Stamp {
-        modified: metadata.modified().ok()?,
-        length: metadata.len(),
-    })
-}
-
-struct Loaded {
-    values: BTreeMap<String, Value>,
-    stamp: Option<Stamp>,
-    checked: Option<Instant>,
-}
-
-fn read_file(path: &std::path::Path) -> BTreeMap<String, Value> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return BTreeMap::new();
-    };
-    match crate::plist::parse(&bytes) {
-        Ok(Value::Dictionary(values)) => values,
-        // A file that is not a dictionary is not a preferences file; it is
-        // left as it is until something writes the domain.
-        _ => BTreeMap::new(),
+/// `None` for anything but a dictionary, which is not a preferences file.
+fn parse(bytes: &[u8]) -> Option<Values> {
+    match crate::plist::parse(bytes) {
+        Ok(Value::Dictionary(values)) => Some(values),
+        _ => None,
     }
 }
 
-impl Loaded {
-    fn refresh(&mut self, path: &std::path::Path, force: bool) {
-        let due = self.checked.is_none_or(|at| at.elapsed() >= RECHECK);
-        if !force && !due {
-            return;
-        }
-        self.checked = Some(Instant::now());
-        let now = stamp(path);
-        if now != self.stamp || self.stamp.is_none() {
-            self.values = read_file(path);
-            self.stamp = now;
-        }
-    }
+fn write(values: &Values) -> Vec<u8> {
+    crate::plist::write_xml(&Value::Dictionary(values.clone()))
 }
 
 fn store() -> &'static std::sync::Mutex<HashMap<String, Loaded>> {
@@ -145,71 +110,61 @@ fn with_loaded<R>(domain: &str, force: bool, f: impl FnOnce(&mut Loaded, &PathBu
     let domain = canonical(domain);
     let path = path_of(&domain);
     let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
-    let loaded = store.entry(domain).or_insert_with(|| Loaded {
-        values: BTreeMap::new(),
-        stamp: None,
-        checked: None,
-    });
+    let loaded = store
+        .entry(domain)
+        .or_insert_with(|| SharedFile::new(Values::new(), parse, write, true));
     loaded.refresh(&path, force);
     f(loaded, &path)
 }
 
-/// Write the domain through a temporary file and a rename, so a reader never
-/// sees half a plist and a crash leaves the old one.
-fn persist(loaded: &mut Loaded, path: &std::path::Path) {
-    if loaded.values.is_empty() && loaded.stamp.is_none() {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let bytes = crate::plist::write_xml(&Value::Dictionary(loaded.values.clone()));
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    if std::fs::write(&temporary, bytes).is_ok() && std::fs::rename(&temporary, path).is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    loaded.stamp = stamp(path);
-    loaded.checked = Some(Instant::now());
-}
-
 /// The value `key` holds in exactly `domain`.
 pub fn value(domain: &str, key: &str) -> Option<Value> {
-    with_loaded(domain, false, |loaded, _| loaded.values.get(key).cloned())
+    with_loaded(domain, false, |loaded, _| loaded.contents.get(key).cloned())
 }
 
 /// Store `value` under `key` in `domain`, or remove the key for `None`. The
-/// file is up to date when this returns.
+/// file is up to date when this returns; where it could not be written, only
+/// this process sees the change until a later one to the domain can be.
 pub fn set_value(domain: &str, key: &str, value: Option<Value>) {
     with_loaded(domain, true, |loaded, path| {
-        let changed = match value {
-            Some(value) => loaded.values.insert(key.to_owned(), value.clone()) != Some(value),
-            None => loaded.values.remove(key).is_some(),
+        if loaded.current && loaded.contents.get(key) == value.as_ref() {
+            return;
+        }
+        let part = key.to_owned();
+        let apply = move |values: &mut Values| match &value {
+            Some(value) => drop(values.insert(part.clone(), value.clone())),
+            None => drop(values.remove(&part)),
         };
-        if changed {
-            persist(loaded, path);
+        let saved = loaded.update(path, |values| {
+            apply(values);
+            Edit::Write
+        });
+        if let Err(error) = saved {
+            eprintln!("CFPreferences: {key:?} was not saved: {error}");
+            loaded.keep(Some(key.to_owned()), apply);
         }
     });
 }
 
 /// Every key `domain` holds, with its value.
 pub fn contents(domain: &str) -> BTreeMap<String, Value> {
-    with_loaded(domain, false, |loaded, _| loaded.values.clone())
+    with_loaded(domain, false, |loaded, _| loaded.contents.clone())
 }
 
 /// Make `domain` hold exactly `values`; an empty map removes the file.
 pub fn replace(domain: &str, values: BTreeMap<String, Value>) {
     with_loaded(domain, true, |loaded, path| {
-        if values.is_empty() {
-            let _ = std::fs::remove_file(path);
-            loaded.values.clear();
-            loaded.stamp = None;
-            return;
+        let saved = loaded.update(path, |contents| {
+            contents.clone_from(&values);
+            match values.is_empty() {
+                true => Edit::Remove,
+                false => Edit::Write,
+            }
+        });
+        if let Err(error) = saved {
+            eprintln!("CFPreferences: {domain:?} was not saved: {error}");
+            loaded.keep(None, move |contents| contents.clone_from(&values));
         }
-        loaded.values = values;
-        // A file that was not there is written, rather than skipped as empty.
-        persist(loaded, path);
     });
 }
 
@@ -750,5 +705,61 @@ mod tests {
         let app = string(domain);
         CFPreferencesAppSynchronize(app);
         assert_eq!(value(domain, "Key"), Some(Value::Integer(2)));
+    }
+
+    /// A copy of the program that read the domain before another copy wrote it
+    /// still saves only its own key.
+    #[test]
+    fn two_processes_saving_one_domain_keep_both_keys() {
+        scratch();
+        let path = path_of("com.example.two-processes");
+        let mut stores = [(); 2].map(|()| SharedFile::new(Values::new(), parse, write, true));
+        for store in &mut stores {
+            store.refresh(&path, true);
+        }
+        for (store, key) in stores.iter_mut().zip(["One", "Two"]) {
+            store
+                .update(&path, |values| {
+                    values.insert(key.to_owned(), Value::Bool(true));
+                    Edit::Write
+                })
+                .unwrap();
+        }
+        let on_disk = parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(on_disk.contains_key("One") && on_disk.contains_key("Two"));
+    }
+
+    #[test]
+    fn a_plist_that_does_not_parse_is_left_alone() {
+        scratch();
+        let domain = "com.example.damaged";
+        let path = path_of(domain);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "<plist><dict><key>cut").unwrap();
+        set_value(domain, "Key", Some(Value::Integer(1)));
+        assert_eq!(value(domain, "Key"), Some(Value::Integer(1)));
+        replace(domain, BTreeMap::new());
+        assert_eq!(std::fs::read(&path).unwrap(), b"<plist><dict><key>cut");
+    }
+
+    #[test]
+    fn a_setting_that_could_not_be_saved_is_saved_with_the_next() {
+        scratch();
+        let domain = "com.example.unsaved";
+        let path = path_of(domain);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "<plist><dict><key>cut").unwrap();
+        set_value(domain, "Dropped", Some(Value::Integer(0)));
+        replace(domain, BTreeMap::new());
+        set_value(domain, "First", Some(Value::Integer(1)));
+        // Empty, as a power cut can leave it.
+        std::fs::write(&path, "").unwrap();
+        set_value(domain, "Second", Some(Value::Integer(2)));
+        let kept = BTreeMap::from([
+            ("First".to_owned(), Value::Integer(1)),
+            ("Second".to_owned(), Value::Integer(2)),
+        ]);
+        assert_eq!(contents(domain), kept);
+        assert_eq!(parse(&std::fs::read(&path).unwrap()), Some(kept));
     }
 }

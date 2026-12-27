@@ -1,7 +1,7 @@
 //! The presentation upscalers: their compute shaders, compiled to SPIR-V with
 //! glslc, and RAVU-Zoom's two trained weight tables, converted from the mpv
 //! hook they ship in to the half floats the shader samples. Also the late
-//! warp's shader, which lives beside them.
+//! warp's and DLSS's shaders, which live beside them.
 //!
 //! glslc is required: a build without it would ship without the upscalers and
 //! quietly fall back to a linear blit, so it fails instead.
@@ -15,7 +15,11 @@ const SHADERS: [(&str, &str, &[&str]); 3] = [
     ("sharpen.comp", "sharpen.spv", &[]),
 ];
 const HOOK: &str = "ravu-zoom-ar-r2-rgb.hook";
-const LATE_WARP: (&str, &str, &[&str]) = ("late_warp.comp", "late_warp.spv", &[]);
+/// Each in a module of its own, `<name>.rs`.
+const SCENE_SHADERS: [(&str, &str, &[&str]); 2] = [
+    ("late_warp.comp", "late_warp.spv", &[]),
+    ("camera_motion.comp", "camera_motion.spv", &[]),
+];
 /// Included by `sgsr.comp`, and by appkit's OpenGL presentation pass.
 const SGSR_CORE: &str = "sgsr.glsl";
 
@@ -23,7 +27,7 @@ fn main() {
     let source = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("upscale");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=GLSLC");
-    for &(file, _, _) in SHADERS.iter().chain([&LATE_WARP]) {
+    for &(file, _, _) in SHADERS.iter().chain(&SCENE_SHADERS) {
         println!("cargo:rerun-if-changed={}", source.join(file).display());
     }
     println!("cargo:rerun-if-changed={}", source.join(HOOK).display());
@@ -59,16 +63,22 @@ fn main() {
         };
     }
     std::fs::write(out.join("upscale.rs"), module).unwrap();
-    std::fs::write(
-        out.join("late_warp.rs"),
-        "pub static LATE_WARP: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/late_warp.spv\"));\n",
-    )
-    .unwrap();
+    for (_, spv, _) in SCENE_SHADERS {
+        let module = spv.trim_end_matches(".spv");
+        let name = module.to_uppercase();
+        std::fs::write(
+            out.join(format!("{module}.rs")),
+            format!(
+                "pub static {name}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{spv}\"));\n"
+            ),
+        )
+        .unwrap();
+    }
 }
 
 fn compile_shaders(source: &Path, out: &Path) -> bool {
     let glslc = std::env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
-    for &(file, spv, defines) in SHADERS.iter().chain([&LATE_WARP]) {
+    for &(file, spv, defines) in SHADERS.iter().chain(&SCENE_SHADERS) {
         let status = Command::new(&glslc)
             .args(["-fshader-stage=compute", "--target-env=vulkan1.1", "-O"])
             .args(defines)

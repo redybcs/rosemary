@@ -169,6 +169,132 @@ fn dictionaries() {
     many_keys_build_and_look_up_quickly();
 }
 
+fn mutable_key() -> Id {
+    unsafe {
+        corefoundation::api::CFStringCreateMutableCopy(
+            std::ptr::null(),
+            0,
+            text("key") as CFTypeRef,
+        ) as Id
+    }
+}
+
+#[test]
+fn a_mutable_key_changed_after_insertion_is_still_found_by_what_it_was() {
+    foundation::bootstrap();
+    let class = |name: &std::ffi::CStr| objc::class::ptr(objc::class::lookup(name).unwrap()) as Id;
+    let class_imp = |selector: &str| {
+        let sel = objc::sel::get(selector);
+        let meta = objc::class::lookup(c"NSMutableDictionary")
+            .unwrap()
+            .metaclass();
+        (objc::class::method_implementation(meta, sel) as usize, sel)
+    };
+    let receiver = class(c"NSMutableDictionary");
+    let ways: [(&str, &dyn Fn(Id) -> Id); 7] = [
+        ("setObject:forKey:", &|key| {
+            let d = dictionary(&[], true);
+            unsafe { send2(d, "setObject:forKey:", number(1), key) };
+            d
+        }),
+        ("setObject:forKeyedSubscript:", &|key| {
+            let d = dictionary(&[], true);
+            unsafe { send2(d, "setObject:forKeyedSubscript:", number(1), key) };
+            d
+        }),
+        ("setValue:forKey:", &|key| {
+            let d = dictionary(&[], true);
+            unsafe { send2(d, "setValue:forKey:", number(1), key) };
+            d
+        }),
+        ("addEntriesFromDictionary:", &|key| {
+            let d = dictionary(&[], true);
+            let from = collections::new_dictionary(
+                &[(key as CFTypeRef, number(1) as CFTypeRef)],
+                Policy::from_key_callbacks(),
+                Policy::from_type_callbacks(),
+                false,
+            );
+            unsafe { send1(d, "addEntriesFromDictionary:", from as Id) };
+            d
+        }),
+        ("dictionaryWithObject:forKey:", &|key| {
+            let (f, sel) = class_imp("dictionaryWithObject:forKey:");
+            unsafe {
+                std::mem::transmute::<usize, unsafe extern "C" fn(Id, Sel, Id, Id) -> Id>(f)(
+                    receiver,
+                    sel,
+                    number(1),
+                    key,
+                )
+            }
+        }),
+        ("dictionaryWithObjects:forKeys:", &|key| {
+            let (f, sel) = class_imp("dictionaryWithObjects:forKeys:");
+            unsafe {
+                std::mem::transmute::<usize, unsafe extern "C" fn(Id, Sel, Id, Id) -> Id>(f)(
+                    receiver,
+                    sel,
+                    array_of(&[number(1)]),
+                    array_of(&[key]),
+                )
+            }
+        }),
+        ("dictionaryWithObjects:forKeys:count:", &|key| {
+            let (f, sel) = class_imp("dictionaryWithObjects:forKeys:count:");
+            type Counted = unsafe extern "C" fn(Id, Sel, *const Id, *const Id, usize) -> Id;
+            unsafe { std::mem::transmute::<usize, Counted>(f)(receiver, sel, &number(1), &key, 1) }
+        }),
+    ];
+    for (name, insert) in ways {
+        let key = mutable_key();
+        let d = insert(key);
+        unsafe { send1(key, "setString:", text("changed")) };
+        assert_eq!(value(d, "key"), Some(1), "{name}");
+        assert_eq!(value(d, "changed"), None, "{name}");
+    }
+}
+
+#[test]
+fn a_key_with_nothing_to_copy_is_kept_as_it_is() {
+    foundation::bootstrap();
+    let stored = |d: Id| {
+        unsafe { collections::dictionary(d as CFTypeRef) }
+            .unwrap()
+            .entries()[0]
+            .0 as Id
+    };
+    let plain =
+        corefoundation::base::register(c"DictionaryPlainKey", None, size_of::<usize>(), false);
+    let class = objc::class::ptr(objc::class::lookup(c"NSString").unwrap()) as Id;
+    for key in [
+        text("immutable"),
+        class,
+        objc::object::create_instance(plain, 0),
+    ] {
+        let d = dictionary(&[], true);
+        unsafe { send2(d, "setObject:forKey:", number(1), key) };
+        assert_eq!(stored(d), key);
+    }
+
+    // CoreFoundation's own setter does what the callbacks say: retain.
+    let key = mutable_key();
+    let d = dictionary(&[], true);
+    unsafe {
+        corefoundation::api::CFDictionarySetValue(
+            d as CFTypeRef,
+            key as CFTypeRef,
+            number(1) as CFTypeRef,
+        )
+    };
+    assert_eq!(stored(d), key);
+
+    // Keys that are no objects, in a dictionary made without callbacks.
+    let d = collections::new_dictionary(&[], Policy::NONE, Policy::NONE, true) as Id;
+    unsafe { send2(d, "setObject:forKey:", number(1), 5 as Id) };
+    assert_eq!(stored(d) as usize, 5);
+}
+
 fn adds_entries_replacing_existing_values() {
     let target = dictionary(&[("a", 1), ("b", 2)], true);
     let source = dictionary(&[("b", 20), ("c", 30)], false);

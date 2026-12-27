@@ -1,6 +1,6 @@
+use std::cell::Cell;
 use std::ffi::c_void;
-
-use crate::Unit;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 /// `kAudioFormatLinearPCM`.
 const FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
@@ -117,29 +117,129 @@ pub fn sdl_spec(format: &Format) -> Option<sdl3::AudioSpec> {
     })
 }
 
-/// Open the device for `unit`, paused.
+/// An SDL stream attached to a device, destroyed with its last owner.
 ///
-/// `handle` is the unit's own, and is what SDL hands back to the callback - so
-/// one callback serves every unit and none of them has to outlive the table.
-pub fn open(unit: &mut Unit, spec: sdl3::AudioSpec, handle: *mut c_void) -> bool {
-    // SAFETY: `crate::render::feed` has the callback's prototype, and `handle`
-    // is a key into a table that outlives the process rather than a borrow.
-    let stream = unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) };
-    match stream {
-        Some(stream) => {
-            unit.stream = stream;
-            true
-        }
-        None => false,
+/// Shared, so a call into SDL can own the stream it was handed instead of
+/// holding a lock the audio thread takes with SDL's own already held. The last
+/// owner must not let go under such a lock either: destroying waits for SDL's.
+pub struct Stream(sdl3::AudioStream);
+
+// SAFETY: SDL locks a stream for every call made on it.
+unsafe impl Send for Stream {}
+// SAFETY: as above.
+unsafe impl Sync for Stream {}
+
+/// Streams let go inside one of SDL's callbacks. SDL is still using them there,
+/// so a thread of this crate's own destroys them.
+struct Reaper {
+    started: bool,
+    live: usize,
+    retired: Vec<Stream>,
+}
+
+static REAPER: Mutex<Reaper> = Mutex::new(Reaper {
+    started: false,
+    live: 0,
+    retired: Vec::new(),
+});
+static RETIRED: Condvar = Condvar::new();
+
+fn reaper() -> MutexGuard<'static, Reaper> {
+    REAPER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as inside SDL's callback until it is dropped.
+pub struct InCallback(bool);
+
+pub fn in_callback() -> InCallback {
+    InCallback(IN_CALLBACK.replace(true))
+}
+
+impl Drop for InCallback {
+    fn drop(&mut self) {
+        IN_CALLBACK.set(self.0);
     }
 }
 
-/// Detach a unit's playback stream, for the caller to destroy once it has
-/// released the unit's lock: SDL's destroy waits for a callback in flight, and
-/// that callback ([`crate::render::feed`]) takes the lock.
-pub fn detach(unit: &mut Unit) -> sdl3::AudioStream {
-    unit.running = false;
-    std::mem::replace(&mut unit.stream, std::ptr::null_mut())
+impl Stream {
+    /// # Safety
+    ///
+    /// `stream` must be SDL's, with no other owner.
+    pub unsafe fn new(stream: sdl3::AudioStream) -> Arc<Stream> {
+        let mut reaper = reaper();
+        reaper.live += 1;
+        // Room for every live stream, so retiring one does not allocate on the
+        // audio thread.
+        let live = reaper.live;
+        reaper.retired.reserve(live);
+        if !reaper.started {
+            reaper.started = std::thread::Builder::new()
+                .name("audio-reaper".into())
+                .spawn(reap)
+                .is_ok();
+        }
+        Arc::new(Stream(stream))
+    }
+
+    pub fn raw(&self) -> sdl3::AudioStream {
+        self.0
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if IN_CALLBACK.get() {
+            reaper().retired.push(Stream(self.0));
+            RETIRED.notify_one();
+            return;
+        }
+        // SAFETY: the last owner, and not inside SDL's callback.
+        unsafe { sdl3::audio::destroy(self.0) };
+        reaper().live -= 1;
+    }
+}
+
+fn reap() {
+    let mut reaper = reaper();
+    loop {
+        match reaper.retired.pop() {
+            Some(stream) => {
+                drop(reaper);
+                drop(stream);
+                reaper = self::reaper();
+            }
+            None => reaper = RETIRED.wait(reaper).unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+}
+
+/// Whether `ours` is the stream SDL is calling back for. A callback can outlast
+/// its stream's stop, and by then another may have been opened.
+pub(crate) fn is_current(ours: &Option<Arc<Stream>>, called: sdl3::AudioStream) -> bool {
+    ours.as_ref().is_some_and(|stream| stream.raw() == called)
+}
+
+#[cfg(test)]
+pub(crate) fn live() -> usize {
+    reaper().live
+}
+
+/// Open the device for an output unit, paused.
+///
+/// `handle` is the unit's own, and is what SDL hands back to the callback - so
+/// one callback serves every unit and none of them has to outlive the table.
+/// The unit's lock must not be held: SDL takes its device lock to open, and
+/// holds that lock while [`crate::render::feed`] takes the unit's.
+pub fn open(spec: sdl3::AudioSpec, handle: *mut c_void) -> Option<Arc<Stream>> {
+    // SAFETY: `crate::render::feed` has the callback's prototype, and `handle`
+    // is a key into a table that outlives the process rather than a borrow.
+    let stream = unsafe { sdl3::audio::open_playback(spec, Some(crate::render::feed), handle) }?;
+    // SAFETY: just opened, and handed to nobody else.
+    Some(unsafe { Stream::new(stream) })
 }
 
 #[cfg(test)]

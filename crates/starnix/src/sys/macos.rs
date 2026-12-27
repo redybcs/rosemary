@@ -39,6 +39,8 @@ pub mod memory {
     pub use crate::memory::named::object;
 
     pub const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
+    /// The limit inaccessible reservations count against.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
     /// An anonymous `mmap` takes `VM_FLAGS_*` in `fd`. xnu has superpages on
     /// x86-64 alone.
@@ -722,6 +724,14 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 pub fn folds_case(directory: &CStr) -> bool {
     // SAFETY: a NUL-terminated path; `pathconf` reads nothing else.
     unsafe { libc::pathconf(directory.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
+}
+
+pub fn rename_exclusive(from: &CStr, to: &CStr) -> io::Result<()> {
+    // SAFETY: two NUL-terminated paths.
+    match unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 // `F_PREALLOCATE` counts from the end of the file, not from an offset.

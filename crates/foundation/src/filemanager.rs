@@ -127,22 +127,172 @@ unsafe extern "C" fn create_file(
     _sel: Sel,
     path: Id,
     contents: Id,
-    _attributes: Id,
+    attributes: Id,
 ) -> u8 {
     // SAFETY: the arguments are an NSString and an NSData, or nil.
     let Some(path) = (unsafe { path_of(path) }) else {
         return 0;
     };
-    let bytes = if contents.is_null() {
-        Vec::new()
+    let bytes: &[u8] = if contents.is_null() {
+        &[]
     } else {
         let Some(data) = (unsafe { corefoundation::collections::data(contents as CFTypeRef) })
         else {
             return 0;
         };
-        data.to_vec()
+        data
     };
-    std::fs::write(path, bytes).is_ok() as u8
+    // SAFETY: an `NSDictionary`, or nil.
+    let mode = unsafe { requested_mode(attributes) };
+    if write_through_links(&path, bytes, mode).is_err() {
+        return 0;
+    }
+    // SAFETY: as above.
+    unsafe { apply_to_new(&path, attributes) };
+    1
+}
+
+/// The permissions `attributes` asks for, if it does.
+///
+/// # Safety
+///
+/// `attributes` is null or an `NSDictionary` this runtime allocated.
+unsafe fn requested_mode(attributes: Id) -> Option<u32> {
+    if attributes.is_null() {
+        return None;
+    }
+    // SAFETY: as the caller states, and a value from that dictionary.
+    let mode = unsafe { integer_attribute(entry(attributes, "NSFilePosixPermissions")) };
+    mode.ok().map(|mode| mode as u32 & PERMISSION_BITS)
+}
+
+/// Apply `attributes` to the host's `path`, which this call has just made with
+/// the mode they ask for. An attribute that cannot be applied is not a failure:
+/// the item is there, and Foundation does not report one either.
+///
+/// # Safety
+///
+/// `attributes` is null or an `NSDictionary` this runtime allocated.
+unsafe fn apply_to_new(path: &std::path::Path, attributes: Id) {
+    let guest = prefix::ns::to_guest(path)
+        .and_then(|guest| std::ffi::CString::new(guest.into_os_string().into_encoded_bytes()).ok());
+    if let Some(guest) = guest.filter(|_| !attributes.is_null()) {
+        // SAFETY: as the caller states, and not null.
+        let _ = unsafe { apply_attributes(&guest, attributes) };
+    }
+}
+
+/// [`replace_file`] for the file `path` leads to, so that a link stays a link.
+fn write_through_links(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    // The host goes first: it refuses a loop, and another user's link in `/tmp`.
+    match std::fs::metadata(path) {
+        // A device or a pipe is written to, not replaced.
+        Ok(metadata) if !metadata.is_file() => return std::fs::write(path, bytes),
+        Err(why) if why.kind() != std::io::ErrorKind::NotFound => return Err(why),
+        _ => {}
+    }
+    let mut path = path.to_path_buf();
+    while let Ok(target) = std::fs::read_link(&path) {
+        path.pop();
+        path.push(target);
+    }
+    // Nothing is lost with a new one, which is not worth the wait for the disk.
+    let durable = path.exists();
+    replace_file(&path, bytes, mode, durable)
+}
+
+/// Write a file beside the host's `path` and rename it over that, so that a
+/// failure leaves what was there: a power cut too, if it is `durable`. It has
+/// the mode given from its creation, or else the old file's, or a new file's.
+pub fn replace_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    durable: bool,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    /// What `open` gives a new file, before the umask.
+    const NEW_FILE_MODE: u32 = 0o666;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let old = match std::fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
+        Err(why) => return Err(why),
+    };
+    let permissions = mode.map(std::fs::Permissions::from_mode).or(old);
+    let (temporary, mut file) = loop {
+        // Appended, not `with_extension`, which would *replace* `.dat` and could
+        // collide with a real neighbour.
+        let mut temporary = path.as_os_str().to_os_string();
+        temporary.push(format!(
+            ".rosemary-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // Never wider than it will be, not even while it is being written.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(permissions.as_ref().map_or(NEW_FILE_MODE, |p| p.mode()))
+            .open(&temporary)
+        {
+            // A crashed process with this id left it.
+            Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(why) => return Err(why),
+            Ok(file) => break (temporary, file),
+        }
+    };
+    let written = (|| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        std::io::Write::write_all(&mut file, bytes)?;
+        if durable {
+            // Else a power cut after the rename can leave an empty file.
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Make `path`, and with `intermediates` whatever is missing above it, each
+/// with `mode` if there is one. The directories it made, innermost first.
+fn make_directories(
+    path: &std::path::Path,
+    intermediates: bool,
+    mode: Option<u32>,
+) -> std::io::Result<Vec<&std::path::Path>> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let above = path
+        .ancestors()
+        .skip(1)
+        .take_while(|p| intermediates && !p.as_os_str().is_empty() && !p.exists());
+    let mut missing: Vec<_> = std::iter::once(path).chain(above).collect();
+    let mut made = Vec::new();
+    while let Some(directory) = missing.pop() {
+        // Open to its owner until what goes in it is there.
+        let made_as = mode.map_or(0o777, |mode| mode | 0o700);
+        match std::fs::DirBuilder::new().mode(made_as).create(directory) {
+            Ok(()) => made.push(directory),
+            Err(_) if intermediates && directory.is_dir() => {}
+            Err(why) => return Err(why),
+        }
+    }
+    made.reverse();
+    if let Some(mode) = mode {
+        for directory in &made {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    Ok(made)
 }
 
 unsafe extern "C" fn create_directory(
@@ -150,7 +300,7 @@ unsafe extern "C" fn create_directory(
     _sel: Sel,
     path: Id,
     intermediates: u8,
-    _attributes: Id,
+    attributes: Id,
     error: *mut Id,
 ) -> u8 {
     // SAFETY: null or writable.
@@ -159,13 +309,16 @@ unsafe extern "C" fn create_directory(
     let Some(path) = (unsafe { path_of(path) }) else {
         return 0;
     };
-    let made = match intermediates != 0 {
-        true => std::fs::create_dir_all(&path),
-        false => std::fs::create_dir(&path),
-    };
+    // SAFETY: an `NSDictionary`, or nil.
+    let mode = unsafe { requested_mode(attributes) };
     // Apple's succeeds when the directory is already there and intermediates
-    // were asked for, which `create_dir_all` also does - so the two agree
-    // without a check here.
+    // were asked for, and leaves that directory's attributes alone.
+    let made = make_directories(&path, intermediates != 0, mode).map(|made| {
+        for directory in made {
+            // SAFETY: as above.
+            unsafe { apply_to_new(directory, attributes) };
+        }
+    });
     // SAFETY: null or writable.
     unsafe { report(error, &path, made) }
 }
@@ -188,6 +341,110 @@ unsafe extern "C" fn remove_item(_receiver: Id, _sel: Sel, path: Id, error: *mut
     unsafe { report(error, &path, removed) }
 }
 
+/// Copy the file `from` to `to`, a name nothing may have yet.
+fn copy_file(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let source = std::fs::File::open(from)?;
+    // A device or a pipe may never end.
+    if !source.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // Claimed before it is filled, so that a name taken in the meantime is an
+    // error; `fill` then gives it the source's mode.
+    let copy = std::os::unix::fs::OpenOptionsExt::mode(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(to)?;
+    fill(&source, &copy).inspect_err(|_| discard(&copy, to))
+}
+
+/// Give `copy` the contents and mode of `source`, by descriptor: another file
+/// may have the name by now.
+#[cfg(not(target_os = "macos"))]
+fn fill(mut source: &std::fs::File, mut copy: &std::fs::File) -> std::io::Result<()> {
+    std::io::copy(&mut source, &mut copy)?;
+    copy.set_permissions(source.metadata()?.permissions())
+}
+
+/// As above, with what else a Mac file carries: its extended attributes and
+/// access list.
+#[cfg(target_os = "macos")]
+fn fill(source: &std::fs::File, copy: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: two open descriptors; no state is asked for.
+    let result = unsafe {
+        libc::fcopyfile(
+            source.as_raw_fd(),
+            copy.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_METADATA | libc::COPYFILE_DATA,
+        )
+    };
+    match result {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Remove a copy that could not be finished, unless `to` names another file now.
+fn discard(copy: &std::fs::File, to: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let same =
+        |a: std::fs::Metadata, b: std::fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+    if let (Ok(ours), Ok(named)) = (copy.metadata(), std::fs::symlink_metadata(to))
+        && same(ours, named)
+    {
+        let _ = std::fs::remove_file(to);
+    }
+}
+
+/// Whether `to` is another letter case for the directory entry `from`, and not
+/// an entry of its own.
+fn only_recases(from: &std::path::Path, to: &std::path::Path) -> bool {
+    let (Some(old), Some(new)) = (from.file_name(), to.file_name()) else {
+        return false;
+    };
+    let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+    if old == new || folded(old) != folded(new) {
+        return false;
+    }
+    let directory = |path: &std::path::Path| {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        std::fs::canonicalize(parent.unwrap_or(std::path::Path::new("."))).ok()
+    };
+    let Some(shared) = directory(from).filter(|d| directory(to).as_ref() == Some(d)) else {
+        return false;
+    };
+    std::fs::read_dir(shared)
+        .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new)))
+}
+
+/// Move `from` to `to`, a name nothing may have yet. `asked` is `to` as the
+/// guest spelled it, before a case-insensitive reading found an existing entry.
+fn move_file(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    asked: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let spelled = to.with_file_name(asked.file_name().unwrap_or_default());
+    if !only_recases(from, &spelled) {
+        return starnix::fs::rename_exclusive(from, to);
+    }
+    let entry = |path| std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()));
+    match starnix::fs::rename_exclusive(from, &spelled) {
+        // On a host volume that folds case the new spelling already finds the
+        // file itself, which a plain rename respells.
+        Err(cause)
+            if cause.kind() == std::io::ErrorKind::AlreadyExists
+                && entry(from)? == entry(&spelled)? =>
+        {
+            std::fs::rename(from, &spelled)
+        }
+        result => result,
+    }
+}
+
 unsafe extern "C" fn copy_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error: *mut Id) -> u8 {
     // SAFETY: null or writable.
     unsafe { no_error(error) };
@@ -195,6 +452,17 @@ unsafe extern "C" fn copy_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error
     let (Some(from), Some(to)) = (unsafe { path_of(from) }, unsafe { path_of(to) }) else {
         return 0;
     };
+    // Ahead of the directory case, which cannot answer at all.
+    if std::fs::symlink_metadata(&to).is_ok() {
+        // SAFETY: null or writable.
+        return unsafe {
+            report(
+                error,
+                &to,
+                Err(std::io::Error::from_raw_os_error(libc::EEXIST)),
+            )
+        };
+    }
     // Files only. Copying a directory tree is a walk with its own failure modes,
     // and answering "yes" to one this did not copy would leave the guest
     // reading files that are not there.
@@ -204,7 +472,7 @@ unsafe extern "C" fn copy_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error
              directory trees"
         ),
         // SAFETY: null or writable.
-        Ok(_) => unsafe { report(error, &to, std::fs::copy(&from, &to).map(drop)) },
+        Ok(_) => unsafe { report(error, &to, copy_file(&from, &to)) },
         Err(cause) => unsafe { report(error, &from, Err(cause)) },
     }
 }
@@ -213,11 +481,15 @@ unsafe extern "C" fn move_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error
     // SAFETY: null or writable.
     unsafe { no_error(error) };
     // SAFETY: two `NSString`s, or nil.
-    let (Some(from), Some(to)) = (unsafe { path_of(from) }, unsafe { path_of(to) }) else {
+    let (Some(from), Some(existing)) = (unsafe { path_of(from) }, unsafe { path_of(to) }) else {
         return 0;
     };
+    // SAFETY: an `NSString`, which `path_of` just read.
+    let asked = prefix::ns::host_path(&String::from_utf8_lossy(&unsafe {
+        crate::string::bytes(to)
+    }));
     // SAFETY: null or writable.
-    unsafe { report(error, &to, std::fs::rename(&from, &to)) }
+    unsafe { report(error, &existing, move_file(&from, &existing, &asked)) }
 }
 
 /// Run `with` on the path a file URL names, spelled as the `NSString` the
@@ -640,12 +912,14 @@ unsafe extern "C" fn attributes_of_item(_receiver: Id, _sel: Sel, path: Id, erro
     let Some(path) = (unsafe { path_of(path) }) else {
         return std::ptr::null_mut();
     };
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    // Of a link itself: a program that deletes a tree must not enter one.
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return std::ptr::null_mut();
     };
-    let kind = match metadata.is_dir() {
-        true => "NSFileTypeDirectory",
-        false => "NSFileTypeRegular",
+    let kind = match metadata.file_type() {
+        kind if kind.is_symlink() => "NSFileTypeSymbolicLink",
+        kind if kind.is_dir() => "NSFileTypeDirectory",
+        _ => "NSFileTypeRegular",
     };
     // The bool is whether this function owns the value: a date is autoreleased,
     // so releasing it here would be releasing what this function never held.
@@ -675,7 +949,9 @@ unsafe extern "C" fn attributes_of_item(_receiver: Id, _sel: Sel, path: Id, erro
     let guest = String::from_utf8(unsafe { crate::string::bytes(guest_path) })
         .ok()
         .and_then(|guest| std::ffi::CString::new(guest).ok());
+    // A link has no codes, and the reader would answer with its target's.
     let info = guest
+        .filter(|_| !metadata.is_symlink())
         .and_then(|guest| darwin::xattr::read(&guest, FINDER_INFO))
         .unwrap_or_default();
     for (key, range) in [
@@ -1984,6 +2260,302 @@ mod tests {
     #[test]
     fn the_default_manager_is_one_object() {
         assert_eq!(manager(), manager());
+    }
+
+    type Transfer = unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> u8;
+
+    /// The error code a transfer between two host paths answers, or zero.
+    fn transfer(with: Transfer, from: &std::path::Path, to: &std::path::Path) -> i64 {
+        let manager = manager();
+        let s = |path: &std::path::Path| crate::string::from_str(&path.to_string_lossy());
+        let (from, to) = (s(from), s(to));
+        let mut error = std::ptr::null_mut();
+        // SAFETY: the method's own prototype, and `-code` is `NSInteger (id, SEL)`.
+        let code = unsafe {
+            let done = with(manager, objc::sel::get("x"), from, to, &mut error);
+            assert_eq!(done == 1, error.is_null());
+            let code: unsafe extern "C" fn(Id, Sel) -> i64 =
+                std::mem::transmute(objc::msg::entry());
+            match error.is_null() {
+                true => 0,
+                false => code(error, objc::sel::get("code")),
+            }
+        };
+        objc::arc::release(from);
+        objc::arc::release(to);
+        code
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("rosemary-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// `createFileAtPath:contents:attributes:` on a host path.
+    fn create(path: &std::path::Path, bytes: &[u8], attributes: Id) -> u8 {
+        let manager = manager();
+        let path = crate::string::from_str(&path.to_string_lossy());
+        let data = corefoundation::collections::new_data(bytes.to_vec()) as Id;
+        // SAFETY: the method's own prototype, on objects this test made.
+        let made = unsafe { create_file(manager, objc::sel::get("x"), path, data, attributes) };
+        objc::arc::release(path);
+        objc::arc::release(data);
+        made
+    }
+
+    fn attributes(entries: &[(&str, i64)]) -> Id {
+        crate::bootstrap();
+        let pairs: Vec<(CFTypeRef, CFTypeRef)> = entries
+            .iter()
+            .map(|(key, value)| {
+                let value = corefoundation::collections::Number::Integer(*value);
+                (
+                    crate::string::from_str(key) as CFTypeRef,
+                    corefoundation::collections::new_number(value),
+                )
+            })
+            .collect();
+        corefoundation::collections::new_dictionary(
+            &pairs,
+            corefoundation::callbacks::Policy::from_key_callbacks(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        ) as Id
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & PERMISSION_BITS
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_created_file_has_the_mode_asked_for_before_it_has_its_name() {
+        let root = scratch("create-mode");
+        let (new, old) = (root.join("new"), root.join("old"));
+        std::fs::write(&old, b"old").unwrap();
+        set_mode(&old, 0o644);
+        // `NSFileBusy` makes `apply_attributes` refuse the whole dictionary, so
+        // a mode seen here is one the file was given before its rename.
+        let secret = attributes(&[("NSFilePosixPermissions", 0o600), ("NSFileBusy", 1)]);
+        for path in [&new, &old] {
+            assert_eq!(create(path, b"secret", secret), 1);
+            assert_eq!(std::fs::read(path).unwrap(), b"secret");
+            assert_eq!(mode(path), 0o600);
+        }
+        // With none asked for, the file keeps its own.
+        assert_eq!(create(&old, b"again", std::ptr::null_mut()), 1);
+        assert_eq!(std::fs::read(&old).unwrap(), b"again");
+        assert_eq!(mode(&old), 0o600);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn creating_a_file_at_a_link_writes_its_target() {
+        let root = scratch("create-link");
+        let at = |name: &str| root.join(name);
+        std::fs::create_dir(at("directory")).unwrap();
+        std::fs::write(at("directory/target"), b"old").unwrap();
+        for (link, target) in [
+            ("second", "directory/target"),
+            ("first", "second"),
+            ("dangling", "directory/later"),
+        ] {
+            std::os::unix::fs::symlink(target, at(link)).unwrap();
+        }
+        assert_eq!(create(&at("first"), b"new", std::ptr::null_mut()), 1);
+        assert_eq!(create(&at("dangling"), b"later", std::ptr::null_mut()), 1);
+        assert_eq!(std::fs::read(at("directory/target")).unwrap(), b"new");
+        assert_eq!(std::fs::read(at("directory/later")).unwrap(), b"later");
+        for link in ["first", "second", "dangling"] {
+            assert!(at(link).is_symlink(), "{link}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replacement_leaves_the_old_file() {
+        // SAFETY: `geteuid` has no preconditions. Nothing is unwritable to root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = scratch("create-failed");
+        let save = root.join("save");
+        std::fs::write(&save, b"old").unwrap();
+        // No room for a new file, the way a full disk has none.
+        set_mode(&root, 0o500);
+        assert_eq!(create(&save, b"new", std::ptr::null_mut()), 0);
+        assert_eq!(std::fs::read(&save).unwrap(), b"old");
+        set_mode(&root, 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn created_directories_have_the_mode_asked_for() {
+        let root = scratch("create-directories");
+        set_mode(&root, 0o755);
+        let manager = manager();
+        let make = |path: &str, asked: i64| {
+            let path = crate::string::from_str(&root.join(path).to_string_lossy());
+            let attributes = attributes(&[("NSFilePosixPermissions", asked)]);
+            // SAFETY: the method's own prototype, on objects this test made.
+            unsafe {
+                create_directory(
+                    manager,
+                    objc::sel::get("x"),
+                    path,
+                    1,
+                    attributes,
+                    std::ptr::null_mut(),
+                )
+            }
+        };
+        assert_eq!(make("outer/inner", 0o500), 1);
+        assert_eq!(mode(&root.join("outer")), 0o500);
+        assert_eq!(mode(&root.join("outer/inner")), 0o500);
+        // What was there already is not changed.
+        assert_eq!(make("outer/inner", 0o777), 1);
+        assert_eq!(mode(&root.join("outer/inner")), 0o500);
+        assert_eq!(mode(&root), 0o755);
+        std::fs::write(root.join("file"), b"").unwrap();
+        assert_eq!(make("file", 0o700), 0);
+        set_mode(&root.join("outer"), 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_attributes_of_a_link_are_its_own() {
+        let root = scratch("link-attributes");
+        std::fs::create_dir(root.join("directory")).unwrap();
+        std::os::unix::fs::symlink("directory", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("broken")).unwrap();
+        let manager = manager();
+        for (name, expected) in [
+            ("directory", "NSFileTypeDirectory"),
+            ("link", "NSFileTypeSymbolicLink"),
+            ("broken", "NSFileTypeSymbolicLink"),
+        ] {
+            let path = crate::string::from_str(&root.join(name).to_string_lossy());
+            // SAFETY: the method's own prototype, and the dictionary it answers.
+            let kind = unsafe {
+                let found =
+                    attributes_of_item(manager, objc::sel::get("x"), path, std::ptr::null_mut());
+                assert!(!found.is_null(), "{name}");
+                crate::string::bytes(attribute(found, "NSFileType"))
+            };
+            assert_eq!(kind, expected.as_bytes(), "{name}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_copy_or_move_never_replaces_what_is_there() {
+        let root = scratch("replace");
+        let at = |name: &str| root.join(name);
+        std::fs::write(at("source"), b"source").unwrap();
+        std::fs::write(at("taken"), b"taken").unwrap();
+        std::fs::create_dir(at("directory")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        for with in [copy_item as Transfer, move_item] {
+            for to in ["taken", "TAKEN", "directory", "dangling", "source"] {
+                assert_eq!(transfer(with, &at("source"), &at(to)), 516, "{to}");
+            }
+            assert_eq!(transfer(with, &at("directory"), &at("taken")), 516);
+        }
+        assert_eq!(std::fs::read(at("source")).unwrap(), b"source");
+        assert_eq!(std::fs::read(at("taken")).unwrap(), b"taken");
+        assert_eq!(
+            std::fs::read_link(at("dangling")).unwrap().to_str(),
+            Some("nowhere")
+        );
+        assert!(!at("nowhere").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The claim itself refuses a name taken after any earlier look at it.
+    #[test]
+    fn a_name_taken_late_is_not_copied_over() {
+        let root = scratch("late");
+        std::fs::write(root.join("source"), b"source").unwrap();
+        std::fs::write(root.join("taken"), b"taken").unwrap();
+        let cause = copy_file(&root.join("source"), &root.join("taken")).unwrap_err();
+        assert_eq!(cause.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(root.join("taken")).unwrap(), b"taken");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Another program takes the name between the claim and the copy's end.
+    #[test]
+    fn a_name_swapped_mid_copy_is_neither_written_nor_removed() {
+        let root = scratch("swapped");
+        let at = |name: &str| root.join(name);
+        std::fs::write(at("source"), b"source").unwrap();
+        let copy = std::fs::File::create_new(at("copy")).unwrap();
+        std::fs::rename(at("copy"), at("elsewhere")).unwrap();
+        std::fs::write(at("copy"), b"theirs").unwrap();
+
+        fill(&std::fs::File::open(at("source")).unwrap(), &copy).unwrap();
+        discard(&copy, &at("copy"));
+        assert_eq!(std::fs::read(at("copy")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(at("elsewhere")).unwrap(), b"source");
+        discard(&copy, &at("elsewhere"));
+        assert!(!at("elsewhere").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_copy_keeps_the_mode_and_a_failed_one_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("copy");
+        let at = |name: &str| root.join(name);
+        std::fs::write(at("source"), b"source").unwrap();
+        std::fs::set_permissions(at("source"), std::fs::Permissions::from_mode(0o751)).unwrap();
+        assert_eq!(transfer(copy_item, &at("source"), &at("copy")), 0);
+        assert_eq!(std::fs::read(at("copy")).unwrap(), b"source");
+        let mode = std::fs::metadata(at("copy")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o751);
+
+        // A link to a directory opens and then fails to be read as a file.
+        std::fs::create_dir(at("directory")).unwrap();
+        std::os::unix::fs::symlink("directory", at("link")).unwrap();
+        assert_ne!(transfer(copy_item, &at("link"), &at("partial")), 0);
+        assert!(std::fs::symlink_metadata(at("partial")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_move_can_change_only_the_letter_case() {
+        let root = scratch("recase");
+        let at = |name: &str| root.join(name);
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        std::fs::write(at("Notes"), b"notes").unwrap();
+        assert_eq!(transfer(move_item, &at("Notes"), &at("notes")), 0);
+        assert_eq!(names(), ["notes"]);
+        assert_eq!(std::fs::read(at("notes")).unwrap(), b"notes");
+
+        // Two links to one file are two entries where the host tells them apart.
+        if std::fs::hard_link(at("notes"), at("NOTES")).is_ok() {
+            assert_eq!(transfer(move_item, &at("notes"), &at("NOTES")), 516);
+            assert_eq!(names(), ["NOTES", "notes"]);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

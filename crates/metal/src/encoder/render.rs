@@ -156,6 +156,9 @@ pub(super) unsafe extern "C" fn draw_primitives_indirect(
         };
         // SAFETY: only a buffer of this crate's is ever bound.
         let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
+        if buffer == vk::Buffer::null() {
+            return gpu::trace("drawPrimitives:indirectBuffer: its buffer could not be imported");
+        }
         // SAFETY: recording into this command buffer.
         encoder.record(|| unsafe { device.cmd_draw_indirect(command, buffer, offset, 1, 16) });
     });
@@ -189,9 +192,16 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
             return;
         };
         let (index_type, _) = index_format(index_type);
-        encoder.bind_index_buffer(device, command, index_type, index_buffer, index_offset);
+        if !encoder.bind_index_buffer(device, command, index_type, index_buffer, index_offset) {
+            return;
+        }
         // SAFETY: only a buffer of this crate's is ever bound.
         let buffer = unsafe { object::body_ref::<Buffer>(indirect) }.device_buffer();
+        if buffer == vk::Buffer::null() {
+            return gpu::trace(
+                "drawIndexedPrimitives:indirectBuffer: its buffer could not be imported",
+            );
+        }
         // SAFETY: recording into this command buffer.
         encoder
             .record(|| unsafe { device.cmd_draw_indexed_indirect(command, buffer, offset, 1, 20) });
@@ -231,8 +241,9 @@ impl Encoder {
         // SAFETY: only a pipeline of this crate's is ever set.
         let pipeline =
             unsafe { object::body_ref::<crate::pipeline::RenderPipeline>(self.render_pipeline) };
-        let Some(&(buffer, offset)) = crate::overlay_text::stream(pipeline, self.textures[FRAGMENT][0])
-            .and_then(|stream| buffers.get(stream))
+        let Some(&(buffer, offset)) =
+            crate::overlay_text::stream(pipeline, self.textures[FRAGMENT][0])
+                .and_then(|stream| buffers.get(stream))
         else {
             return false;
         };
@@ -256,7 +267,9 @@ impl Encoder {
         } else {
             (draw.offset, 0)
         };
-        self.bind_index_buffer(device, command, index_type, draw.buffer, offset);
+        if !self.bind_index_buffer(device, command, index_type, draw.buffer, offset) {
+            return;
+        }
         // SAFETY: recording into this command buffer.
         self.record(|| unsafe {
             device.cmd_draw_indexed(
@@ -270,6 +283,7 @@ impl Encoder {
         });
     }
 
+    /// `false`, with nothing bound, where the device has no way to the buffer.
     fn bind_index_buffer(
         &mut self,
         device: &ash::Device,
@@ -277,15 +291,24 @@ impl Encoder {
         index_type: vk::IndexType,
         index_buffer: Id,
         index_offset: u64,
-    ) {
+    ) -> bool {
         // SAFETY: only a buffer of this crate's is ever bound.
         let buffer = unsafe { object::body_ref::<Buffer>(index_buffer) };
-        let binding = (buffer.device_buffer(), index_offset, index_type);
+        let (device_buffer, base) = self
+            .command()
+            .own_copy(index_buffer)
+            .unwrap_or_else(|| (buffer.device_buffer(), 0));
+        if device_buffer == vk::Buffer::null() {
+            gpu::trace("a draw is left out: its index buffer could not be imported");
+            return false;
+        }
+        let binding = (device_buffer, base + index_offset, index_type);
         if self.index_buffer != binding {
             self.index_buffer = binding;
             // SAFETY: recording into this command buffer.
             unsafe { device.cmd_bind_index_buffer(command, binding.0, binding.1, binding.2) };
         }
+        true
     }
 }
 

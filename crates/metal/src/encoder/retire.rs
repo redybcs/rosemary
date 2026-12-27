@@ -58,6 +58,8 @@ impl Drop for OwnedBlock {
 pub(super) struct CommandCompletion {
     state: Mutex<CommandState>,
     changed: Condvar,
+    /// How many threads of the program wait for it.
+    pub(super) waiters: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CommandCompletion {
@@ -65,6 +67,7 @@ impl CommandCompletion {
         Self {
             state: Mutex::new(CommandState::default()),
             changed: Condvar::new(),
+            waiters: Arc::default(),
         }
     }
 
@@ -147,6 +150,10 @@ pub(crate) struct Submission {
     /// The fence which signals once this work is done: `fence`, or that of
     /// a later submission it reached the queue together with.
     pub(crate) signal: vk::Fence,
+    /// `ROSEMARY_TICK_FPS`: the frame this drew, to be drawn again.
+    pub(super) held: Option<crate::redraw::Held>,
+    /// Whether the program has been told it is done.
+    pub(super) told: bool,
 }
 
 impl Submission {
@@ -180,7 +187,68 @@ impl Submission {
             return self.finish(Err(reason));
         }
         let result = self.gpu.wait(self.signal);
-        stats::timed(Counter::FenceWakeToRetiredMicros, || self.finish(result));
+        stats::timed(Counter::FenceWakeToRetiredMicros, || match result {
+            Ok(()) => self.complete(),
+            result => self.finish(result),
+        });
+    }
+
+    /// Its work is done: finish it, once its frame is not drawn again.
+    pub(crate) fn complete(self) {
+        match self.held {
+            Some(_) => crate::redraw::finish_later(self),
+            None => self.finish(Ok(())),
+        }
+    }
+
+    pub(crate) fn take_held(&mut self) -> Option<crate::redraw::Held> {
+        self.held.take()
+    }
+
+    /// Tell the program its work is done, which it is, while what the work used
+    /// stays in use: see [`crate::redraw`].
+    pub(crate) fn tell_done(&mut self) {
+        if !std::mem::replace(&mut self.told, true) {
+            let times = self.gpu_times();
+            self.tell(4, times);
+        }
+    }
+
+    fn tell(&mut self, status: u64, gpu_times: Option<(f64, f64)>) {
+        self.completion.finish(status, gpu_times);
+        let object = self.object.as_id();
+        for block in self.completed_handlers.drain(..) {
+            // SAFETY: `objc_retainBlock` returned a live block, whose reference this
+            // gives away, and `object` is retained by this submission.
+            unsafe { crate::completion::deliver(block.into_raw(), object) };
+        }
+    }
+
+    /// When the device began and ended the work, which has completed.
+    fn gpu_times(&self) -> Option<(f64, f64)> {
+        let end = darwin::mach::media_time();
+        let mut ticks = [0u64; 2];
+        // SAFETY: the submission completed, so both queries have results.
+        let read = self.timestamps != vk::QueryPool::null()
+            && unsafe {
+                self.gpu.device.get_query_pool_results(
+                    self.timestamps,
+                    0,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            }
+            .is_ok();
+        if !read {
+            return Some((self.scheduled_time.min(end), end));
+        }
+        let elapsed = timestamp_delta(ticks[0], ticks[1], self.gpu.timestamp_valid_bits()) as f64
+            * self.gpu.timestamp_period()
+            / 1e9;
+        if stats::enabled() {
+            stats::add(Counter::GpuMicros, (elapsed * 1e6) as u64);
+        }
+        Some((end - elapsed, end))
     }
 
     pub(crate) fn finish(mut self, result: Result<(), String>) {
@@ -190,34 +258,10 @@ impl Submission {
         if let Err(reason) = &result {
             gpu::trace(format!("command buffer completion failed: {reason}"));
         }
-        let mut gpu_times = None;
-        if result.is_ok() && self.timestamps != vk::QueryPool::null() {
-            let mut ticks = [0u64; 2];
-            // SAFETY: the submission completed, so both queries have results.
-            let read = unsafe {
-                self.gpu.device.get_query_pool_results(
-                    self.timestamps,
-                    0,
-                    &mut ticks,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            };
-            if read.is_ok() {
-                let elapsed = timestamp_delta(ticks[0], ticks[1], self.gpu.timestamp_valid_bits())
-                    as f64
-                    * self.gpu.timestamp_period()
-                    / 1e9;
-                let end = darwin::mach::media_time();
-                gpu_times = Some((end - elapsed, end));
-                if stats::enabled() {
-                    stats::add(Counter::GpuMicros, (elapsed * 1e6) as u64);
-                }
-            }
-        }
-        if result.is_ok() && gpu_times.is_none() {
-            let end = darwin::mach::media_time();
-            gpu_times = Some((self.scheduled_time.min(end), end));
-        }
+        let gpu_times = match result.is_ok() && !self.told {
+            true => self.gpu_times(),
+            false => None,
+        };
         self.gpu.release_timestamp_pool(self.timestamps);
         for pool in self.occlusion_pools.drain(..) {
             self.gpu.release_occlusion_pool(pool);
@@ -272,20 +316,15 @@ impl Submission {
             command_buffer: self.command_buffer,
             fence: self.fence,
         });
-        self.completion
-            .finish(if result.is_ok() { 4 } else { 5 }, gpu_times);
-        let object = self.object.as_id();
-        for block in self.completed_handlers.drain(..) {
-            // SAFETY: `objc_retainBlock` returned a live block, whose reference this
-            // gives away, and `object` is retained by this submission.
-            unsafe { crate::completion::deliver(block.into_raw(), object) };
+        if !self.told {
+            self.tell(if result.is_ok() { 4 } else { 5 }, gpu_times);
         }
         // Released before the scope above ends.
         drop(self);
     }
 }
 
-pub(super) fn timestamp_delta(start: u64, end: u64, valid_bits: u32) -> u64 {
+pub(crate) fn timestamp_delta(start: u64, end: u64, valid_bits: u32) -> u64 {
     let mask = match valid_bits {
         64.. => u64::MAX,
         bits => (1u64 << bits) - 1,

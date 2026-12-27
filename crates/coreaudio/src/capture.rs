@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use crate::Unit;
 use crate::render::{AudioBuffer, AudioBufferList, MAX_BUFFERS, TimeStamp};
 use crate::status::*;
-use crate::stream::{Format, sdl_spec};
+use crate::stream::{Format, Stream, sdl_spec};
 
 /// The element an output unit records on.
 pub(crate) const ELEMENT: u32 = 1;
@@ -40,7 +40,8 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         unsafe { sdl3::audio::open_recording_sized(spec, device_frames, Some(record), handle) };
     let status = match stream {
         Some(stream) => {
-            unit.capture = stream;
+            // SAFETY: just opened, and handed to nobody else.
+            unit.capture = Some(unsafe { Stream::new(stream) });
             unit.recorded = 0;
             unit.capture_burst = Default::default();
             unit.capture_epoch += 1;
@@ -61,17 +62,6 @@ pub(crate) fn open(unit: &mut Unit, handle: *mut c_void) -> i32 {
         status,
     );
     status
-}
-
-/// # Safety
-///
-/// The unit's lock must not be held: SDL waits for a callback in flight, and
-/// that callback's guest calls `AudioUnitRender`, which takes it.
-pub(crate) unsafe fn destroy(stream: sdl3::AudioStream) {
-    if !stream.is_null() {
-        // SAFETY: the caller's obligation.
-        unsafe { sdl3::audio::destroy(stream) };
-    }
 }
 
 /// SDL has recorded more: hand the guest every whole slice.
@@ -95,7 +85,7 @@ unsafe extern "C" fn record(
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    if unit.capture == stream {
+    if crate::stream::is_current(&unit.capture, stream) {
         unit.capture_burst.note(additional.max(0) as usize);
     }
 }
@@ -107,12 +97,12 @@ fn deliver(handle: usize, epoch: u64) -> bool {
     };
     let mut sent = 0;
     loop {
-        let (callback, frames, now) = {
+        let (callback, frames, now, _calling) = {
             let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-            let stream = unit.capture;
-            if unit.capture_epoch != epoch || stream.is_null() {
-                return false;
-            }
+            let stream = match &unit.capture {
+                Some(stream) if unit.capture_epoch == epoch => stream.raw(),
+                _ => return false,
+            };
             if !unit.running {
                 return true;
             }
@@ -148,7 +138,7 @@ fn deliver(handle: usize, epoch: u64) -> bool {
                 ..TimeStamp::default()
             };
             unit.recorded += frames as u64;
-            (callback, frames, now)
+            (callback, frames, now, unit.calls.enter())
         };
         let mut action = 0u32;
         // SAFETY: the guest's input callback, called outside the unit's lock

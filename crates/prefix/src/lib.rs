@@ -11,6 +11,7 @@ pub mod pinned;
 pub mod provision;
 pub mod release;
 pub mod repair;
+pub mod shared_file;
 pub mod state;
 pub mod system;
 pub mod unpack;

@@ -80,6 +80,20 @@ struct Converter {
 // is behind the mutex below.
 unsafe impl Send for Converter {}
 
+impl Drop for Converter {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            // SAFETY: a stream this crate made, with no device and so no other
+            // thread inside it.
+            unsafe { sdl3::audio::destroy(self.stream) };
+        }
+    }
+}
+
+fn lock(converter: &Mutex<Converter>) -> std::sync::MutexGuard<'_, Converter> {
+    converter.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static CONVERTERS: Mutex<Vec<(usize, Arc<Mutex<Converter>>)>> = Mutex::new(Vec::new());
 
 fn converter_for(handle: *mut c_void) -> Option<Arc<Mutex<Converter>>> {
@@ -194,23 +208,16 @@ pub unsafe extern "C" fn AudioConverterNewSpecific(
 }
 
 /// `OSStatus AudioConverterDispose(AudioConverterRef)`
+///
+/// Disposed of by its own input callback, a converter lives until the fill
+/// that called it returns.
 pub unsafe extern "C" fn AudioConverterDispose(handle: *mut c_void) -> i32 {
-    let Some(converter) = converter_for(handle) else {
+    let mut converters = CONVERTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(index) = converters.iter().position(|(h, _)| *h == handle as usize) else {
         return PARAM_ERROR;
     };
-    {
-        let mut converter = converter.lock().unwrap_or_else(|e| e.into_inner());
-        if !converter.stream.is_null() {
-            // SAFETY: a stream this crate made, with no device and so no other
-            // thread inside it.
-            unsafe { sdl3::audio::destroy(converter.stream) };
-            converter.stream = std::ptr::null_mut();
-        }
-    }
-    CONVERTERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(h, _)| *h != handle as usize);
+    let _converter = converters.swap_remove(index);
+    drop(converters);
     SUCCESS
 }
 
@@ -220,7 +227,7 @@ pub unsafe extern "C" fn AudioConverterReset(handle: *mut c_void) -> i32 {
     let Some(converter) = converter_for(handle) else {
         return PARAM_ERROR;
     };
-    let mut converter = converter.lock().unwrap_or_else(|e| e.into_inner());
+    let mut converter = lock(&converter);
     if let Some(aac) = converter.aac.as_deref_mut() {
         aac.flush();
     }
@@ -287,7 +294,7 @@ pub unsafe extern "C" fn AudioConverterGetProperty(
     if size.is_null() {
         return PARAM_ERROR;
     }
-    let converter = converter.lock().unwrap_or_else(|e| e.into_inner());
+    let converter = lock(&converter);
     let Some(bytes) = property(&converter, id) else {
         unsafe { *size = 0 };
         return PROPERTY_NOT_SUPPORTED;
@@ -319,7 +326,7 @@ pub unsafe extern "C" fn AudioConverterGetPropertyInfo(
     let Some(converter) = converter_for(handle) else {
         return PARAM_ERROR;
     };
-    let converter = converter.lock().unwrap_or_else(|e| e.into_inner());
+    let converter = lock(&converter);
     let found = property(&converter, id);
     if !size.is_null() {
         unsafe { *size = found.as_ref().map_or(0, |b| b.len() as u32) };
@@ -367,7 +374,7 @@ pub unsafe extern "C" fn AudioConverterSetProperty(
         | property::CALCULATE_INPUT_BUFFER_SIZE
         | property::CALCULATE_OUTPUT_BUFFER_SIZE => SUCCESS,
         property::DECOMPRESSION_MAGIC_COOKIE => {
-            let mut converter = converter.lock().unwrap_or_else(|e| e.into_inner());
+            let mut converter = lock(&converter);
             let Some(aac) = converter.aac.as_deref_mut() else {
                 return PROPERTY_NOT_SUPPORTED;
             };
@@ -431,10 +438,17 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
         unsafe { *packets = 0 };
         return PARAM_ERROR;
     };
-    let mut converter = converter.lock().unwrap_or_else(|e| e.into_inner());
 
     let out = unsafe { &mut *output };
-    let destination = converter.destination;
+    // Out of the converter while this runs: the input callback may reset or
+    // dispose of it, so no lock is held across that call.
+    let (destination, mut scratch) = {
+        let mut converter = lock(&converter);
+        (
+            converter.destination,
+            std::mem::take(&mut converter.scratch),
+        )
+    };
     let channels = destination.channels_per_frame.max(1) as usize;
     // How many buffers the output is spread over, and how much of a frame each
     // one holds: a non-interleaved format puts one channel in each, and an
@@ -466,26 +480,28 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
         true => plane_frame * channels,
         false => plane_frame,
     };
-    converter.scratch.clear();
-    converter.scratch.resize(room * stream_frame, 0);
+    scratch.clear();
+    scratch.resize(room * stream_frame, 0);
 
     let mut produced = 0usize;
     // An error from the input proc ends this call with the packets made so far, as on
     // macOS; the stream carries on at the next call.
     let mut status = SUCCESS;
-    while produced < converter.scratch.len() {
+    while produced < scratch.len() {
         // A compressed source has no stream yet until the first frame comes
         // out of FFmpeg and says what spec it converts from - `feed` makes
         // it then. Until that happens `sdl3::audio::available` has nothing
         // live to ask.
-        let available = match converter.stream.is_null() {
+        let stream = lock(&converter).stream;
+        let available = match stream.is_null() {
             true => 0,
-            // SAFETY: a stream this crate made.
-            false => unsafe { sdl3::audio::available(converter.stream) },
+            // SAFETY: a stream this crate made, which `converter` keeps.
+            false => unsafe { sdl3::audio::available(stream) },
         };
         if available == 0 {
-            match feed(&mut converter, input, input_data) {
-                Ok(true) => {}
+            match feed(&converter, handle, input, input_data) {
+                // Input that made no output, as a damaged packet does, is not the end.
+                Ok(true) => continue,
                 Ok(false) => break,
                 Err(failed) => {
                     status = failed;
@@ -493,13 +509,8 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
                 }
             }
         }
-        if converter.stream.is_null() {
-            // Nothing has decoded yet and the input is exhausted: there is
-            // no stream to pull from and nothing more `feed` can do.
-            break;
-        }
-        let taken =
-            unsafe { sdl3::audio::get(converter.stream, &mut converter.scratch[produced..]) };
+        // SAFETY: as above, and not null, since it had something available.
+        let taken = unsafe { sdl3::audio::get(stream, &mut scratch[produced..]) };
         if taken == 0 {
             break;
         }
@@ -516,11 +527,12 @@ pub unsafe extern "C" fn AudioConverterFillComplexBuffer(
             std::slice::from_raw_parts_mut(buffer.data.cast::<u8>(), frames * plane_frame)
         };
         match destination.non_interleaved() {
-            true => unweave(&converter.scratch, into, plane, plane_frame, stream_frame),
-            false => into.copy_from_slice(&converter.scratch[..frames * plane_frame]),
+            true => unweave(&scratch, into, plane, plane_frame, stream_frame),
+            false => into.copy_from_slice(&scratch[..frames * plane_frame]),
         }
         buffer.byte_size = (frames * plane_frame) as u32;
     }
+    lock(&converter).scratch = scratch;
 
     unsafe { *packets = frames as u32 };
     status
@@ -561,10 +573,19 @@ fn unweave(from: &[u8], into: &mut [u8], plane: usize, plane_frame: usize, strea
 /// for a PCM source, or through FFmpeg first for a compressed one.
 ///
 /// `false` when the source has nothing more, which is end of stream.
-fn feed(converter: &mut Converter, input: InputProc, input_data: *mut c_void) -> Result<bool, i32> {
-    match converter.aac.is_some() {
-        true => feed_aac(converter, input, input_data),
-        false => feed_pcm(converter, input, input_data),
+fn feed(
+    converter: &Mutex<Converter>,
+    handle: *mut c_void,
+    input: InputProc,
+    input_data: *mut c_void,
+) -> Result<bool, i32> {
+    let (compressed, source) = {
+        let converter = lock(converter);
+        (converter.aac.is_some(), converter.source)
+    };
+    match compressed {
+        true => feed_aac(converter, source, handle, input, input_data),
+        false => feed_pcm(converter, source, handle, input, input_data),
     }
 }
 
@@ -647,15 +668,25 @@ fn drain_decoded(converter: &mut Converter) {
 /// Each packet is drained before the next is sent: FFmpeg holds only one
 /// unsent packet, and refuses (`EAGAIN`) a third before a receive.
 fn feed_aac(
-    converter: &mut Converter,
+    converter: &Mutex<Converter>,
+    source: Format,
+    handle: *mut c_void,
     input: InputProc,
     input_data: *mut c_void,
 ) -> Result<bool, i32> {
+    // Every packet would fail, and a supplier that loops would never end.
+    if lock(converter)
+        .aac
+        .as_deref()
+        .is_some_and(|aac| !aac.opened)
+    {
+        return Err(UNSPECIFIED);
+    }
     let mut wanted = 32u32;
     let mut list = AudioBufferList {
         count: 1,
         buffers: [crate::render::AudioBuffer {
-            channels: converter.source.channels_per_frame,
+            channels: source.channels_per_frame,
             byte_size: 0,
             data: std::ptr::null_mut(),
         }; MAX_BUFFERS],
@@ -665,13 +696,14 @@ fn feed_aac(
     // the guest's procedure, and every structure outlives the call.
     let status = unsafe {
         input(
-            input_data,
+            handle,
             &mut wanted,
             &mut list,
             &mut descriptions,
             input_data,
         )
     };
+    let converter = &mut *lock(converter);
     if status != SUCCESS {
         // Apple's contract: an error with no packets is "nothing more for
         // now", not end of stream - Roblox's procedure answers that way
@@ -733,7 +765,9 @@ fn feed_aac(
 }
 
 fn feed_pcm(
-    converter: &mut Converter,
+    converter: &Mutex<Converter>,
+    source: Format,
+    handle: *mut c_void,
     input: InputProc,
     input_data: *mut c_void,
 ) -> Result<bool, i32> {
@@ -741,7 +775,7 @@ fn feed_pcm(
     let mut list = AudioBufferList {
         count: 1,
         buffers: [crate::render::AudioBuffer {
-            channels: converter.source.channels_per_frame,
+            channels: source.channels_per_frame,
             byte_size: 0,
             data: std::ptr::null_mut(),
         }; MAX_BUFFERS],
@@ -752,13 +786,14 @@ fn feed_pcm(
     // passes.
     let status = unsafe {
         input(
-            input_data,
+            handle,
             &mut wanted,
             &mut list,
             std::ptr::null_mut(),
             input_data,
         )
     };
+    let converter = &mut *lock(converter);
     if status != SUCCESS {
         return Err(status);
     }
@@ -767,15 +802,15 @@ fn feed_pcm(
         unsafe { sdl3::audio::flush(converter.stream) };
         return Ok(false);
     }
-    let channels = converter.source.channels_per_frame.max(1) as usize;
-    let planes = match converter.source.non_interleaved() {
+    let channels = source.channels_per_frame.max(1) as usize;
+    let planes = match source.non_interleaved() {
         true => channels.min(list.count as usize),
         false => 1,
     };
-    let plane_frame = converter.source.bytes_per_frame.max(1) as usize;
+    let plane_frame = source.bytes_per_frame.max(1) as usize;
     // Frames the procedure supplied, which is the smallest of what it put in
     // each plane and of what it says it supplied in packets.
-    let mut frames = wanted as usize * converter.source.frames_per_packet.max(1) as usize;
+    let mut frames = wanted as usize * source.frames_per_packet.max(1) as usize;
     for buffer in &list.buffers[..planes] {
         if buffer.data.is_null() {
             frames = 0;
@@ -791,7 +826,7 @@ fn feed_pcm(
     // SDL takes one interleaved stream, so a planar supply is woven together
     // here rather than put a channel at a time - which would play as the left
     // channel followed by the right.
-    let stream_frame = match converter.source.non_interleaved() {
+    let stream_frame = match source.non_interleaved() {
         true => plane_frame * channels,
         false => plane_frame,
     };
@@ -802,7 +837,7 @@ fn feed_pcm(
         // readable bytes, and `frames` was measured against that.
         let from =
             unsafe { std::slice::from_raw_parts(buffer.data.cast::<u8>(), frames * plane_frame) };
-        match converter.source.non_interleaved() {
+        match source.non_interleaved() {
             true => weave(from, &mut converter.held, plane, plane_frame, stream_frame),
             false => converter.held.copy_from_slice(from),
         }
@@ -1002,8 +1037,139 @@ mod tests {
         unsafe { AudioConverterDispose(pcm_handle) };
     }
 
-    /// A handle this crate did not make is a parameter error rather than a
-    /// dereference of whatever it is.
+    /// Supplies one buffer, from a callback which resets the converter it is
+    /// handed and then disposes of it.
+    unsafe extern "C" fn supplies_and_disposes(
+        converter: *mut c_void,
+        packets: *mut u32,
+        list: *mut AudioBufferList,
+        _: *mut *mut c_void,
+        data: *mut c_void,
+    ) -> i32 {
+        // SAFETY: the samples and the structures the fill passed.
+        unsafe {
+            let first = AudioConverterReset(converter) == SUCCESS
+                && AudioConverterDispose(converter) == SUCCESS;
+            let samples = &mut *data.cast::<[f32; 512]>();
+            *packets = if first { 256 } else { 0 };
+            (*list).buffers[0].data = samples.as_mut_ptr().cast();
+            (*list).buffers[0].byte_size = if first { 2048 } else { 0 };
+        }
+        SUCCESS
+    }
+
+    #[test]
+    fn an_input_callback_can_reset_and_dispose_of_its_converter() {
+        // On a thread of its own, so that a deadlock fails rather than hangs.
+        let (done, filled) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pcm = Format {
+                format_id: fourcc(b"lpcm"),
+                format_flags: 1,
+                bits_per_channel: 32,
+                frames_per_packet: 1,
+                ..format(48000.0, 2)
+            };
+            let (mut samples, mut out) = ([0.5f32; 512], [0.0f32; 512]);
+            let mut packets = 256u32;
+            let mut list = AudioBufferList {
+                count: 1,
+                buffers: [crate::render::AudioBuffer {
+                    channels: 2,
+                    byte_size: 2048,
+                    data: out.as_mut_ptr().cast(),
+                }; MAX_BUFFERS],
+            };
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: live structures, and a converter made here.
+            let status = unsafe {
+                assert_eq!(AudioConverterNew(&pcm, &pcm, &mut handle), SUCCESS);
+                AudioConverterFillComplexBuffer(
+                    handle,
+                    Some(supplies_and_disposes),
+                    samples.as_mut_ptr().cast(),
+                    &mut packets,
+                    &mut list,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(converter_for(handle).is_none());
+            let _ = done.send((status, packets, out));
+        });
+        let limit = std::time::Duration::from_secs(5);
+        let (status, packets, out) = filled.recv_timeout(limit).expect("the fill deadlocked");
+        assert_eq!((status, packets), (SUCCESS, 256));
+        assert_eq!(out, [0.5; 512]);
+    }
+
+    /// Hands over one packet a call, the second of three damaged.
+    unsafe extern "C" fn supplies_a_damaged_packet(
+        _: *mut c_void,
+        packets: *mut u32,
+        list: *mut AudioBufferList,
+        _: *mut *mut c_void,
+        data: *mut c_void,
+    ) -> i32 {
+        /// One frame of mono silence.
+        static GOOD: [u8; 6] = [0x00, 0xc8, 0x00, 0x80, 0x23, 0x80];
+        static DAMAGED: [u8; 6] = [0xff; 6];
+        // SAFETY: the test's counter and the structures the fill passed.
+        unsafe {
+            let calls = &mut *data.cast::<usize>();
+            let packet = [&GOOD, &DAMAGED, &GOOD].get(*calls).copied();
+            *calls += 1;
+            *packets = u32::from(packet.is_some());
+            if let Some(packet) = packet {
+                (*list).buffers[0].data = packet.as_ptr().cast_mut().cast();
+                (*list).buffers[0].byte_size = packet.len() as u32;
+            }
+        }
+        SUCCESS
+    }
+
+    #[test]
+    fn a_damaged_packet_does_not_end_the_stream() {
+        const FRAMES: usize = 1024;
+        let aac = Format {
+            format_id: fourcc(b"aac "),
+            frames_per_packet: FRAMES as u32,
+            ..format(44100.0, 1)
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: two live descriptions and a writable slot.
+        if unsafe { AudioConverterNew(&aac, &format(44100.0, 1), &mut handle) } != SUCCESS {
+            return; // No FFmpeg on this host; covered by the creation test.
+        }
+        let mut calls = 0usize;
+        let mut out = [0f32; FRAMES];
+        let filled = [(); 3].map(|()| {
+            let mut packets = FRAMES as u32;
+            let mut list = AudioBufferList {
+                count: 1,
+                buffers: [crate::render::AudioBuffer {
+                    channels: 1,
+                    byte_size: size_of_val(&out) as u32,
+                    data: out.as_mut_ptr().cast(),
+                }; MAX_BUFFERS],
+            };
+            // SAFETY: live structures, and the converter made here.
+            let status = unsafe {
+                AudioConverterFillComplexBuffer(
+                    handle,
+                    Some(supplies_a_damaged_packet),
+                    (&raw mut calls).cast(),
+                    &mut packets,
+                    &mut list,
+                    std::ptr::null_mut(),
+                )
+            };
+            (status, packets as usize)
+        });
+        // SAFETY: the converter made here.
+        unsafe { AudioConverterDispose(handle) };
+        assert_eq!(filled, [(SUCCESS, FRAMES), (SUCCESS, FRAMES), (SUCCESS, 0)]);
+    }
+
     #[test]
     fn an_input_error_ends_the_call_with_what_was_made_and_is_returned() {
         const NO_DATA_NOW: i32 = 1;
@@ -1060,6 +1226,8 @@ mod tests {
         unsafe { AudioConverterDispose(handle) };
     }
 
+    /// A handle this crate did not make is a parameter error rather than a
+    /// dereference of whatever it is.
     #[test]
     fn a_foreign_handle_is_refused() {
         let mut bogus = 0u8;

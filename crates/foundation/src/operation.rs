@@ -643,6 +643,7 @@ fn start_worker(state: &Arc<Queue>) {
         // their allocator's thread identity off the thread pointer - and a new
         // thread's is its parent's until it enters. The dispatch pool does the same.
         let _darwin = darwin::tls::DarwinThread::enter();
+        darwin::pthread::apply_start_qos(darwin::pthread::QOS_CLASS_UNSPECIFIED, 0);
         loop {
             let operation = {
                 let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -783,15 +784,17 @@ unsafe extern "C" fn cancel_all_operations(receiver: Id, _sel: Sel) {
 
 /// `-waitUntilAllOperationsAreFinished`.
 ///
-/// On the main queue this has to *run the loop*: the operations it is waiting
-/// for are serviced by the thread doing the waiting, so blocking on a condition
-/// variable here is a deadlock.
+/// On the main queue the main thread has to *run the loop*: the operations it is
+/// waiting for are serviced by the thread doing the waiting, so blocking on a
+/// condition variable here is a deadlock. Any other thread must leave that loop
+/// alone, and waits for the main one to run them.
 unsafe extern "C" fn wait_until_all_finished(receiver: Id, _sel: Sel) {
     // SAFETY: a live object.
     let Some(state) = (unsafe { queue(receiver) }) else {
         return;
     };
-    if state.main {
+    // SAFETY: asks about the calling thread.
+    if state.main && unsafe { darwin::pthread::main_np() } != 0 {
         loop {
             {
                 let pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -911,7 +914,7 @@ unsafe extern "C" fn main_queue(_class: Id, _sel: Sel) -> Id {
         // would be a callback into freed memory on the run loop's next turn.
         let info = Box::into_raw(Box::new(Arc::clone(&state)));
         let source = corefoundation::runloop::new_source(Some(drain_main), info as usize);
-        corefoundation::runloop::main().add_source(&source, corefoundation::runloop::DEFAULT_MODE);
+        corefoundation::runloop::main().add_source(&source, corefoundation::runloop::COMMON_MODES);
         state.source.set(source).ok();
         object as usize
     }) as Id
@@ -1152,6 +1155,44 @@ mod tests {
             1,
             "the main queue did not run its operation"
         );
+    }
+
+    static WAITED_RAN_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+    unsafe extern "C" fn note_thread(_block: Id) {
+        *WAITED_RAN_ON.lock().unwrap() = Some(std::thread::current().id());
+    }
+
+    /// A worker waiting for the main queue leaves the work to the main loop.
+    #[test]
+    fn waiting_for_the_main_queue_on_a_worker_does_not_run_it_there() {
+        crate::bootstrap();
+        let waiter = std::thread::spawn(|| {
+            let block = fake::block(note_thread as *const std::ffi::c_void);
+            // SAFETY: each prototype is its method's.
+            unsafe {
+                let queue = main_queue(std::ptr::null_mut(), objc::sel::get("mainQueue"));
+                add_operation_with_block(
+                    queue,
+                    objc::sel::get("addOperationWithBlock:"),
+                    block.id(),
+                );
+                wait_until_all_finished(queue, objc::sel::get("waitUntilAllOperationsAreFinished"));
+            }
+            std::thread::current().id()
+        });
+        // Long enough for the waiter to have run the loop itself, if it would.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        while !waiter.is_finished() {
+            corefoundation::runloop::main().run_in_mode(
+                corefoundation::runloop::DEFAULT_MODE,
+                0.01,
+                true,
+            );
+        }
+        let waited_on = waiter.join().unwrap();
+        let ran_on = WAITED_RAN_ON.lock().unwrap().expect("the operation ran");
+        assert_ne!(ran_on, waited_on);
     }
 
     static CANCELLED: AtomicUsize = AtomicUsize::new(0);

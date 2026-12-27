@@ -62,7 +62,8 @@ directions, and its vertical field of view in degrees. It is found in what the
 program gives the GPU, and only for the kind of renderer `ROSEMARY_LATE_WARP`
 knows, which need not be on: an error where none was recognized, as in a menu.
 It is the camera's place and not the character's. With the late warp on, the
-picture is turned from it by whatever the mouse did since.
+picture is turned from it by whatever the mouse did since. The user's own mouse
+does not count while a client has the input.
 
 ### `overlay X Y WIDTH HEIGHT`, `overlay hide`, `overlay show`
 

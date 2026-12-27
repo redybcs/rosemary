@@ -2,8 +2,8 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use static_init::dynamic;
@@ -233,6 +233,9 @@ type Registrations = BTreeMap<(i16, usize), Registration>;
 /// The filters that watch a descriptor's readiness.
 const READINESS_FILTERS: [i16; 3] = [EVFILT_READ, EVFILT_WRITE, EVFILT_SOCK];
 
+/// The filters whose ident is a descriptor, which end when it closes.
+const DESCRIPTOR_FILTERS: [i16; 4] = [EVFILT_READ, EVFILT_WRITE, EVFILT_SOCK, EVFILT_VNODE];
+
 /// Every registration of one filter, in ident order.
 fn of_filter(registrations: &Registrations, filter: i16) -> impl Iterator<Item = &Registration> {
     registrations
@@ -260,6 +263,8 @@ struct Queue<B: ReadinessBackend> {
     deferred: Vec<Deferred>,
     /// Whether the wakeup channel may hold a wakeup; see `sync_wake`.
     woken: bool,
+    /// How many watched descriptors have closed; see `recheck`.
+    closes: u64,
     /// Where in `KINDS` the next collection starts.
     turn: usize,
     backend: Arc<B>,
@@ -334,6 +339,7 @@ impl<B: ReadinessBackend> Queue<B> {
             sources: HashMap::new(),
             deferred: Vec::new(),
             woken: false,
+            closes: 0,
             turn: 0,
             backend: Arc::new(backend),
         }
@@ -428,7 +434,12 @@ trait ReadinessBackend: Sized {
 
 /// The portable reconstruction of a readiness set. It remains the complete
 /// implementation on hosts with neither epoll nor a Darwin kqueue.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 struct PollBackend {
     /// Private rather than the guest's descriptor: a duplicate keeps the queue
     /// alive after the guest closes the number it was created under.
@@ -437,7 +448,12 @@ struct PollBackend {
     levels: Mutex<HashMap<c_int, i16>>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 impl Drop for PollBackend {
     fn drop(&mut self) {
         forget_waker(self.wake);
@@ -445,7 +461,12 @@ impl Drop for PollBackend {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 impl ReadinessBackend for PollBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -544,6 +565,8 @@ impl ReadinessBackend for PollBackend {
 
 #[cfg(target_os = "linux")]
 struct EpollBackend {
+    /// A duplicate of the guest's descriptor, whose number may close, and name
+    /// another file, while a `dup` of it keeps the queue alive.
     epoll: c_int,
     /// A second epoll holding the `EPOLLET` entries, itself watched by
     /// `epoll`: one epoll entry per descriptor cannot be level for one filter
@@ -558,12 +581,13 @@ struct EpollBackend {
 #[cfg(target_os = "linux")]
 impl Drop for EpollBackend {
     fn drop(&mut self) {
-        // This is the private wakeup descriptor, never the guest-visible
-        // kqueue descriptor (which the guest owns and may already have closed).
+        // These are private, never the guest-visible kqueue descriptor (which
+        // the guest owns and may already have closed).
         forget_waker(self.wake);
         unsafe {
             libc::close(self.wake);
             libc::close(self.edge);
+            libc::close(self.epoll);
         }
     }
 }
@@ -631,14 +655,23 @@ impl EpollBackend {
 #[cfg(target_os = "linux")]
 impl ReadinessBackend for EpollBackend {
     fn new() -> Result<(Self, c_int), c_int> {
-        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if epoll < 0 {
+        let queue = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if queue < 0 {
             return Err(crate::errno::get());
+        }
+        let epoll = unsafe { libc::fcntl(queue, libc::F_DUPFD_CLOEXEC, 0) };
+        if epoll < 0 {
+            let errno = crate::errno::get();
+            unsafe { libc::close(queue) };
+            return Err(errno);
         }
         let edge = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if edge < 0 {
             let errno = crate::errno::get();
-            unsafe { libc::close(epoll) };
+            unsafe {
+                libc::close(epoll);
+                libc::close(queue);
+            }
             return Err(errno);
         }
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -647,11 +680,12 @@ impl ReadinessBackend for EpollBackend {
             unsafe {
                 libc::close(edge);
                 libc::close(epoll);
+                libc::close(queue);
             }
             return Err(errno);
         }
-        // From here `Drop` closes `wake` and `edge`; only the guest-visible
-        // epoll needs closing by hand on failure.
+        // From here `Drop` closes the private descriptors; only the
+        // guest-visible one needs closing by hand on failure.
         let backend = Self {
             epoll,
             edge,
@@ -676,10 +710,10 @@ impl ReadinessBackend for EpollBackend {
         });
         if let Err(errno) = registered {
             drop(backend);
-            unsafe { libc::close(epoll) };
+            unsafe { libc::close(queue) };
             return Err(errno);
         }
-        Ok((backend, epoll))
+        Ok((backend, queue))
     }
 
     fn wake(&self) {
@@ -898,8 +932,10 @@ fn epoll_revents(events: u32) -> i16 {
 /// The host's own kqueue. Guest signals are emulated, so `EVFILT_SIGNAL` and
 /// `EVFILT_USER` stay in `Queue`; the host queue only answers readiness, and
 /// is what the guest holds, so polling it reports watched descriptors.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 struct KqueueBackend {
+    /// A duplicate of the guest's descriptor, whose number may close, and name
+    /// another file, while a `dup` of it keeps the queue alive.
     kqueue: c_int,
     /// A pipe rather than `EVFILT_USER`, so a signal handler can wake the
     /// queue with a plain `write` through `WAKER_FDS`.
@@ -922,20 +958,20 @@ struct Widowed {
     pending: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 impl Drop for KqueueBackend {
     fn drop(&mut self) {
-        // The host queue is the guest-visible descriptor and the guest's to
-        // close; only the private pipe is ours.
+        // The guest-visible descriptor is the guest's to close.
         forget_waker(self.wake_write);
         unsafe {
             libc::close(self.wake_read);
             libc::close(self.wake_write);
+            libc::close(self.kqueue);
         }
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 impl KqueueBackend {
     /// The `udata` each host registration carries, so a reported event says
     /// which kind of registration it came from.
@@ -986,7 +1022,7 @@ impl KqueueBackend {
 
 /// A host `kevent` for `ident`'s `filter`, carrying `token` as its `udata`.
 /// The host's `struct kevent` has more fields on some hosts than others.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 fn host_kevent(ident: usize, filter: i16, flags: u16, token: usize) -> libc::kevent {
     // SAFETY: zero is a valid `kevent`; the fields that matter are set below.
     let mut event: libc::kevent = unsafe { std::mem::zeroed() };
@@ -997,7 +1033,7 @@ fn host_kevent(ident: usize, filter: i16, flags: u16, token: usize) -> libc::kev
     event
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 fn cloexec_nonblocking(fd: c_int) -> Result<(), c_int> {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -1011,23 +1047,32 @@ fn cloexec_nonblocking(fd: c_int) -> Result<(), c_int> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 impl ReadinessBackend for KqueueBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let kqueue = unsafe { libc::kqueue() };
         if kqueue < 0 {
             return Err(crate::errno::get());
         }
-        let mut ends = [0 as c_int; 2];
-        if unsafe { libc::pipe(ends.as_mut_ptr()) } < 0 {
+        let own = unsafe { libc::fcntl(kqueue, libc::F_DUPFD_CLOEXEC, 0) };
+        if own < 0 {
             let errno = crate::errno::get();
             unsafe { libc::close(kqueue) };
             return Err(errno);
         }
-        // From here `Drop` closes the pipe; only the queue needs closing by
-        // hand on failure.
+        let mut ends = [0 as c_int; 2];
+        if unsafe { libc::pipe(ends.as_mut_ptr()) } < 0 {
+            let errno = crate::errno::get();
+            unsafe {
+                libc::close(own);
+                libc::close(kqueue);
+            }
+            return Err(errno);
+        }
+        // From here `Drop` closes the private descriptors; only the
+        // guest-visible one needs closing by hand on failure.
         let backend = Self {
-            kqueue,
+            kqueue: own,
             wake_read: ends[0],
             wake_write: ends[1],
             generated: [const { std::sync::atomic::AtomicU64::new(0) }; 32],
@@ -1327,15 +1372,98 @@ impl ReadinessBackend for KqueueBackend {
 
 #[cfg(target_os = "linux")]
 type SelectedBackend = EpollBackend;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 type SelectedBackend = KqueueBackend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 type SelectedBackend = PollBackend;
 
 fn queues() -> &'static Mutex<HashMap<c_int, Arc<Mutex<Queue<SelectedBackend>>>>> {
     #[dynamic]
     static QUEUES: Mutex<HashMap<c_int, Arc<Mutex<Queue<SelectedBackend>>>>> = Default::default();
     &QUEUES
+}
+
+/// A queue that watches a descriptor, and the process that asked it to: a
+/// forked child inherits the record, but shares the host queue with its parent.
+type Watcher = (libc::pid_t, Weak<Mutex<Queue<SelectedBackend>>>);
+
+/// The queues that may be watching each descriptor, so a close asks only
+/// those. Taken under a queue's lock, never the other way round.
+fn watchers() -> &'static Mutex<HashMap<c_int, Vec<Watcher>>> {
+    #[dynamic]
+    static WATCHERS: Mutex<HashMap<c_int, Vec<Watcher>>> = Default::default();
+    &WATCHERS
+}
+
+/// How many closes of each descriptor number are under way, by the number
+/// modulo the table's size: numbers sharing a slot wait for each other's.
+static CLOSING: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+
+fn closing(fd: c_int) -> &'static AtomicU32 {
+    &CLOSING[fd as u32 as usize % CLOSING.len()]
+}
+
+/// A forked child has none of the threads whose closes were under way.
+unsafe extern "C" fn forget_closes_in_child() {
+    for slot in &CLOSING {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A close under way: hold it until the host has closed the descriptor.
+#[must_use]
+pub struct Closing(&'static AtomicU32);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Before registering something on descriptor `fd`: note `queue`, whose lock
+/// `state` is, as watching it, and wait out a close of it that is between
+/// `unwatch`, which would miss the registration, and the host's close, which
+/// would leave it stale. The lock is let go while waiting: the close may need it.
+fn prepare_watch<'a>(
+    queue: &'a Arc<Mutex<Queue<SelectedBackend>>>,
+    mut state: MutexGuard<'a, Queue<SelectedBackend>>,
+    fd: c_int,
+) -> MutexGuard<'a, Queue<SelectedBackend>> {
+    loop {
+        // Before the check: a close that starts later finds the note, and
+        // waits for the lock to undo the registration.
+        note_watcher(fd, queue);
+        if closing(fd).load(Ordering::Acquire) == 0
+            // A number already free has no old file left to register.
+            || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0
+        {
+            return state;
+        }
+        drop(state);
+        std::thread::yield_now();
+        state = queue.lock().unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Note that `queue` may have a registration on descriptor `fd`. The caller
+/// holds the queue's lock, so a close cannot miss a registration being made.
+fn note_watcher(fd: c_int, queue: &Arc<Mutex<Queue<SelectedBackend>>>) {
+    let mut watchers = watchers().lock().unwrap_or_else(|e| e.into_inner());
+    let queues = watchers.entry(fd).or_default();
+    if queues
+        .iter()
+        .any(|(_, held)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(queue)))
+    {
+        return;
+    }
+    queues.retain(|(_, held)| held.strong_count() != 0);
+    // SAFETY: `getpid` takes nothing and cannot fail.
+    queues.push((unsafe { libc::getpid() }, Arc::downgrade(queue)));
 }
 
 fn queue_of(fd: c_int) -> Option<Arc<Mutex<Queue<SelectedBackend>>>> {
@@ -1348,9 +1476,14 @@ fn queue_of(fd: c_int) -> Option<Arc<Mutex<Queue<SelectedBackend>>>> {
 
 /// `int kqueue(void)`
 pub extern "C" fn kqueue() -> c_int {
+    static FORK_HANDLER: std::sync::Once = std::sync::Once::new();
     let Ok((backend, fd)) = SelectedBackend::new() else {
         return -1;
     };
+    // SAFETY: a `void (void)` function that lives forever and only stores.
+    FORK_HANDLER.call_once(|| unsafe {
+        libc::pthread_atfork(None, None, Some(forget_closes_in_child));
+    });
     // A queue still under this number lost its descriptor to a close that
     // bypassed Darwin's `close`, so it is gone.
     queues()
@@ -1377,14 +1510,61 @@ pub fn duplicate(from: c_int, to: c_int) {
     drop(replaced);
 }
 
-/// `fd` is closing, so the queue it named loses that descriptor.
-pub fn forget(fd: c_int) {
+/// `fd` is closing, so the queue it named loses that descriptor, and every
+/// queue watching it stops. Call before the host closes it, and keep the
+/// answer until it has.
+pub fn forget(fd: c_int) -> Closing {
     let removed = queues()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&fd);
     // Outside the table lock, as in `duplicate`.
     drop(removed);
+    unwatch(fd)
+}
+
+/// `fd` is about to stop naming its file, so every queue drops what it
+/// registered on it, as Darwin does. While the host still has it open: a
+/// duplicate would keep the host watching a number no longer nameable. Keep the
+/// answer until the host has replaced or closed it.
+pub(crate) fn unwatch(fd: c_int) -> Closing {
+    let closing = Closing(closing(fd));
+    // Ordered for `prepare_watch` by the table's lock below.
+    closing.0.fetch_add(1, Ordering::Relaxed);
+    let removed = watchers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&fd);
+    let Some(queues) = removed else {
+        return closing;
+    };
+    // SAFETY: `getpid` takes nothing and cannot fail.
+    let me = unsafe { libc::getpid() };
+    for (owner, queue) in queues {
+        // A child closing its copy must leave its parent's queue watching.
+        if owner == me
+            && let Some(queue) = queue.upgrade()
+        {
+            drop_descriptor(&mut queue.lock().unwrap_or_else(|e| e.into_inner()), fd);
+        }
+    }
+    closing
+}
+
+/// Remove every registration on descriptor `fd`, and its undelivered events.
+fn drop_descriptor<B: ReadinessBackend>(state: &mut Queue<B>, fd: c_int) {
+    let ident = fd as usize;
+    let before = interest_for::<B>(&state.registrations, fd);
+    for filter in DESCRIPTOR_FILTERS {
+        state.registrations.remove(&(filter, ident));
+    }
+    let _ = state.backend.update(fd, before, Interest::default());
+    drop_source(state, (EVFILT_VNODE, ident));
+    state
+        .deferred
+        .retain(|edge| edge.key.1 != ident || !DESCRIPTOR_FILTERS.contains(&edge.key.0));
+    state.closes += 1;
+    sync_wake(state);
 }
 
 /// Wake a `kevent` blocked on `queue`.
@@ -1968,6 +2148,31 @@ fn take_users<B: ReadinessBackend>(state: &mut Queue<B>, out: &mut Vec<Kevent64>
     }
 }
 
+/// Keep only the readiness in `ready` that still holds. For a wait during
+/// which a watched descriptor closed: its number may name another file by
+/// now, which must not be told of the old one's readiness.
+fn recheck<B: ReadinessBackend>(ready: &mut [Ready]) {
+    let mut probes: Vec<libc::pollfd> = ready
+        .iter()
+        .map(|entry| libc::pollfd {
+            fd: entry.fd,
+            events: libc::POLLIN | libc::POLLOUT | B::SOCKET_STATE,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: an array this function owns, with its length, and no wait.
+    if unsafe { libc::poll(probes.as_mut_ptr(), probes.len() as libc::nfds_t, 0) } < 0 {
+        // A spurious event costs a caller less than a lost edge.
+        return;
+    }
+    for (entry, probe) in ready.iter_mut().zip(probes) {
+        // The others are this module's own descriptors, not the guest's.
+        if matches!(entry.source, Source::Level | Source::Edge) {
+            entry.revents &= probe.revents;
+        }
+    }
+}
+
 /// Whether `entry` is readiness `registration` reports: what it watches, or
 /// the conditions `poll` reports unasked. A hangup or an error is readiness
 /// as far as kqueue is concerned - the read that follows is what reports it.
@@ -2341,9 +2546,10 @@ fn run(
     timeout: *const libc::timespec,
     errors_only: bool,
 ) -> Result<Vec<Kevent64>, c_int> {
-    let Some(state) = queue_of(queue) else {
+    let Some(shared) = queue_of(queue) else {
         return Err(libc::EBADF);
     };
+    let state = &*shared;
     // Grown as events arrive: `nevents` is only how much room the caller has,
     // and reserving all of it up front would abort on a large one.
     let mut out: Vec<Kevent64> = Vec::new();
@@ -2352,6 +2558,12 @@ fn run(
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let mut unreported = None;
         for change in changes {
+            if change.flags & EV_ADD != 0
+                && DESCRIPTOR_FILTERS.contains(&change.filter)
+                && let Ok(fd) = c_int::try_from(change.ident)
+            {
+                state = prepare_watch(&shared, state, fd);
+            }
             let failure = apply(&mut state, &narrow(change)).err();
             if failure.is_none()
                 && change.flags & EV_ADD != 0
@@ -2424,22 +2636,26 @@ fn run(
             true => 0,
             false => remaining_ms(deadline),
         };
-        let ready = {
+        let (mut ready, closes) = {
             let state = state.lock().unwrap_or_else(|e| e.into_inner());
             let backend = Arc::clone(&state.backend);
+            let closes = state.closes;
             drop(state);
             let port_fds: Vec<c_int> = ports.iter().map(|port| port.fd()).collect();
             // The host queue keeps what one wait leaves unread, so a huge
             // `nevents` need not size the host buffer.
             let batch = capacity.min(HOST_WAIT_BATCH);
             match backend.wait(queue, &port_fds, batch, wait) {
-                Ok(ready) => ready,
+                Ok(ready) => (ready, closes),
                 Err(errno) => return Err(errno),
             }
         };
 
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *guard;
+        if state.closes != closes {
+            recheck::<SelectedBackend>(&mut ready);
+        }
         // Answered by `sync_wake` below rather than drained here, so the queue
         // descriptor stays readable while something is still waiting.
         if ready.iter().any(|entry| entry.source == Source::Wake) {
@@ -2878,7 +3094,7 @@ mod tests {
 
     /// A pipe whose reader is gone is writable with `EV_EOF`, and an
     /// `EV_CLEAR` watch on it is told once.
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     #[test]
     fn a_widowed_pipe_is_writable_with_eof() {
         let queue = kqueue();
@@ -3080,7 +3296,7 @@ mod tests {
 
     /// launchd blocks the signals it watches. Darwin reports one when it is
     /// generated, rather than once it is unblocked.
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     #[test]
     fn a_signal_event_reports_a_signal_blocked_in_every_thread() {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -4420,6 +4636,287 @@ mod tests {
         assert_eq!(n, -1);
         assert_eq!(crate::errno::get(), libc::EBADF);
         drop(write);
+    }
+
+    /// Move `fd` to `number`. The tests below reuse numbers far above the ones
+    /// other tests are handed, each its own, so none is taken in between.
+    fn renumber(fd: c_int, number: c_int) -> Descriptor {
+        // SAFETY: this test's own descriptor and integer arguments.
+        let moved = unsafe {
+            let moved = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, number);
+            libc::close(fd);
+            moved
+        };
+        assert_eq!(moved, number, "the number is free");
+        Descriptor(moved)
+    }
+
+    fn socket_pair() -> (c_int, c_int) {
+        use std::os::fd::IntoRawFd;
+        let (one, two) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        (one.into_raw_fd(), two.into_raw_fd())
+    }
+
+    fn send(fd: c_int, bytes: &[u8]) {
+        // SAFETY: a live slice, with its length.
+        let sent = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(sent, bytes.len() as isize);
+    }
+
+    #[test]
+    fn a_reused_descriptor_number_is_watched_afresh() {
+        const NUMBER: c_int = 900;
+        for flags in [EV_ADD, EV_ADD | EV_CLEAR] {
+            let queue = Descriptor(kqueue());
+            let (old, old_peer) = socket_pair();
+            let (old, _old_peer) = (renumber(old, NUMBER), Descriptor(old_peer));
+            assert_eq!(watch(queue.0, NUMBER as usize, EVFILT_READ, flags), 0);
+            drop(old);
+            assert_eq!(
+                watch(queue.0, NUMBER as usize, EVFILT_READ, EV_DELETE),
+                -1,
+                "the close deleted the registration"
+            );
+
+            let (new, new_peer) = socket_pair();
+            let (_new, new_peer) = (renumber(new, NUMBER), Descriptor(new_peer));
+            assert_eq!(watch(queue.0, NUMBER as usize, EVFILT_READ, flags), 0);
+            send(new_peer.0, b"new");
+            let (n, event) = collect(queue.0, None);
+            assert_eq!((n, event.ident, event.data), (1, NUMBER as usize, 3));
+        }
+    }
+
+    /// The bad order, forced: a descriptor is added after its close dropped
+    /// the registrations on it, but before the host has closed it.
+    #[test]
+    fn a_descriptor_added_during_its_close_leaves_nothing_behind() {
+        const NUMBER: c_int = 920;
+        let queue = Descriptor(kqueue());
+        let (old, old_peer) = socket_pair();
+        let (old, _old_peer) = (renumber(old, NUMBER), Descriptor(old_peer));
+
+        let closing = forget(NUMBER);
+        let (done, added) = std::sync::mpsc::channel();
+        let number = queue.0;
+        let adder = std::thread::spawn(move || {
+            let result = watch(number, NUMBER as usize, EVFILT_READ, EV_ADD);
+            done.send((result, crate::errno::get()))
+        });
+        let early = added.recv_timeout(Duration::from_millis(50));
+        assert!(early.is_err(), "the old file was still registered");
+        // SAFETY: this test's own descriptor, which `old` no longer is.
+        unsafe { libc::close(NUMBER) };
+        std::mem::forget(old);
+        drop(closing);
+        let late = added.recv_timeout(Duration::from_secs(10));
+        assert_eq!(late, Ok((-1, libc::EBADF)));
+        adder.join().unwrap().unwrap();
+
+        let (new, new_peer) = socket_pair();
+        let (_new, new_peer) = (renumber(new, NUMBER), Descriptor(new_peer));
+        assert_eq!(watch(queue.0, NUMBER as usize, EVFILT_READ, EV_ADD), 0);
+        send(new_peer.0, b"new");
+        assert_eq!(collect(queue.0, None).0, 1);
+    }
+
+    #[test]
+    fn dup2_onto_a_watched_descriptor_ends_its_registrations() {
+        let queue = Descriptor(kqueue());
+        let (old, old_peer) = socket_pair();
+        let (old, old_peer) = (Descriptor(old), Descriptor(old_peer));
+        // The old socket outlives the number, so the host would go on
+        // reporting it.
+        // SAFETY: an integer descriptor.
+        let _kept = Descriptor(unsafe { crate::net::descriptor::dup(old.0) });
+        let (new, new_peer) = socket_pair();
+        let (new, new_peer) = (Descriptor(new), Descriptor(new_peer));
+        assert_eq!(watch(queue.0, old.0 as usize, EVFILT_READ, EV_ADD), 0);
+
+        // SAFETY: two integer descriptors.
+        unsafe {
+            assert_eq!(crate::net::descriptor::dup2(-1, old.0), -1);
+            send(old_peer.0, b"old");
+            assert_eq!(
+                collect(queue.0, None).0,
+                1,
+                "a failed dup2 replaces nothing"
+            );
+            assert_eq!(crate::net::descriptor::dup2(new.0, old.0), old.0);
+        }
+        assert_eq!(collect(queue.0, None).0, 0);
+
+        assert_eq!(watch(queue.0, old.0 as usize, EVFILT_READ, EV_ADD), 0);
+        assert_eq!(collect(queue.0, None).0, 0, "only the old socket is ready");
+        send(new_peer.0, b"fresh");
+        let (n, event) = collect(queue.0, None);
+        assert_eq!((n, event.data), (1, 5));
+    }
+
+    #[test]
+    fn closing_a_descriptor_drops_its_kept_edges_and_file_watches() {
+        let queue = Descriptor(kqueue());
+        let (one, one_peer) = socket_pair();
+        let (one, one_peer) = (Descriptor(one), Descriptor(one_peer));
+        let (two, two_peer) = socket_pair();
+        let (two, two_peer) = (Descriptor(two), Descriptor(two_peer));
+        for fd in [one.0, two.0] {
+            let added = watch(queue.0, fd as usize, EVFILT_READ, EV_ADD | EV_CLEAR);
+            assert_eq!(added, 0);
+        }
+        send(one_peer.0, b"1");
+        send(two_peer.0, b"2");
+        // Room for one of the two edges, so the queue keeps the other.
+        let (n, event) = collect(queue.0, None);
+        assert_eq!(n, 1);
+        drop(match event.ident == one.0 as usize {
+            true => two,
+            false => one,
+        });
+        assert_eq!(collect(queue.0, None).0, 0);
+
+        use std::os::fd::IntoRawFd;
+        let file = std::fs::File::open("/").expect("a directory");
+        let file = Descriptor(file.into_raw_fd());
+        let number = file.0 as usize;
+        assert_eq!(watch(queue.0, number, EVFILT_VNODE, EV_ADD), 0);
+        drop(file);
+        let held = queue_of(queue.0).expect("queue registered");
+        let held = held.lock().unwrap();
+        assert!(!held.registrations.contains_key(&(EVFILT_VNODE, number)));
+        assert!(held.sources.is_empty());
+    }
+
+    /// A forked child shares its parent's host queues, so closing its copy of
+    /// a descriptor must not stop the parent watching.
+    #[test]
+    fn a_close_in_a_forked_child_leaves_the_parents_queue_watching() {
+        let queue = Descriptor(kqueue());
+        let (fd, peer) = socket_pair();
+        let (fd, peer) = (Descriptor(fd), Descriptor(peer));
+        assert_eq!(watch(queue.0, fd.0 as usize, EVFILT_READ, EV_ADD), 0);
+        // As the child sees it: made by a process other than the caller.
+        const PARENT: libc::pid_t = -1;
+        // All of them: another test may have left a queue under this number.
+        for (owner, _) in watchers().lock().unwrap().get_mut(&fd.0).unwrap() {
+            *owner = PARENT;
+        }
+        drop(unwatch(fd.0));
+        send(peer.0, b"1");
+        assert_eq!(collect(queue.0, None).0, 1);
+    }
+
+    /// Another thread's close, cut off by the fork, must not hold up the child.
+    #[test]
+    fn a_forked_child_does_not_wait_for_its_parents_closes() {
+        const NUMBER: c_int = 960;
+        let queue = Descriptor(kqueue());
+        let under_way = Closing(closing(NUMBER));
+        under_way.0.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the child only loads a counter and exits.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let left = closing(NUMBER).load(Ordering::Relaxed);
+            // SAFETY: ends the child without running the parent's exit handlers.
+            unsafe { libc::_exit(left as c_int) };
+        }
+        let mut status = -1;
+        // SAFETY: this test's own child and a writable integer.
+        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+        assert_eq!(status, 0);
+        assert_ne!(closing(NUMBER).load(Ordering::Relaxed), 0);
+        drop((under_way, queue));
+    }
+
+    /// The bad order, forced: a waiter has taken the old file's readiness from
+    /// the host when the number is closed, reused and watched again.
+    #[test]
+    fn readiness_taken_before_a_close_is_not_reported_for_the_reused_number() {
+        const NUMBER: c_int = 910;
+        for flags in [EV_ADD, EV_ADD | EV_CLEAR] {
+            let queue = Descriptor(kqueue());
+            let (old, old_peer) = socket_pair();
+            let (old, old_peer) = (renumber(old, NUMBER), Descriptor(old_peer));
+            let (new, new_peer) = socket_pair();
+            let new_peer = Descriptor(new_peer);
+            assert_eq!(watch(queue.0, NUMBER as usize, EVFILT_READ, flags), 0);
+
+            let number = queue.0;
+            let waiter = std::thread::spawn(move || {
+                let limit = libc::timespec {
+                    tv_sec: 5,
+                    tv_nsec: 0,
+                };
+                let mut got = Kevent::default();
+                // SAFETY: no changes and room for one event.
+                let n = unsafe {
+                    kevent(
+                        number,
+                        std::ptr::null(),
+                        0,
+                        &raw mut got,
+                        1,
+                        &raw const limit,
+                    )
+                };
+                (n, got.data)
+            });
+            let held = queue_of(queue.0).expect("queue registered");
+            // A waiter holds the backend for as long as it is in the host's
+            // wait, and takes it under the queue's lock.
+            let waiting = || {
+                loop {
+                    let state = held.lock().unwrap();
+                    if Arc::strong_count(&state.backend) == 2 {
+                        break state;
+                    }
+                    drop(state);
+                    assert!(!waiter.is_finished(), "reported the old file's readiness");
+                    std::thread::yield_now();
+                }
+            };
+
+            let mut state = waiting();
+            send(old_peer.0, b"old");
+            while Arc::strong_count(&state.backend) == 2 {
+                std::thread::yield_now();
+            }
+            // What `close` does, under the lock the waiter now needs.
+            drop_descriptor(&mut state, NUMBER);
+            // SAFETY: this test's own descriptor, which `old` no longer is.
+            unsafe { libc::close(NUMBER) };
+            std::mem::forget(old);
+            let _new = renumber(new, NUMBER);
+            let add = Kevent {
+                ident: NUMBER as usize,
+                filter: EVFILT_READ,
+                flags,
+                ..Kevent::default()
+            };
+            assert_eq!(apply(&mut state, &add), Ok(()));
+            drop(state);
+
+            drop(waiting());
+            send(new_peer.0, b"fresh");
+            assert_eq!(waiter.join().unwrap(), (1, 5));
+        }
+    }
+
+    #[test]
+    fn a_duplicated_queue_accepts_descriptors_after_its_first_number_closes() {
+        for flags in [EV_ADD, EV_ADD | EV_CLEAR] {
+            let queue = Descriptor(kqueue());
+            // SAFETY: an integer descriptor.
+            let copied = Descriptor(unsafe { crate::net::descriptor::dup(queue.0) });
+            drop(queue);
+            let (fd, peer) = socket_pair();
+            let (fd, peer) = (Descriptor(fd), Descriptor(peer));
+            assert_eq!(watch(copied.0, fd.0 as usize, EVFILT_READ, flags), 0);
+            send(peer.0, b"1");
+            assert_eq!(collect(copied.0, None).0, 1);
+            assert_eq!(watch(copied.0, fd.0 as usize, EVFILT_READ, EV_DELETE), 0);
+            assert_eq!(collect(copied.0, None).0, 0);
+        }
     }
 
     #[test]

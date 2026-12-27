@@ -142,16 +142,15 @@ unsafe extern "C" fn last_object(receiver: Id, sel: Sel) -> Id {
 
 /// `values` ordered by sending each pair `compare`, as `-[a compare:b]`,
 /// stably, as Apple's merge sort is.
-fn sort_by_selector(values: &mut [CFTypeRef], compare: Sel) {
+fn sort_by_selector(values: &mut Vec<CFTypeRef>, compare: Sel) {
     // SAFETY: `NSComparisonResult (id, SEL, id)`, which a comparison selector is.
     let call: unsafe extern "C" fn(Id, Sel, Id) -> isize =
         unsafe { std::mem::transmute(objc::msg::entry()) };
     // SAFETY: the guest's method, sent to two of the array's objects.
-    values.sort_by(|a, b| match unsafe { call(*a as Id, compare, *b as Id) } {
-        ..0 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        _ => std::cmp::Ordering::Greater,
-    });
+    api::merge_sort(
+        values,
+        &|a, b| unsafe { call(a as Id, compare, b as Id) } <= 0,
+    );
 }
 
 unsafe extern "C" fn sorted_array_using_selector(receiver: Id, _sel: Sel, compare: Sel) -> Id {
@@ -546,14 +545,15 @@ unsafe extern "C" fn remove_last_object(receiver: Id, sel: Sel) {
 type Comparator = unsafe extern "C" fn(Id, Id, *mut std::ffi::c_void) -> isize;
 
 /// `values` ordered by `compare`, stably, as Apple's merge sort is.
-fn sort_by_function(values: &mut [CFTypeRef], compare: Comparator, context: *mut std::ffi::c_void) {
+fn sort_by_function(
+    values: &mut Vec<CFTypeRef>,
+    compare: Comparator,
+    context: *mut std::ffi::c_void,
+) {
     // SAFETY: the guest's comparator, given two of the array's objects.
-    values.sort_by(
-        |a, b| match unsafe { compare(*a as Id, *b as Id, context) } {
-            ..0 => std::cmp::Ordering::Less,
-            0 => std::cmp::Ordering::Equal,
-            _ => std::cmp::Ordering::Greater,
-        },
+    api::merge_sort(
+        values,
+        &|a, b| unsafe { compare(a as Id, b as Id, context) } <= 0,
     );
 }
 
@@ -585,7 +585,7 @@ unsafe extern "C" fn sorted_array_using_function(
 ///
 /// # Safety
 /// `block` is null or a block of type `NSComparisonResult (^)(id, id)`.
-unsafe fn sort_by_comparator(values: &mut [CFTypeRef], block: Id) -> bool {
+unsafe fn sort_by_comparator(values: &mut Vec<CFTypeRef>, block: Id) -> bool {
     // SAFETY: null or a block, per the caller.
     let Some(invoke) = (unsafe { objc::block::invoke(block) }) else {
         return false;
@@ -593,11 +593,10 @@ unsafe fn sort_by_comparator(values: &mut [CFTypeRef], block: Id) -> bool {
     // SAFETY: the block is `NSComparisonResult (^)(id, id)`, per the caller.
     let call: unsafe extern "C" fn(Id, Id, Id) -> isize = unsafe { std::mem::transmute(invoke) };
     // SAFETY: the guest's block, given two of the array's objects.
-    values.sort_by(|a, b| match unsafe { call(block, *a as Id, *b as Id) } {
-        ..0 => std::cmp::Ordering::Less,
-        0 => std::cmp::Ordering::Equal,
-        _ => std::cmp::Ordering::Greater,
-    });
+    api::merge_sort(
+        values,
+        &|a, b| unsafe { call(block, a as Id, b as Id) } <= 0,
+    );
     true
 }
 
@@ -1007,19 +1006,7 @@ pub(crate) fn write_bytes_to_file(
     if !atomically {
         return std::fs::write(&path, bytes);
     }
-    // Appended, not `with_extension`, which would *replace* `.dat` and could
-    // collide with a real neighbour.
-    let mut temporary = path.clone().into_os_string();
-    temporary.push(format!(".rosemary-{}", std::process::id()));
-    let temporary = std::path::PathBuf::from(temporary);
-    std::fs::write(&temporary, bytes)?;
-    match std::fs::rename(&temporary, &path) {
-        Ok(()) => Ok(()),
-        Err(why) => {
-            let _ = std::fs::remove_file(&temporary);
-            Err(why)
-        }
-    }
+    crate::filemanager::replace_file(&path, bytes, None, true)
 }
 
 /// `-[NSDictionary valueForKey:]`, which is *not* the `NSObject` one.
@@ -1473,6 +1460,55 @@ unsafe extern "C" fn object_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
     unsafe { api::CFDictionaryGetValue(receiver as CFTypeRef, key as CFTypeRef) as Id }
 }
 
+/// The key a Foundation dictionary keeps for `key`, owned: its copy, so that a
+/// mutable one cannot change under the dictionary. One that cannot be copied,
+/// which Apple raises for, is retained.
+fn copied_key(key: CFTypeRef) -> CFTypeRef {
+    let sel = objc::sel!("copyWithZone:");
+    // SAFETY: null or a live object.
+    let method = unsafe { objc::object::class_of(key as Id) }.and_then(|c| c.method(sel));
+    let Some(method) = method else {
+        return objc::arc::retain(key as Id) as CFTypeRef;
+    };
+    // SAFETY: `-copyWithZone:` is `id (id, SEL, NSZone *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, *const ()) -> Id =
+            std::mem::transmute(method.implementation());
+        f(key as Id, sel, std::ptr::null()) as CFTypeRef
+    }
+}
+
+/// Set a pair as `-setObject:forKey:` does, with a copy of the key.
+fn set_copying_key(d: &mut collections::DictionaryContents, key: CFTypeRef, value: CFTypeRef) {
+    // The keys of a dictionary made with a CoreFoundation caller's own
+    // callbacks need not be objects.
+    let objects = d
+        .keys
+        .retain
+        .zip(corefoundation::callbacks::TYPE_KEY_CALLBACKS.retain)
+        .is_some_and(|(theirs, objects)| std::ptr::fn_addr_eq(theirs, objects));
+    if !objects {
+        return d.set(key, value);
+    }
+    let key = copied_key(key);
+    d.set(key, value);
+    objc::arc::release(key as Id);
+}
+
+/// A dictionary of `pairs` as Foundation's constructors make one, with copies
+/// of the keys.
+fn dictionary_copying_keys(pairs: &[(CFTypeRef, CFTypeRef)], mutable: bool) -> CFTypeRef {
+    let mut contents = collections::DictionaryContents::new(
+        Policy::from_key_callbacks(),
+        Policy::from_type_callbacks(),
+        mutable,
+    );
+    for (key, value) in pairs {
+        set_copying_key(&mut contents, *key, *value);
+    }
+    corefoundation::boxed::make(collections::dictionary_class(), contents)
+}
+
 unsafe extern "C" fn set_object_for_key(receiver: Id, _sel: Sel, object: Id, key: Id) {
     // SAFETY: a dictionary.
     let Some(d) = (unsafe { collections::dictionary(receiver as CFTypeRef) }) else {
@@ -1481,7 +1517,7 @@ unsafe extern "C" fn set_object_for_key(receiver: Id, _sel: Sel, object: Id, key
     if !d.mutable {
         immutable("NSDictionary", "setObject:forKey:");
     }
-    d.set(key as CFTypeRef, object as CFTypeRef);
+    set_copying_key(d, key as CFTypeRef, object as CFTypeRef);
 }
 
 unsafe extern "C" fn remove_object_for_key(receiver: Id, _sel: Sel, key: Id) {
@@ -1588,7 +1624,7 @@ unsafe extern "C" fn add_entries_from_dictionary(receiver: Id, _sel: Sel, other:
         return;
     };
     for (key, value) in entries {
-        d.set(key, value);
+        set_copying_key(d, key, value);
     }
 }
 
@@ -1607,7 +1643,7 @@ unsafe extern "C" fn set_dictionary(receiver: Id, _sel: Sel, other: Id) {
     let (keys, values) = (d.keys, d.values);
     let old = d.take_all();
     for (key, value) in entries {
-        d.set(key, value);
+        set_copying_key(d, key, value);
     }
     for (key, value) in old {
         keys.release(key);
@@ -1641,12 +1677,8 @@ unsafe extern "C" fn remove_objects_for_keys(receiver: Id, _sel: Sel, keys: Id) 
 unsafe extern "C" fn dictionary_with_dictionary(class: Id, _sel: Sel, other: Id) -> Id {
     let entries =
         entries_of(other, "+[NSDictionary dictionaryWithDictionary:]").unwrap_or_default();
-    let dictionary = collections::new_dictionary(
-        &entries,
-        Policy::from_key_callbacks(),
-        Policy::from_type_callbacks(),
-        mutable_receiver(class, c"NSMutableDictionary"),
-    );
+    let dictionary =
+        dictionary_copying_keys(&entries, mutable_receiver(class, c"NSMutableDictionary"));
     // SAFETY: a fresh object.
     unsafe { api::CFAutorelease(dictionary) as Id }
 }
@@ -1691,12 +1723,8 @@ unsafe extern "C" fn dictionary_with_objects_for_keys(
         .copied()
         .zip(o.values.iter().copied())
         .collect();
-    let dictionary = collections::new_dictionary(
-        &pairs,
-        Policy::from_key_callbacks(),
-        Policy::from_type_callbacks(),
-        mutable_receiver(class, c"NSMutableDictionary"),
-    );
+    let dictionary =
+        dictionary_copying_keys(&pairs, mutable_receiver(class, c"NSMutableDictionary"));
     // SAFETY: a fresh object.
     unsafe { api::CFAutorelease(dictionary) as Id }
 }
@@ -2001,10 +2029,8 @@ unsafe extern "C" fn dictionary_with_object_for_key(
     if object.is_null() || key.is_null() {
         return std::ptr::null_mut();
     }
-    let dictionary = collections::new_dictionary(
+    let dictionary = dictionary_copying_keys(
         &[(key as CFTypeRef, object as CFTypeRef)],
-        Policy::from_key_callbacks(),
-        Policy::from_type_callbacks(),
         mutable_receiver(class, c"NSMutableDictionary"),
     );
     // SAFETY: a fresh object.
@@ -2039,10 +2065,8 @@ unsafe extern "C" fn dictionary_with_objects_for_keys_count(
     };
     // SAFETY: a fresh object.
     unsafe {
-        api::CFAutorelease(collections::new_dictionary(
+        api::CFAutorelease(dictionary_copying_keys(
             &pairs,
-            Policy::from_key_callbacks(),
-            Policy::from_type_callbacks(),
             mutable_receiver(class, c"NSMutableDictionary"),
         )) as Id
     }
@@ -3310,6 +3334,29 @@ pub(crate) fn install() {
     });
 }
 
+/// The next number of a linear congruential generator, whose high bits are the
+/// random ones.
+#[cfg(test)]
+fn next_random(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state
+}
+
+/// Numbers, NaN among them, which `slice::sort_by` with `compare:` panics over.
+#[cfg(test)]
+pub(crate) fn tests_unordered_numbers() -> Vec<CFTypeRef> {
+    let mut seed = 1;
+    (0..50)
+        .map(|_| match (next_random(&mut seed) >> 33) % 5 {
+            0 | 3 => f64::NAN,
+            n => n as f64,
+        })
+        .map(|n| collections::new_number(collections::Number::Float(n)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3388,6 +3435,120 @@ mod tests {
         for string in strings {
             objc::arc::release(string as Id);
         }
+    }
+
+    unsafe extern "C" fn random_order(_: Id, _: Id, state: *mut std::ffi::c_void) -> isize {
+        // SAFETY: the test's generator state.
+        let random = next_random(unsafe { &mut *state.cast::<u64>() });
+        (random >> 62) as isize - 1
+    }
+
+    unsafe extern "C" fn numeric_order(_block: Id, a: Id, b: Id) -> isize {
+        // SAFETY: the array holds only numbers.
+        unsafe { number_compare(a, std::ptr::null(), b) }
+    }
+
+    unsafe extern "C" fn less_or_equal_is_less(_block: Id, a: Id, b: Id) -> isize {
+        // SAFETY: the array holds only numbers.
+        match unsafe { integer_value(a, std::ptr::null()) <= integer_value(b, std::ptr::null()) } {
+            true => -1,
+            false => 1,
+        }
+    }
+
+    unsafe extern "C" fn all_the_same(_: Id, _: Id, _: *mut std::ffi::c_void) -> isize {
+        0
+    }
+
+    /// A comparator that is no order at all gives some order, and one that
+    /// calls everything equal gives the order there was.
+    #[test]
+    fn sorting_many_items_survives_any_comparator() {
+        crate::bootstrap();
+        let numbers = tests_unordered_numbers();
+        let same_items = |values: &[CFTypeRef]| {
+            let mut sorted = [values.to_vec(), numbers.clone()];
+            sorted.iter_mut().for_each(|v| v.sort_unstable());
+            sorted[0] == sorted[1]
+        };
+
+        let mut seed = 1u64;
+        let mut values = numbers.clone();
+        sort_by_function(&mut values, random_order, (&raw mut seed).cast());
+        assert!(same_items(&values));
+
+        for compare in [
+            less_or_equal_is_less as *const std::ffi::c_void,
+            numeric_order as _,
+        ] {
+            let block = crate::block::fake::block(compare);
+            values.clone_from(&numbers);
+            // SAFETY: an `NSComparator`.
+            assert!(unsafe { sort_by_comparator(&mut values, block.id()) });
+            assert!(same_items(&values));
+        }
+
+        values.clone_from(&numbers);
+        sort_by_selector(&mut values, objc::sel::get("compare:"));
+        assert!(same_items(&values));
+
+        values.clone_from(&numbers);
+        sort_by_function(&mut values, all_the_same, std::ptr::null_mut());
+        assert_eq!(values, numbers);
+        for number in numbers {
+            objc::arc::release(number as Id);
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("rosemary-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn two_atomic_writers_of_one_path_both_succeed_with_whole_files() {
+        let root = scratch("atomic-writers");
+        let path = root.join("save");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for byte in *b"ab" {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let contents = vec![byte; 1 << 18];
+                    for _ in 0..20 {
+                        start.wait();
+                        write_bytes_to_file(path.to_str().unwrap(), &contents, true).unwrap();
+                        let read = std::fs::read(path).unwrap();
+                        assert_eq!(read.len(), contents.len());
+                        assert!(read.iter().all(|b| *b == read[0]), "a torn file");
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_atomic_write_keeps_the_mode_and_a_failed_one_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("atomic-mode");
+        let path = root.join("secret");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        write_bytes_to_file(path.to_str().unwrap(), b"new", true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // A directory cannot be renamed over.
+        std::fs::create_dir(root.join("directory")).unwrap();
+        let directory = root.join("directory");
+        assert!(write_bytes_to_file(directory.to_str().unwrap(), b"new", true).is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The buffer is on the stack, so freeing it would abort the test.

@@ -1,4 +1,5 @@
 use std::ffi::c_int;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
 
 /// A port's address: the socket name is derived from it and nothing
@@ -441,13 +442,16 @@ impl Deadline {
         Deadline((timeout_ms >= 0).then(|| std::time::Instant::now() + duration))
     }
 
-    /// What is left, in the form `poll` takes.
+    /// What is left, in the form `poll` takes. Rounded up, so that zero means
+    /// the end has come.
     pub fn remaining_ms(&self) -> i32 {
+        const NANOS_PER_MS: u128 = 1_000_000;
         match self.0 {
             None => -1,
             Some(at) => at
                 .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
+                .as_nanos()
+                .div_ceil(NANOS_PER_MS)
                 .min(i32::MAX as u128) as i32,
         }
     }
@@ -476,8 +480,7 @@ fn listen_for_senders(address: Address) -> c_int {
 ///
 /// `None` when the port is gone or does not track senders, which is also when
 /// there is nothing for the claim to keep alive.
-pub fn claim(address: Address) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
+pub fn claim(address: Address) -> Option<OwnedFd> {
     let (addr, len) = senders_sockaddr(address).ok()?;
     let fd = stream_socket().ok()?;
     // SAFETY: a socket opened above. Non-blocking, so that a full backlog is a
@@ -489,7 +492,7 @@ pub fn claim(address: Address) -> Option<std::os::fd::OwnedFd> {
         return None;
     }
     // SAFETY: an open descriptor this call owns.
-    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// A non-blocking, close-on-exec stream socket.
@@ -643,12 +646,42 @@ fn stated_pid() -> [u8; STATED_PID] {
     unsafe { libc::getpid() }.to_ne_bytes()
 }
 
-/// Send `bytes` to `destination`, moving `fds` with it.
+/// Let a blocking send on `fd` wait at most `timeout_ms`, which is not zero:
+/// to the host that is no limit.
+fn limit_send(fd: c_int, timeout_ms: i32) -> std::io::Result<()> {
+    let limit = libc::timeval {
+        tv_sec: (timeout_ms / 1000) as _,
+        tv_usec: (timeout_ms % 1000 * 1000) as _,
+    };
+    // SAFETY: a `struct timeval` option read from a live local of that size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const limit).cast(),
+            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    match rc {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Send `bytes` to `destination`, moving `fds` with it, waiting up to
+/// `timeout_ms` for room in its queue: `-1` waits forever, and a queue still
+/// full at the end is `EAGAIN` (`ENOBUFS` on the BSDs).
 ///
 /// The descriptors are *not* closed here: a caller that moved a right closes its
 /// own copy once the send has succeeded, and one that failed still holds the
 /// right it was asked to move.
-pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Result<()> {
+pub fn send(
+    destination: Address,
+    bytes: &[u8],
+    fds: &[c_int],
+    timeout_ms: i32,
+) -> std::io::Result<()> {
     /// One sending socket for the whole process.
     ///
     /// Unbound: a reply travels to a port named inside the message, never back
@@ -703,16 +736,43 @@ pub fn send(destination: Address, bytes: &[u8], fds: &[c_int]) -> std::io::Resul
         }
     }
 
+    let deadline = Deadline::after(timeout_ms);
+    // The shared socket is charged for every message still queued anywhere, so
+    // it can be full for a port that is not. Only a socket of this send's own
+    // says whether, and waits until, `destination` has room.
+    let mut own: Option<OwnedFd> = None;
     loop {
+        let left = deadline.remaining_ms();
+        let (through, flags) = match &own {
+            Some(own) if left != 0 => {
+                if left > 0 {
+                    limit_send(own.as_raw_fd(), left)?;
+                }
+                (own.as_raw_fd(), 0)
+            }
+            Some(own) => (own.as_raw_fd(), libc::MSG_DONTWAIT),
+            None => (sender, libc::MSG_DONTWAIT),
+        };
         // SAFETY: `msg` describes `bytes` and the control block above, both
         // still live.
-        let sent = unsafe { libc::sendmsg(sender, &msg, 0) };
+        let sent = unsafe { libc::sendmsg(through, &msg, flags) };
         if sent >= 0 {
             return Ok(());
         }
         let error = std::io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) if own.is_none() => {
+                // SAFETY: a descriptor just opened, which nothing else holds.
+                own = Some(unsafe { OwnedFd::from_raw_fd(socket()?) });
+            }
+            // The wait ran out; ask once more, without one.
+            Some(libc::EAGAIN) if left > 0 => continue,
+            // The BSDs refuse a full queue at once instead of waiting.
+            #[cfg(not(target_os = "linux"))]
+            Some(libc::ENOBUFS) if left > 0 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             // Not this datagram's: XNU connects the shared socket to each
             // destination for the length of a send, and one closing meanwhile
             // leaves its reset pending for whichever send comes next.
@@ -870,7 +930,7 @@ mod tests {
     #[test]
     fn a_message_sent_to_a_bound_port_arrives_whole() {
         let port = Receiver::bind().expect("bind");
-        send(port.address(), b"hello", &[]).expect("send");
+        send(port.address(), b"hello", &[], -1).expect("send");
         let message = port.receive(1000).expect("receive").expect("a message");
         assert_eq!(message.bytes, b"hello");
         assert!(message.fds.is_empty());
@@ -881,7 +941,7 @@ mod tests {
     /// the other end is gone.
     #[test]
     fn a_send_to_an_address_nobody_holds_fails() {
-        let error = send(fresh_address(), b"x", &[]).expect_err("no such port");
+        let error = send(fresh_address(), b"x", &[], -1).expect_err("no such port");
         assert!(matches!(
             error.raw_os_error(),
             Some(libc::ECONNREFUSED | libc::ENOENT)
@@ -903,7 +963,7 @@ mod tests {
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         match worker {
                             0 => drop(Receiver::bind_at(churn)),
-                            _ => drop(send(churn, b"x", &[])),
+                            _ => drop(send(churn, b"x", &[], -1)),
                         }
                     }
                 })
@@ -911,7 +971,7 @@ mod tests {
             .collect();
         let mut failures = Vec::new();
         for _ in 0..SENDS {
-            if let Err(error) = send(live.address(), b"x", &[]) {
+            if let Err(error) = send(live.address(), b"x", &[], -1) {
                 failures.push(error.raw_os_error());
             }
             // Keep the live port's queue from filling.
@@ -943,7 +1003,7 @@ mod tests {
 
         let mut moved = Some(moved.into_parts());
         let fd = moved.as_ref().unwrap().fd;
-        send(mailbox.address(), b"carrying a right", &[fd]).expect("send");
+        send(mailbox.address(), b"carrying a right", &[fd], -1).expect("send");
         // The kernel holds the in-flight reference, except where `handoff` has to.
         if !crate::mach::handoff::NEEDED {
             moved.take().unwrap().close();
@@ -958,7 +1018,7 @@ mod tests {
         let adopted = unsafe { Receiver::adopt(carried, -1, Vec::new(), true, address) };
         assert_eq!(adopted.address(), address);
 
-        send(address, b"to the new holder", &[]).expect("send to the moved right");
+        send(address, b"to the new holder", &[], -1).expect("send to the moved right");
         let arrived = adopted.receive(1000).expect("receive").expect("a message");
         assert_eq!(arrived.bytes, b"to the new holder");
     }
@@ -966,7 +1026,7 @@ mod tests {
     #[test]
     fn a_message_too_large_for_the_caller_is_kept_for_the_next_receive() {
         let port = Receiver::bind().expect("bind");
-        send(port.address(), b"first", &[]).expect("send");
+        send(port.address(), b"first", &[], -1).expect("send");
         let held = port.receive(1000).expect("receive").expect("a message");
         port.hold(held);
         assert!(port.ready());
@@ -1016,9 +1076,18 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn open_descriptor() -> c_int {
-        // SAFETY: a plain socket call with constant arguments.
-        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) }
+    /// A descriptor under `number`, each test's own and far above the ones
+    /// other tests are handed, so none reuses it once it is closed.
+    fn open_descriptor(number: c_int) -> c_int {
+        let opened = socket().expect("a socket");
+        // SAFETY: the descriptor just opened and integer arguments.
+        let moved = unsafe {
+            let moved = libc::fcntl(opened, libc::F_DUPFD_CLOEXEC, number);
+            libc::close(opened);
+            moved
+        };
+        assert_eq!(moved, number, "the number is free");
+        moved
     }
 
     #[cfg(target_os = "linux")]
@@ -1030,7 +1099,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_datagram_from_another_user_is_dropped_with_its_rights() {
-        let fd = open_descriptor();
+        let fd = open_descriptor(930);
         // SAFETY: `getuid` cannot fail.
         let other = unsafe { libc::getuid() }.wrapping_add(1);
         assert!(admit_crafted(Some(other), &[fd]).is_none());
@@ -1040,7 +1109,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_datagram_without_credentials_is_dropped() {
-        let fd = open_descriptor();
+        let fd = open_descriptor(940);
         assert!(admit_crafted(None, &[fd]).is_none());
         assert!(!is_open(fd));
     }
@@ -1048,7 +1117,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_datagram_from_this_user_keeps_its_rights() {
-        let fd = open_descriptor();
+        let fd = open_descriptor(950);
         // SAFETY: `getuid` cannot fail.
         let admitted = admit_crafted(Some(unsafe { libc::getuid() }), &[fd]);
         // SAFETY: `getpid` cannot fail.

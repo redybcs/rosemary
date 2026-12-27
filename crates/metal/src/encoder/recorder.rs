@@ -255,8 +255,15 @@ impl Recorder {
                 .expect("a thread for Metal recording");
             close_at_exit();
         });
+        // A commit which carries managed buffers holds a lock the recorder
+        // may want: an object it releases can run a guest `dealloc`.
+        let may_wait = !IS_RECORDER.get()
+            && chunk
+                .commit
+                .as_ref()
+                .is_none_or(|packet| packet.carried.is_empty());
         let mut state = self.lock();
-        while state.chunks.len() >= BACKLOG && !IS_RECORDER.get() {
+        while state.chunks.len() >= BACKLOG && may_wait {
             stats::count(Counter::RecorderBacklogWaits);
             state.waiting += 1;
             state = self.settled.wait(state).expect("Metal recorder");
@@ -565,6 +572,13 @@ pub(crate) fn settle_for_test(command: Id) {
         handle.hand_over(command);
         handle.gpu.recorder.wait(handle.ticket);
     }
+}
+
+/// Run `call` as one of `encoder`'s calls is recorded.
+#[cfg(test)]
+pub(crate) fn record_for_test(encoder: Id, call: impl FnOnce() + 'static) {
+    // SAFETY: an encoder a test made on this thread.
+    unsafe { EncoderHandle::of(encoder) }.call(move |_| call());
 }
 
 /// What a guest last bound at each of a stage's slots.

@@ -53,6 +53,19 @@ pub struct Element {
     /// from the timestamp - and a game streaming music does - is handed
     /// nonsense if the count jumps by the number of *other* voices each buffer.
     pub rendered: u64,
+    pub resampler: Resampler,
+}
+
+/// Where a voice at another rate than its mixer's has got to, which is what
+/// makes resampling it continuous from one slice to the next.
+#[derive(Clone, Copy)]
+pub struct Resampler {
+    /// The two input frames the next output frame falls between.
+    pub before: [f32; 2],
+    pub after: [f32; 2],
+    /// How far past `before` it falls, in input frames; from one up, input has
+    /// to be pulled first.
+    pub phase: f64,
 }
 
 impl Default for Element {
@@ -67,12 +80,17 @@ impl Default for Element {
             gain: 0.0,
             enabled: true,
             rendered: 0,
+            resampler: Resampler {
+                before: [0.0; 2],
+                after: [0.0; 2],
+                phase: 1.0,
+            },
         }
     }
 }
 
 // SAFETY: `callback` is a host-callable pointer this runtime was handed, and is
-// only ever called from the audio thread with the unit's lock held.
+// called from whichever thread renders.
 unsafe impl Send for Element {}
 
 impl Element {

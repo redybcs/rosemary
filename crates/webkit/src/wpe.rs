@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
 pub type Ptr = *mut c_void;
@@ -41,6 +41,21 @@ pub const USER_CONTENT_INJECT_ALL_FRAMES: c_int = 0;
 pub const USER_CONTENT_INJECT_TOP_FRAME: c_int = 1;
 pub const USER_SCRIPT_INJECT_AT_DOCUMENT_START: c_int = 0;
 pub const USER_SCRIPT_INJECT_AT_DOCUMENT_END: c_int = 1;
+
+/// `WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE`.
+pub const COOKIE_PERSISTENT_STORAGE_SQLITE: c_int = 1;
+
+/// `WebKitWebsiteDataTypes`.
+pub const WEBSITE_DATA_MEMORY_CACHE: c_uint = 1 << 0;
+pub const WEBSITE_DATA_DISK_CACHE: c_uint = 1 << 1;
+pub const WEBSITE_DATA_OFFLINE_APPLICATION_CACHE: c_uint = 1 << 2;
+pub const WEBSITE_DATA_SESSION_STORAGE: c_uint = 1 << 3;
+pub const WEBSITE_DATA_LOCAL_STORAGE: c_uint = 1 << 4;
+pub const WEBSITE_DATA_INDEXEDDB_DATABASES: c_uint = 1 << 5;
+pub const WEBSITE_DATA_COOKIES: c_uint = 1 << 6;
+pub const WEBSITE_DATA_DEVICE_ID_HASH_SALT: c_uint = 1 << 7;
+pub const WEBSITE_DATA_SERVICE_WORKER_REGISTRATIONS: c_uint = 1 << 10;
+pub const WEBSITE_DATA_DOM_CACHE: c_uint = 1 << 11;
 
 /// `WEBKIT_NETWORK_ERROR_CANCELLED`.
 pub const NETWORK_ERROR_CANCELLED: c_int = 302;
@@ -105,9 +120,19 @@ api! {
     webkit_web_view_get_type: fn() -> usize;
     webkit_web_view_get_wpe_view: fn(Ptr) -> Ptr;
     webkit_network_session_new: fn(*const c_char, *const c_char) -> Ptr;
+    webkit_network_session_new_ephemeral: fn() -> Ptr;
     webkit_web_context_get_default: fn() -> Ptr;
     webkit_web_context_add_path_to_sandbox: fn(Ptr, *const c_char, c_int);
     webkit_network_session_get_cookie_manager: fn(Ptr) -> Ptr;
+    webkit_network_session_get_website_data_manager: fn(Ptr) -> Ptr;
+    webkit_website_data_manager_fetch: fn(Ptr, c_uint, Ptr, Option<AsyncReady>, Ptr);
+    webkit_website_data_manager_fetch_finish: fn(Ptr, Ptr, *mut *mut GError) -> *mut GList;
+    webkit_website_data_manager_remove: fn(Ptr, c_uint, *mut GList, Ptr, Option<AsyncReady>, Ptr);
+    webkit_website_data_manager_clear: fn(Ptr, c_uint, i64, Ptr, Option<AsyncReady>, Ptr);
+    webkit_website_data_get_name: fn(Ptr) -> *const c_char;
+    webkit_website_data_get_types: fn(Ptr) -> c_uint;
+    webkit_website_data_unref: fn(Ptr);
+    webkit_cookie_manager_set_persistent_storage: fn(Ptr, *const c_char, c_int);
     webkit_user_content_manager_new: fn() -> Ptr;
     webkit_user_content_manager_add_script: fn(Ptr, Ptr);
     webkit_user_content_manager_remove_all_scripts: fn(Ptr);
@@ -172,6 +197,8 @@ api! {
     soup_cookie_get_secure: fn(Ptr) -> c_int;
     soup_cookie_get_expires: fn(Ptr) -> Ptr;
     soup_cookie_set_secure: fn(Ptr, c_int);
+    soup_cookie_get_http_only: fn(Ptr) -> c_int;
+    soup_cookie_set_http_only: fn(Ptr, c_int);
     soup_cookie_set_expires: fn(Ptr, Ptr);
 
     jsc_value_is_undefined: fn(Ptr) -> c_int;
@@ -179,6 +206,9 @@ api! {
     jsc_value_is_string: fn(Ptr) -> c_int;
     jsc_value_is_number: fn(Ptr) -> c_int;
     jsc_value_is_boolean: fn(Ptr) -> c_int;
+    jsc_value_is_object: fn(Ptr) -> c_int;
+    jsc_value_object_has_property: fn(Ptr, *const c_char) -> c_int;
+    jsc_value_object_get_property: fn(Ptr, *const c_char) -> Ptr;
     jsc_value_to_string: fn(Ptr) -> *mut c_char;
     jsc_value_to_double: fn(Ptr) -> f64;
     jsc_value_to_boolean: fn(Ptr) -> c_int;

@@ -2,7 +2,7 @@
 pub unsafe extern "C" fn close(fd: i32) -> i32 {
     // Before the host close frees the number: another thread can be handed it
     // at once, and must neither lose its new state here nor find this one's.
-    crate::kqueue::forget(fd);
+    let _closing = crate::kqueue::forget(fd);
     super::sockopt::forget(fd);
     crate::attrlist::forget(fd);
     // SAFETY: an integer descriptor; the call touches no caller memory.
@@ -22,6 +22,11 @@ pub(crate) unsafe extern "C" fn dup(fd: i32) -> i32 {
 
 /// `int dup2(int from, int to)`
 pub(crate) unsafe extern "C" fn dup2(from: i32, to: i32) -> i32 {
+    // Before the host closes `to`, as in `close`, but only for a call that
+    // will replace it: a bad `from` leaves `to` open and watched.
+    // SAFETY: an integer descriptor; the call touches no caller memory.
+    let replaces = from != to && unsafe { libc::fcntl(from, libc::F_GETFD) } >= 0;
+    let _closing = replaces.then(|| crate::kqueue::unwatch(to));
     // SAFETY: two integer descriptors; the call touches no caller memory.
     let copied = unsafe { libc::dup2(from, to) };
     if copied >= 0 && from != to {

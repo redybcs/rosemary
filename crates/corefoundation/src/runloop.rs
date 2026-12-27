@@ -95,6 +95,13 @@ impl Source {
     }
 }
 
+/// Only a source no guest was given, as for [`Timer`].
+impl Drop for Source {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
 pub struct Timer {
     next: Mutex<Instant>,
     interval: Option<Duration>,
@@ -175,9 +182,9 @@ impl Timer {
 
     /// Fire if due, and schedule the next one.
     ///
-    /// A repeating timer whose interval has passed several times over is fired
-    /// *once* and rescheduled from now, which is what Apple's does: catching up
-    /// on a backlog of frames is never what a caller wanted.
+    /// The next one follows the schedule rather than the actual firing, so a timer
+    /// that fires late does not drift. One whose interval has passed several times
+    /// over is fired *once* and the rest are skipped, as Apple's are.
     fn fire(self: &Arc<Timer>, now: Instant) -> bool {
         {
             let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,7 +192,10 @@ impl Timer {
                 return false;
             }
             match self.interval {
-                Some(interval) => *next = now + interval,
+                Some(interval) => {
+                    let late = (now - *next).as_nanos() % interval.as_nanos().max(1);
+                    *next = now + interval - Duration::from_nanos(late as u64);
+                }
                 None => {
                     self.valid.store(false, Ordering::Release);
                 }
@@ -199,6 +209,13 @@ impl Timer {
         // creator supplied, and `info` is the pointer it asked for.
         unsafe { callback(handle, self.info as *mut c_void) };
         true
+    }
+}
+
+/// Only a timer no guest was given: those are leaked, see `api::leak`.
+impl Drop for Timer {
+    fn drop(&mut self) {
+        forget(self);
     }
 }
 
@@ -527,6 +544,17 @@ impl RunLoop {
         }
     }
 
+    /// Take `timer` out of every mode, the common ones included.
+    pub fn forget_timer(&self, timer: &Arc<Timer>) {
+        self.note_common(COMMON_MODES, |common| {
+            Arc::make_mut(&mut common.timers).retain(|t| !Arc::ptr_eq(t, timer));
+        });
+        let mut modes = self.change();
+        for entry in modes.values_mut() {
+            Arc::make_mut(&mut entry.timers).retain(|t| !Arc::ptr_eq(t, timer));
+        }
+    }
+
     pub fn add_observer(&self, observer: &Arc<Observer>, mode: &str) {
         self.note_common(mode, |common| {
             if !common.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
@@ -646,6 +674,11 @@ impl RunLoop {
         })
     }
 
+    /// Whether a run in `mode` on the calling thread has nothing to wait for.
+    pub fn is_finished(&self, mode: &str) -> bool {
+        self.is_empty(mode) && !self.has_observer(mode) && !self.services_main_queue(mode)
+    }
+
     /// What `mode` holds, observers in the order they run.
     fn contents(&self, mode: &str) -> Mode {
         let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
@@ -704,7 +737,7 @@ impl RunLoop {
                 held.observe(activity::EXIT);
                 return result::STOPPED;
             }
-            if !services_main_queue && self.is_empty(mode) && !self.has_observer(mode) {
+            if self.is_finished(mode) {
                 held.observe(activity::EXIT);
                 return result::FINISHED;
             }
@@ -740,6 +773,11 @@ impl RunLoop {
             {
                 held.observe(activity::EXIT);
                 return result::TIMED_OUT;
+            }
+
+            // A one-shot that just fired may have been all there was to wake for.
+            if self.is_finished(mode) {
+                continue;
             }
 
             // Sleep until the next timer, the deadline, or a wake-up - whichever
@@ -888,6 +926,16 @@ pub fn note<T: 'static>(handle: *const T) {
     // otherwise Darwin mistakes them for host CF objects and forwards them to
     // Apple's CoreFoundation.
     crate::base::note_opaque(handle.cast());
+}
+
+/// Forget a handle being freed, whose address may next be an object's: `CFRetain`
+/// does nothing for a noted one.
+fn forget<T>(handle: *const T) {
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(handle as usize));
+    crate::base::forget_opaque(handle.cast());
 }
 
 /// Whether `handle` is a `T` this module handed out.
@@ -1264,6 +1312,33 @@ mod tests {
         assert_eq!(calls(), fired, "it fired after invalidation");
     }
 
+    #[test]
+    fn a_late_repeating_timer_keeps_to_its_schedule() {
+        let (calls, _, callback) = counter!();
+        let interval = Duration::from_secs(10);
+        let timer = new_timer(interval, Some(interval), Some(callback), 0);
+        let first = timer.due().unwrap();
+        assert!(timer.fire(first + Duration::from_secs(3)));
+        assert_eq!(timer.due(), Some(first + interval));
+        // Late by several intervals: one firing, and the schedule still holds.
+        assert!(timer.fire(first + Duration::from_secs(47)));
+        assert_eq!(timer.due(), Some(first + interval * 5));
+        assert!(!timer.fire(first + Duration::from_secs(47)));
+        assert_eq!(calls(), 2);
+    }
+
+    #[test]
+    fn a_freed_timer_is_no_longer_a_handle() {
+        let timer = new_timer(Duration::from_secs(60), None, None, 0);
+        let handle = Arc::as_ptr(&timer);
+        assert!(is_noted::<Timer>(handle as usize) && crate::base::is_opaque(handle.cast()));
+        // Keeps the address from being used again by a test beside this one.
+        let _address = Arc::downgrade(&timer);
+        drop(timer);
+        assert!(!is_noted::<Timer>(handle as usize));
+        assert!(!crate::base::is_opaque(handle.cast()));
+    }
+
     /// A one-shot timer fires once and invalidates itself.
     #[test]
     fn a_one_shot_timer_fires_once() {
@@ -1274,6 +1349,16 @@ mod tests {
         loop_.run_in_mode(DEFAULT_MODE, 0.05, false);
         assert_eq!(calls(), 1);
         assert!(!timer.is_valid());
+    }
+
+    #[test]
+    fn a_run_ends_once_its_only_timer_has_fired() {
+        let (calls, _, callback) = counter!();
+        let loop_ = Arc::new(RunLoop::new());
+        let timer = new_timer(Duration::from_millis(1), None, Some(callback), 0);
+        loop_.add_timer(&timer, DEFAULT_MODE);
+        assert_eq!(loop_.run_in_mode(DEFAULT_MODE, 5.0, true), result::FINISHED);
+        assert_eq!(calls(), 1);
     }
 
     /// Signalled from another thread while the loop is idle: the wake-up is what

@@ -14270,6 +14270,318 @@ fn presented_handlers_run_without_another_next_drawable() {
     }
 }
 
+/// A program held to 60 frames a second is drawn again at the display's rate,
+/// its mouse moving or not, and still gets its own 60.
+#[test]
+fn a_held_programs_frames_are_drawn_again_at_the_displays_rate() {
+    draw_again(Shape::Plain);
+}
+
+/// So is one that antialiases its scene with samples, resolved into the very
+/// drawable the rest is drawn over.
+#[test]
+fn a_held_programs_multisampled_frames_are_drawn_again() {
+    draw_again(Shape::Multisampled);
+}
+
+/// So is one that counts samples as it draws its scene, copies that and works
+/// something out before it goes on with it.
+#[test]
+fn a_held_programs_interrupted_frames_are_drawn_again() {
+    draw_again(Shape::Interrupted);
+}
+
+/// One that waits for each of its frames is not made to wait for their redraws.
+#[test]
+fn a_held_program_that_waits_for_its_frames_is_not_slowed() {
+    draw_again(Shape::Waited);
+}
+
+/// Nor is one that waits for work it began after the frame.
+#[test]
+fn a_held_program_that_waits_for_work_beside_its_frames_is_not_slowed() {
+    draw_again(Shape::WaitedBeside);
+}
+
+/// Work that nothing waits for is kept back though the program waits for the
+/// frame, whose redraws it would end.
+#[test]
+fn a_held_program_that_waits_for_its_frames_elsewhere_has_them_drawn_again() {
+    draw_again(Shape::WaitedElsewhere);
+}
+
+/// Nor does it go without them, if the device reads copies of its memory.
+#[test]
+fn a_held_program_that_waits_for_its_copied_frames_has_them_drawn_again() {
+    draw_again(Shape::Copied);
+}
+
+/// One whose user clicks begins a frame for each click, and keeps the display's
+/// rate, though it asks for each frame to be shown for a while.
+#[test]
+fn a_held_program_begins_a_frame_for_each_click() {
+    draw_again(Shape::Clicked);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Clicked,
+    Waited,
+    WaitedBeside,
+    WaitedElsewhere,
+    Copied,
+    Plain,
+    Multisampled,
+    Interrupted,
+}
+
+fn draw_again(shape: Shape) {
+    use objc::object::Id;
+    let multisampled = shape == Shape::Multisampled;
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none()
+        || !sdl3::isolated::run_here_with_env(&[("ROSEMARY_TICK_FPS", "60")])
+    {
+        return;
+    }
+    macro_rules! send {
+        ($receiver:expr, $selector:literal $(, $argument:expr => $kind:ty)* ; $result:ty) => {{
+            // SAFETY: each call below names the method's own signature.
+            unsafe {
+                let call: unsafe extern "C" fn(Id, objc::sel::Sel $(, $kind)*) -> $result =
+                    std::mem::transmute(objc::msg::entry());
+                call($receiver, objc::sel::get($selector) $(, $argument)*)
+            }
+        }};
+    }
+    let class = |name| objc::class::ptr(objc::class::lookup(name).expect("a class")) as Id;
+    const SIZE: (u64, u64) = (320, 240);
+    const LOAD_CLEAR: u64 = 2;
+    const STORE: u64 = 1;
+    const CAMERA_FLOATS: usize = 256;
+    crate::bootstrap();
+    // SAFETY: the entry point a guest uses.
+    let device = unsafe { crate::MTLCreateSystemDefaultDevice() };
+    let Some((window, layer)) = guest_metal_layer() else {
+        return;
+    };
+    let mut waits = Vec::new();
+    let size = foundation::geometry::NSSize {
+        width: SIZE.0 as f64,
+        height: SIZE.1 as f64,
+    };
+    send!(layer, "setDrawableSize:", size => foundation::geometry::NSSize; ());
+    let queue = send!(device, "newCommandQueue"; Id);
+    let texture = |format: u64| {
+        let descriptor = send!(class(c"MTLTextureDescriptor"),
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            format => u64, SIZE.0 => u64, SIZE.1 => u64, 0 => u8; Id);
+        send!(descriptor, "setUsage:", 4 => u64; ()); // MTLTextureUsageRenderTarget
+        send!(descriptor, "setStorageMode:", 2 => u64; ()); // MTLStorageModePrivate
+        if multisampled {
+            send!(descriptor, "setTextureType:", 4 => u64; ()); // MTLTextureType2DMultisample
+            send!(descriptor, "setSampleCount:", 4 => u64; ());
+        }
+        send!(device, "newTextureWithDescriptor:", descriptor => Id; Id)
+    };
+    // MTLPixelFormatBGRA8Unorm and MTLPixelFormatDepth32Float
+    let (scene_color, scene_depth) = (texture(80), texture(252));
+    let behind = texture(80);
+    let floats = |bytes: u64, options: u64| {
+        send!(device, "newBufferWithLength:options:", bytes => u64, options => u64; Id)
+    };
+    // As Roblox does: constants in two buffers by turns, and a buffer to count
+    // samples into on every pass, whether or not it counts any. One is
+    // MTLResourceStorageModeManaged, which the device may read a copy of.
+    let shared = if shape == Shape::Copied { 1 << 4 } else { 0 };
+    let rings = [floats(1024, shared), floats(1024, 1 << 4)];
+    let counts = floats(256, 0);
+    let contents = |buffer: Id| send!(buffer, "contents"; *mut f32);
+    // SAFETY: a flag; the program takes the pointer for mouse look.
+    unsafe { appkit::screen::CGAssociateMouseAndMouseCursorPosition(0) };
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let mouse = std::thread::spawn(move || {
+        let start = Instant::now();
+        // Still from here on, which is when frames are counted.
+        while start.elapsed() < Duration::from_millis(2500) && !DONE.load(Ordering::Relaxed) {
+            crate::latewarp::move_mouse_for_test(1.0, 0.0);
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        // Each comes halfway through a frame, after the one the last began.
+        while shape == Shape::Clicked && !DONE.load(Ordering::Relaxed) {
+            crate::redraw::pressed();
+            std::thread::sleep(Duration::from_millis(75));
+        }
+    });
+
+    let mut frames = 0i32;
+    let mut measured = None;
+    let mut written = [None::<[f32; 48]>; 2];
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        let pool = objc::arc::pool_push();
+        appkit::event::pump(std::ptr::null_mut());
+        if let Some(entry) = SWAPCHAINS
+            .lock()
+            .expect("window swapchains")
+            .as_ref()
+            .and_then(|all| all.get(&(window as usize)))
+        {
+            ensure_layer_compositor_worker(window as usize, entry);
+        }
+        // Once the mouse has been learned.
+        if measured.is_none() && start.elapsed() > Duration::from_secs(3) {
+            measured = Some((Instant::now(), frames, crate::latewarp::redraws_for_test()));
+        }
+        let drawable = send!(layer, "nextDrawable"; Id);
+        if !drawable.is_null() {
+            let turn = frames as usize % 2;
+            frames += 1;
+            let yaw = crate::latewarp::delivered_odometer()[0] as f32 * 2e-5;
+            let (s, c) = yaw.sin_cos();
+            let mut camera = [0f32; 48];
+            (camera[0], camera[2], camera[5]) = (c, -s, 1.0);
+            (camera[11], camera[12], camera[14]) = (0.1, s, c);
+            (camera[32], camera[34], camera[37]) = (c, -s, 1.0);
+            (camera[40], camera[42], camera[47]) = (-s, -c, 1.0);
+            let command = send!(queue, "commandBuffer"; Id);
+            let constants = contents(rings[turn]);
+            // SAFETY: a mapped buffer of `CAMERA_FLOATS`.
+            let memory = unsafe { std::slice::from_raw_parts_mut(constants, CAMERA_FLOATS) };
+            if let Some(before) = written[turn] {
+                assert_eq!(&memory[..48], before, "a camera was not put back");
+            }
+            memory[..48].copy_from_slice(&camera);
+            written[turn] = Some(camera);
+            let all = foundation::geometry::NSRange {
+                location: 0,
+                length: 1024,
+            };
+            send!(rings[turn], "didModifyRange:", all => foundation::geometry::NSRange; ());
+            let shown = send!(drawable, "texture"; Id);
+            let into = |color: Id, depth: Id, going_on: bool| {
+                let pass = send!(class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+                send!(pass, "setVisibilityResultBuffer:", counts => Id; ());
+                let colors = send!(pass, "colorAttachments"; Id);
+                let attachment = send!(colors, "objectAtIndexedSubscript:", 0 => u64; Id);
+                for (attachment, texture) in [
+                    (attachment, color),
+                    (send!(pass, "depthAttachment"; Id), depth),
+                ] {
+                    send!(attachment, "setTexture:", texture => Id; ());
+                    send!(attachment, "setLoadAction:", LOAD_CLEAR => u64; ());
+                    send!(attachment, "setStoreAction:", STORE => u64; ());
+                }
+                if multisampled && color == scene_color {
+                    // MTLStoreActionMultisampleResolve
+                    send!(attachment, "setResolveTexture:", shown => Id; ());
+                    send!(attachment, "setStoreAction:", 2 => u64; ());
+                } else if multisampled || going_on {
+                    // MTLLoadActionLoad
+                    send!(attachment, "setLoadAction:", 1 => u64; ());
+                }
+                send!(command, "renderCommandEncoderWithDescriptor:", pass => Id; Id)
+            };
+            // What it computes for a frame is not to be computed again.
+            let encoder = send!(command, "computeCommandEncoder"; Id);
+            send!(encoder, "endEncoding"; ());
+            let encoder = into(scene_color, scene_depth, false);
+            send!(encoder, "setVertexBuffer:offset:atIndex:",
+                rings[turn] => Id, 0 => u64, 0 => u64; ());
+            if shape == Shape::Interrupted {
+                // MTLVisibilityResultModeCounting
+                send!(encoder, "setVisibilityResultMode:offset:", 2 => u64, 0 => u64; ());
+            }
+            send!(encoder, "endEncoding"; ());
+            if shape == Shape::Interrupted {
+                let encoder = send!(command, "blitCommandEncoder"; Id);
+                send!(encoder, "copyFromTexture:sourceSlice:sourceLevel:toTexture:\
+                    destinationSlice:destinationLevel:sliceCount:levelCount:",
+                    scene_color => Id, 0 => u64, 0 => u64, behind => Id, 0 => u64,
+                    0 => u64, 1 => u64, 1 => u64; ());
+                send!(encoder, "endEncoding"; ());
+                let encoder = send!(command, "computeCommandEncoder"; Id);
+                send!(encoder, "endEncoding"; ());
+                let encoder = into(scene_color, scene_depth, true);
+                send!(encoder, "endEncoding"; ());
+            }
+            let encoder = into(shown, std::ptr::null_mut(), false);
+            send!(encoder, "endEncoding"; ());
+            if shape == Shape::Clicked {
+                // Its frames come sooner than this after one another.
+                send!(command, "presentDrawable:afterMinimumDuration:",
+                    drawable => Id, 1.0 / 60.0 => f64; ());
+            } else {
+                send!(command, "presentDrawable:", drawable => Id; ());
+            }
+            send!(command, "commit"; ());
+            if matches!(shape, Shape::Waited | Shape::Copied) {
+                send!(command, "waitUntilCompleted"; ());
+            }
+            // The frame before this one is done with, and its buffer is next.
+            if let Some(previous) = PREVIOUS.with(|p| p.replace(Some(objc::arc::retain(command)))) {
+                send!(previous, "waitUntilCompleted"; ());
+                objc::arc::release(previous);
+            }
+            if shape == Shape::WaitedElsewhere {
+                let command = objc::arc::retain(command) as usize;
+                let (began, has_begun) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    began.send(()).unwrap();
+                    send!(command as Id, "waitUntilCompleted"; ());
+                    objc::arc::release(command as Id);
+                });
+                has_begun.recv().unwrap();
+            }
+            // Work of its own beside the frame, as Roblox begins one with.
+            let beside = send!(queue, "commandBuffer"; Id);
+            send!(beside, "commit"; ());
+            if shape == Shape::WaitedBeside {
+                let began = Instant::now();
+                send!(beside, "waitUntilCompleted"; ());
+                waits.push(began.elapsed());
+            }
+        }
+        objc::arc::pool_pop(pool);
+    }
+    let (since, frames_before, redraws_before) = measured.expect("two seconds");
+    let seconds = since.elapsed().as_secs_f64();
+    let redraws = crate::latewarp::redraws_for_test();
+    DONE.store(true, Ordering::Relaxed);
+    mouse.join().expect("the mouse");
+    let own = f64::from(frames - frames_before) / seconds;
+    let more = f64::from(redraws - redraws_before) / seconds;
+    let display = 1.0
+        / crate::latewarp::refresh_interval()
+            .expect("a refresh rate")
+            .as_secs_f64();
+    if shape == Shape::WaitedBeside {
+        waits.sort();
+        let of = |percent: usize| waits[(waits.len() - 1) * percent / 100];
+        eprintln!("waited {:?}, and {:?} at worst", of(50), of(100));
+        assert!(of(90) < Duration::from_millis(8), "{:?}", of(90));
+    }
+    if matches!(shape, Shape::Waited | Shape::WaitedBeside) {
+        return assert!((55.0..=61.0).contains(&own), "{own}");
+    }
+    let [scene, rest] = crate::latewarp::redraw_took_for_test();
+    eprintln!(
+        "{own:.1} own, {more:.1} drawn again, on a {display:.1} Hz display, \
+         in {scene:.3} ms and {rest:.3} ms"
+    );
+    assert!(scene > 0.0 && scene + rest < 1000.0 / 60.0, "{scene} {rest}");
+    // Half an interval is saved for each on average.
+    let own_expected = if shape == Shape::Clicked { 64.0..=70.0 } else { 55.0..=61.0 };
+    assert!(own_expected.contains(&own), "{own}");
+    if display > 100.0 {
+        assert!(own + more > display * 0.6, "{more}");
+    }
+}
+
+thread_local! {
+    /// The command buffer of the test's last frame.
+    static PREVIOUS: std::cell::Cell<Option<objc::object::Id>> = const { std::cell::Cell::new(None) };
+}
+
 #[test]
 fn a_frame_off_the_edge_of_its_window_is_clipped_to_it() {
     let extent = vk::Extent2D {
@@ -15601,6 +15913,161 @@ fn asynchronous_resize_device_loss_notifies_other_windows() {
     gpu.lost.store(false, Ordering::Release);
     gpu.destroy_image(first_source);
     gpu.destroy_image(second_source);
+}
+
+#[test]
+fn only_a_rebuild_may_retry_when_memory_runs_out() {
+    for error in [
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+    ] {
+        let reason = format!("vkCreateSwapchainKHR failed with {error:?}");
+        assert!(retryable_rebuild_failure(&reason, true));
+        assert!(!retryable_rebuild_failure(&reason, false));
+    }
+    // The window's budget comes back as its old images retire, but never
+    // grows to hold an image larger than all of it.
+    let key = 0xA710_2727;
+    let whole = GpuCharge::reserve(key, WINDOW_GPU_PAYLOAD_BUDGET).unwrap();
+    let full = GpuCharge::reserve(key, 1).err().unwrap();
+    assert!(retryable_rebuild_failure(&full, true));
+    assert!(!retryable_rebuild_failure(&full, false));
+    let oversized = GpuCharge::reserve(key, WINDOW_GPU_PAYLOAD_BUDGET + 1);
+    assert!(!retryable_rebuild_failure(&oversized.err().unwrap(), true));
+    drop(whole);
+    let outdated = "vkCreateSwapchainKHR failed with ERROR_OUT_OF_DATE_KHR";
+    assert!(retryable_rebuild_failure(outdated, false));
+    let lost = "vkCreateSwapchainKHR failed with ERROR_DEVICE_LOST";
+    assert!(!retryable_rebuild_failure(lost, true));
+}
+
+#[test]
+fn a_resize_which_runs_out_of_memory_is_tried_again() {
+    if isolate_vulkan_graphical_test("a_resize_which_runs_out_of_memory_is_tried_again") {
+        return;
+    }
+    let _retire_guard = AwaitTestWindowRetirements;
+    let Some((window, gpu, source, _, entry)) = v17_async_window_fixture() else {
+        return;
+    };
+    {
+        let mut state = entry.state.lock().unwrap();
+        state.injected_build_vk_error = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        state.pending_rebuild = Some(state.requested);
+    }
+    ensure_resize_worker(window as usize, &entry);
+    wake_resize_worker(&entry);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while entry.state.lock().unwrap().pending_rebuild.is_some() {
+        assert_eq!(
+            entry.present_failure.load(Ordering::Acquire),
+            0,
+            "one failed allocation stopped the window for good"
+        );
+        assert!(Instant::now() < deadline, "the resize was never retried");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!entry.state.lock().unwrap().retired);
+    forget_window(window);
+    drop(entry);
+    sdl3::video::destroy_window(window);
+    gpu.destroy_image(source);
+}
+
+#[test]
+fn a_resize_waits_for_the_budget_its_old_images_hold() {
+    if isolate_vulkan_graphical_test("a_resize_waits_for_the_budget_its_old_images_hold") {
+        return;
+    }
+    let _retire_guard = AwaitTestWindowRetirements;
+    let Some((window, gpu, source, _, entry)) = v17_async_window_fixture() else {
+        return;
+    };
+    let key = window as usize;
+    let (pressure, before) = {
+        let mut state = entry.state.lock().unwrap();
+        // A composite of another size, which the rebuild has to replace.
+        let extent = vk::Extent2D {
+            width: 8,
+            height: 8,
+        };
+        let description =
+            Swapchain::composite_description(state.format, extent, state.corners.is_some());
+        state.retire_direct();
+        state.composite = Some(CompositeImage::create(gpu, key, &description).unwrap());
+        let account = GpuCharge::reserve(key, 1).unwrap();
+        let held = account.budget.held.load(Ordering::Acquire);
+        let pressure = GpuCharge::reserve(key, WINDOW_GPU_PAYLOAD_BUDGET - held).unwrap();
+        state.pending_rebuild = Some(state.requested);
+        ((account, pressure), state.rebuild_attempts)
+    };
+    ensure_resize_worker(key, &entry);
+    wake_resize_worker(&entry);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // The second attempt shows that the first failure was not the last.
+    while entry.state.lock().unwrap().rebuild_attempts < before + 2 {
+        assert_eq!(
+            entry.present_failure.load(Ordering::Acquire),
+            0,
+            "a full budget stopped the window for good"
+        );
+        assert!(Instant::now() < deadline, "the resize was never retried");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(entry.state.lock().unwrap().pending_rebuild.is_some());
+    drop(pressure);
+    while entry.state.lock().unwrap().pending_rebuild.is_some() {
+        assert!(Instant::now() < deadline, "the resize never finished");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!entry.state.lock().unwrap().retired);
+    forget_window(window);
+    drop(entry);
+    sdl3::video::destroy_window(window);
+    gpu.destroy_image(source);
+}
+
+/// A window's old store images go once the last frame which reads them does,
+/// and no sooner, rather than after some number of further frames.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn a_resized_backing_store_keeps_only_the_images_still_read() {
+    if isolate_vulkan_graphical_test("a_resized_backing_store_keeps_only_the_images_still_read") {
+        return;
+    }
+    let _retire_guard = AwaitTestWindowRetirements;
+    let Some((window, gpu, source, _, entry)) = v17_async_window_fixture() else {
+        return;
+    };
+    let show = |width, height| {
+        let store = appkit::backing::Store::new(width, height);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            crate::present::present_store_synchronous(window, &store, &[], &[]);
+            if let Some((image, _)) = crate::present::backing_store_image_for_test(window)
+                && (image.width, image.height) == (width, height)
+            {
+                break image;
+            }
+            assert!(Instant::now() < deadline, "the store was never uploaded");
+            sdl3::video::vulkan::service_surface_requests();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // Neither is the window's size, so neither is presented and this test
+    // holds the only lease besides the store's.
+    let old = show(64, 48);
+    let handle = old.image.image;
+    assert_eq!(Arc::strong_count(&old), 2);
+    drop(show(80, 48));
+    assert_eq!(Arc::strong_count(&old), 1, "a retired store kept its image");
+    assert_eq!(old.image.image, handle, "destroyed under its reader");
+    drop(old);
+    crate::present::forget_backing_store_for_test(window);
+    forget_window(window);
+    drop(entry);
+    sdl3::video::destroy_window(window);
+    gpu.destroy_image(source);
 }
 
 #[test]
@@ -19239,12 +19706,22 @@ surface_tests! {
 fn command_buffers_present_after_a_minimum_duration() {
     crate::bootstrap();
     let class = objc::class::lookup(c"RosemaryMTLCommandBuffer").expect("registered");
-    for selector in ["presentDrawable:", "presentDrawable:atTime:", "presentDrawable:afterMinimumDuration:"] {
-        assert!(class.method(objc::sel::get(selector)).is_some(), "{selector}");
+    for selector in [
+        "presentDrawable:",
+        "presentDrawable:atTime:",
+        "presentDrawable:afterMinimumDuration:",
+    ] {
+        assert!(
+            class.method(objc::sel::get(selector)).is_some(),
+            "{selector}"
+        );
     }
     let drawable = objc::class::lookup(c"RosemaryCAMetalDrawable").expect("registered");
     for selector in ["present", "presentAtTime:", "presentAfterMinimumDuration:"] {
-        assert!(drawable.method(objc::sel::get(selector)).is_some(), "{selector}");
+        assert!(
+            drawable.method(objc::sel::get(selector)).is_some(),
+            "{selector}"
+        );
     }
 }
 

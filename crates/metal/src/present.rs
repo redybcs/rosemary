@@ -146,6 +146,11 @@ struct CachedSlot {
     /// Under display sync, when the frame after this one has replaced it on
     /// screen; until then Core Animation does not hand it out again.
     reusable_at: Option<std::time::Instant>,
+    /// How many more uses than the program's own must [`complete`] first.
+    holds: u32,
+    /// When the program began the frame it was last handed out for: by the time
+    /// that is done, it may have begun the next.
+    began: Option<std::time::Instant>,
 }
 
 /// `ROSEMARY_METAL_DISPLAY_SYNC`: honour `CAMetalLayer.displaySyncEnabled`,
@@ -226,36 +231,51 @@ static CACHE: DrawableCache = (std::sync::Mutex::new(Vec::new()), std::sync::Con
 /// frames over in order, writes it.
 static SHOWN: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 
-/// `-[CAMetalLayer nextDrawable]`.
+/// When the last paced frame began, and how long after it the next may.
+static PACED: Mutex<Option<(std::time::Instant, std::time::Duration)>> = Mutex::new(None);
+
+/// When the program began the frame it is making, if frames are paced.
+pub(crate) fn frame_began() -> Option<std::time::Instant> {
+    let paced = *PACED.lock().unwrap_or_else(|e| e.into_inner());
+    paced.map(|(began, _)| began)
+}
+
+/// The interval frames are paced at, if they are.
+pub(crate) fn paced_at() -> Option<std::time::Duration> {
+    let paced = *PACED.lock().unwrap_or_else(|e| e.into_inner());
+    paced.map(|(_, interval)| interval)
+}
+
 /// Held where every frame passes whatever drives it - a display link, a timer
 /// or the program's own loop: a drawable is handed out no sooner than the
 /// interval after the last. `ROSEMARY_SCREEN_REFRESH_RATE` sets one always, as
-/// a display at that rate would, and `ROSEMARY_BACKGROUND_FPS` one while no
-/// window has focus, and a client of `ROSEMARY_CONTROL_SOCKET` one while it
-/// asks; the longest applies.
+/// a display at that rate would, `ROSEMARY_TICK_FPS` one too,
+/// `ROSEMARY_BACKGROUND_FPS` one while no window has focus, and a client of
+/// `ROSEMARY_CONTROL_SOCKET` one while it asks; the longest applies.
 fn pace() {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let background = appkit::event::background_interval().filter(|_| !appkit::event::has_focus());
     let refresh = sdl3::video::refresh_rate_override().map(|rate| 1.0 / f64::from(rate));
     let asked = control::limit::interval().map(|interval| interval.as_secs_f64());
-    let Some(interval) = background
+    let tick = crate::redraw::interval().map(|interval| interval.as_secs_f64());
+    let others = background
         .into_iter()
         .chain(refresh)
         .chain(asked)
-        .reduce(f64::max)
-    else {
+        .reduce(f64::max);
+    let Some(interval) = others.into_iter().chain(tick).reduce(f64::max) else {
         return;
     };
-    let last = *LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(wait) = last.and_then(|at| {
-        (at + std::time::Duration::from_secs_f64(interval))
-            .checked_duration_since(std::time::Instant::now())
-    }) {
-        std::thread::sleep(wait);
+    let interval = std::time::Duration::from_secs_f64(interval);
+    let others = std::time::Duration::from_secs_f64(others.unwrap_or(0.0));
+    let last = *PACED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, _)) = last {
+        let soonest = others.max(crate::redraw::SOONEST);
+        crate::redraw::wait_until(at + interval, at + soonest);
     }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    *PACED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), interval));
 }
 
+/// `-[CAMetalLayer nextDrawable]`.
 pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     pace();
     let device = send_id(receiver, "device");
@@ -298,7 +318,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         ));
         return std::ptr::null_mut();
     }
-    if crate::latewarp::enabled()
+    if crate::latewarp::watching()
         && let Some(frame) = layer_frame(receiver)
     {
         // The display's own rate: `ROSEMARY_SCREEN_REFRESH_RATE` may lift
@@ -347,6 +367,8 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
                     drawable: drawable as usize,
                     state: SlotState::Available,
                     reusable_at: None,
+                    holds: 0,
+                    began: None,
                 });
             }
             cache.push(Cached {
@@ -381,6 +403,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     let deadline = (send_flag(receiver, "allowsNextDrawableTimeout") != 0)
         .then(|| std::time::Instant::now() + NEXT_DRAWABLE_TIMEOUT);
     let mut returned = Retired::default();
+    let asked = std::time::Instant::now();
     let Some((cache, drawable)) = vend(
         &CACHE,
         cache,
@@ -401,6 +424,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         returned.release();
         return std::ptr::null_mut();
     };
+    crate::latewarp::note_wait(crate::latewarp::Wait::Drawable, asked.elapsed());
     // Under the lock, which keeps the slot from being reclaimed as dropped
     // before it is retained. The cache's own reference is not the caller's
     // to spend.
@@ -453,6 +477,7 @@ fn vend<'a>(
         let now = std::time::Instant::now();
         if let Some(slot) = entry.slots.iter_mut().find(|slot| slot.vendable(now)) {
             slot.state = SlotState::Vended;
+            slot.began = frame_began();
             slot.reusable_at = None;
             crate::stats::count(crate::stats::Counter::DrawableVended);
             let drawable = slot.drawable;
@@ -576,6 +601,10 @@ fn release_slots(slots: &mut Vec<CachedSlot>) {
         let drawable = slot.drawable as Id;
         // SAFETY: a drawable made above, whose cache reference is being given up.
         let texture = unsafe { object::body::<Drawable>(drawable) }.texture;
+        // SAFETY: its texture, whose reference is given up only below.
+        crate::latewarp::forget_drawable(
+            unsafe { object::body_ref::<Texture>(texture) }.image.image,
+        );
         objc::arc::release(texture);
         objc::arc::release(drawable);
     }
@@ -700,6 +729,11 @@ pub(crate) fn submit_timed(drawable: Id, timing: Timing) -> bool {
 
 /// How much longer a timed drawable stays off the screen.
 fn held_back(described: &Drawable) -> Option<PresentAttempt> {
+    // Shown between the program's frames as well, it is not to wait: those that
+    // begin early would each put all later ones further behind.
+    if crate::redraw::on() {
+        return None;
+    }
     let mut presentation = described
         .presentation
         .lock()
@@ -764,9 +798,38 @@ pub(crate) fn layer_has_ring_for_test(layer: usize) -> bool {
         .any(|entry| entry.layer == layer)
 }
 
-/// Return a vended or submitted slot to its layer's ring.
+/// Keep the drawable whose image is `image` out of its ring for one more use,
+/// which [`presentation_complete`] ends. The answer is retained.
+pub(crate) fn hold(image: vk::Image) -> Option<(usize, Option<std::time::Instant>)> {
+    hold_where(|drawable| {
+        // SAFETY: a drawable the cache holds, whose texture is this crate's.
+        let texture = unsafe { object::body_ref::<Drawable>(drawable as Id) }.texture;
+        unsafe { object::body_ref::<Texture>(texture) }.image.image == image
+    })
+}
+
+fn hold_where(wanted: impl Fn(usize) -> bool) -> Option<(usize, Option<std::time::Instant>)> {
+    let mut cache = CACHE.0.lock().expect("drawable cache");
+    let slot = cache
+        .iter_mut()
+        .flat_map(|entry| &mut entry.slots)
+        .find(|slot| slot.state != SlotState::Available && wanted(slot.drawable))?;
+    slot.holds += 1;
+    Some((objc::arc::retain(slot.drawable as Id) as usize, slot.began))
+}
+
+/// Return a vended or submitted slot to its layer's ring, once nothing else
+/// holds it.
 pub(crate) fn complete(drawable: Id) {
     let mut cache = CACHE.0.lock().expect("drawable cache");
+    if let Some(slot) = cache
+        .iter_mut()
+        .flat_map(|entry| &mut entry.slots)
+        .find(|slot| slot.drawable == drawable as usize && slot.holds > 0)
+    {
+        slot.holds -= 1;
+        return;
+    }
     let mut presented = None;
     let mut layer = None;
     if let Some((entry_layer, slot)) = cache
@@ -871,19 +934,24 @@ unsafe extern "C" fn drawable_layer(receiver: Id, _sel: Sel) -> Id {
     unsafe { object::body::<Drawable>(receiver) }.layer
 }
 
+/// Present a drawable the guest submitted without a command buffer. What
+/// renders it was committed, and is on the queue once recorded.
+fn enqueue_after_commits(drawable: Id) {
+    // SAFETY: a drawable of this crate's.
+    let gpu = unsafe { object::body_ref::<Drawable>(drawable) }.gpu;
+    gpu.recorder.wait_for_commits();
+    enqueue(objc::arc::retain(drawable));
+}
+
 unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
     if submit(receiver) {
-        // SAFETY: a drawable of this crate's.
-        let gpu = unsafe { object::body_ref::<Drawable>(receiver) }.gpu;
-        // What renders it was committed, and is on the queue once recorded.
-        gpu.recorder.wait_for_commits();
-        enqueue(objc::arc::retain(receiver));
+        enqueue_after_commits(receiver);
     }
 }
 
 unsafe extern "C" fn drawable_present_at_time(receiver: Id, _sel: Sel, time: f64) {
     if submit_timed(receiver, Timing::At(time)) {
-        enqueue(objc::arc::retain(receiver));
+        enqueue_after_commits(receiver);
     }
 }
 
@@ -893,7 +961,7 @@ unsafe extern "C" fn drawable_present_after_minimum_duration(
     duration: f64,
 ) {
     if submit_timed(receiver, Timing::AfterMinimumDuration(duration)) {
-        enqueue(objc::arc::retain(receiver));
+        enqueue_after_commits(receiver);
     }
 }
 
@@ -1554,6 +1622,11 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
         .expect("drawable presentation")
         .held_until
         .take();
+    if crate::redraw::shows_instead(drawable as usize) {
+        complete(drawable);
+        record_shown(described.layer as usize, handed_over);
+        return PresentAttempt::Handled;
+    }
     let result = show(drawable, described);
     match result {
         PresentAttempt::Deferred | PresentAttempt::DeferredBusy => set_shown(described, None),
@@ -1594,13 +1667,7 @@ fn show(drawable: Id, described: &Drawable) -> PresentAttempt {
     if readback_for(frame.window) {
         return PresentAttempt::Readback;
     }
-    // Where a web view sits over this layer, the window's store carries its
-    // page, and the layer's frame must not paint over it.
-    let covered: Vec<(usize, crate::swapchain::Region)> =
-        appkit::backing::covered(frame.window, described.layer)
-            .into_iter()
-            .map(|rect| (frame.window as usize, crate::swapchain::Region::from(rect)))
-            .collect();
+    let covered = covered(&frame, described.layer);
     let owner = objc::arc::retain(drawable) as usize;
     match crate::swapchain::present_owned(
         described.gpu,
@@ -1631,6 +1698,60 @@ fn show(drawable: Id, described: &Drawable) -> PresentAttempt {
             PresentAttempt::Readback
         }
     }
+}
+
+/// Where a web view sits over this layer, the window's store carries its
+/// page, and the layer's frame must not paint over it.
+fn covered(frame: &appkit::view::Frame, layer: Id) -> Vec<(usize, crate::swapchain::Region)> {
+    appkit::backing::covered(frame.window, layer)
+        .into_iter()
+        .map(|rect| (frame.window as usize, crate::swapchain::Region::from(rect)))
+        .collect()
+}
+
+/// Show a held drawable, drawn into again since it was presented, once more.
+/// `false` if its window did not take it.
+pub(crate) fn show_again(drawable: Id) -> bool {
+    // SAFETY: a drawable of this crate's, which the caller holds.
+    let described = unsafe { object::body_ref::<Drawable>(drawable) };
+    let presented = described
+        .presentation
+        .lock()
+        .expect("drawable presentation")
+        .shown
+        .is_some();
+    // SAFETY: a `CAMetalLayer` this runtime made.
+    let view = unsafe { appkit::layer::view_of(described.layer) };
+    if !presented || appkit::view::is_hidden_or_has_hidden_ancestor(view) {
+        return false;
+    }
+    // SAFETY: a drawable's texture is this crate's.
+    let texture = unsafe { object::body_ref::<Texture>(described.texture) };
+    let Some(frame) = drawable_frame(described.layer, &texture.image) else {
+        return false;
+    };
+    if readback_for(frame.window) {
+        return false;
+    }
+    let Some((owner, _)) = hold_where(|held| held == drawable as usize) else {
+        return false;
+    };
+    let taken = matches!(
+        crate::swapchain::present_owned(
+            described.gpu,
+            described.layer as usize,
+            &frame,
+            &texture.image,
+            &covered(&frame, described.layer),
+            owner,
+        ),
+        Ok(Some(true))
+    );
+    if !taken {
+        // The window let go of its reference, but not of the slot.
+        complete(drawable);
+    }
+    taken
 }
 
 pub(crate) fn layer_waits_for_window_metadata(layer: Id) -> bool {
@@ -1674,9 +1795,14 @@ fn submit_owned_readback(
     gpu: &'static Gpu,
     texture_id: Id,
     image: vk::Image,
+    format: vk::Format,
     width: u32,
     height: u32,
 ) -> Result<std::sync::Arc<std::sync::Mutex<ReadbackOwner>>, String> {
+    // The buffer below, and whoever reads it, take four bytes a pixel.
+    if gpu::texel_size(format) != 4 {
+        return Err(format!("no readback of a {format:?} drawable"));
+    }
     let bytes = u64::from(width) * u64::from(height) * 4;
 
     let staging = match gpu.create_buffer(bytes) {
@@ -1786,7 +1912,14 @@ fn present_inner(drawable: Id) {
     let height = texture.image.height;
     let bytes = u64::from(width) * u64::from(height) * 4;
     let result = crate::stats::timed(crate::stats::Counter::ReadbackMicros, || {
-        submit_owned_readback(gpu, described.texture, texture.image.image, width, height)
+        submit_owned_readback(
+            gpu,
+            described.texture,
+            texture.image.image,
+            texture.image.format,
+            width,
+            height,
+        )
     });
     match result {
         Err(reason) => gpu::trace(format!("presentation readback failed: {reason}")),
@@ -1878,7 +2011,11 @@ fn dump_frame(pixels: &[u8], width: u32, height: u32, format: vk::Format) {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|interval| *interval > 0)
         .unwrap_or(30);
-    if !frame.is_multiple_of(interval) {
+    let limit = std::env::var("ROSEMARY_FRAME_LIMIT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(8);
+    if !capture_due(frame, interval, limit) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);
@@ -1895,7 +2032,36 @@ fn dump_frame(pixels: &[u8], width: u32, height: u32, format: vk::Format) {
             false => out.extend_from_slice(&[texel[0], texel[1], texel[2]]),
         }
     }
-    let _ = std::fs::write(directory.join(format!("frame-{frame:06}.ppm")), out);
+    let _ = std::fs::write(
+        directory.join(format!("frame-{}-{frame:06}.ppm", std::process::id())),
+        out,
+    );
+}
+
+// Count scheduled captures, not bytes or successful writes, to bound work too.
+fn capture_due(frame: u64, interval: u64, limit: u64) -> bool {
+    interval != 0 && frame.is_multiple_of(interval) && frame / interval < limit
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::capture_due;
+
+    #[test]
+    fn capture_limit_includes_first_frame_and_excludes_boundary() {
+        assert!(capture_due(0, 30, 2));
+        assert!(!capture_due(1, 30, 2));
+        assert!(capture_due(30, 30, 2));
+        assert!(!capture_due(60, 30, 2));
+    }
+
+    #[test]
+    fn disabled_and_extreme_capture_settings_are_bounded() {
+        assert!(!capture_due(0, 30, 0));
+        assert!(!capture_due(0, 0, 8));
+        assert!(capture_due(u64::MAX, u64::MAX, 2));
+        assert!(!capture_due(u64::MAX, 1, u64::MAX));
+    }
 }
 
 /// Source interval surviving both physical SDL bounds and the smaller logical
@@ -2347,12 +2513,6 @@ impl StoreImage {
             || make_blended_source(self.gpu, width, height, account_window),
         )
     }
-
-    /// Every presentation that could name one of its images has finished.
-    fn destroy(self) {
-        // All regular and blended sources have ref-counted GPU lifetimes;
-        // the WSI worker may still be reading one when this store retires.
-    }
 }
 
 #[cfg(test)]
@@ -2472,7 +2632,6 @@ fn real_4k_backing_and_overlay_pools_respect_combined_budget() {
         allocated_vk_bytes,
         allocation_millis
     );
-    store.destroy();
 }
 
 #[cfg(test)]
@@ -2558,7 +2717,6 @@ fn backing_upload_source_pool_is_bounded_and_reuses_released_images() {
         store.blended.as_ref().unwrap()
     ));
     drop(blended_old);
-    store.destroy();
 }
 
 // SAFETY: Vulkan handles and a permanent mapping, used under `STORE_IMAGES`.
@@ -2790,13 +2948,7 @@ fn store_upload_worker(
     // Cleanup is worker-owned because waiting on STORE_IMAGES could wait on
     // the device's GPU queue mutex. Never do this on the AppKit event thread.
     let mut images = STORE_IMAGES.lock().expect("store images");
-    if let Some(at) = images.iter().position(|(window, _)| *window == key) {
-        let (_, old) = images.remove(at);
-        RETIRED
-            .lock()
-            .expect("retired images")
-            .push((old, FRAMES_RETIRED));
-    }
+    images.retain(|(window, _)| *window != key);
     drop(images);
     #[cfg(test)]
     TEST_STORE_UPLOAD_RETIRED.store(key, std::sync::atomic::Ordering::Release);
@@ -2843,14 +2995,6 @@ fn present_store_in_turn(
         return outcome;
     }
 }
-
-/// Images replaced by a resize, with how many more presentations to keep them
-/// for: a presentation already submitted may still be blitting one.
-static RETIRED: std::sync::Mutex<Vec<(StoreImage, usize)>> = std::sync::Mutex::new(Vec::new());
-
-/// More than the swapchain's frames in flight, so that every submission which
-/// could name a retired image has finished before it is destroyed.
-const FRAMES_RETIRED: usize = 4;
 
 /// Present what AppKit's views drew on the CPU for `window`.
 ///
@@ -3147,11 +3291,8 @@ pub(crate) fn present_store_synchronous(
         (image.width, image.height) != (store.width, store.height)
     });
     if stale {
-        let (_, old) = images.remove(at.expect("checked above"));
-        RETIRED
-            .lock()
-            .expect("retired images")
-            .push((old, FRAMES_RETIRED));
+        // A presentation still reading one of its images holds a lease on it.
+        images.remove(at.expect("checked above"));
     }
     if at.is_none() || stale {
         if store_source_bytes(store.width, store.height) > STORE_SOURCE_BUDGET_BYTES {
@@ -3383,25 +3524,6 @@ pub(crate) fn present_store_synchronous(
         }
     };
     drop(images);
-    // A deferred store was not staged. Its previous swapchain submissions
-    // still refer to retired images, so only successful presentation attempts
-    // advance their retirement count.
-    let expired: Vec<StoreImage> = if presented == Deferred {
-        Vec::new()
-    } else {
-        let mut retired = RETIRED.lock().expect("retired images");
-        for (_, remaining) in retired.iter_mut() {
-            *remaining = remaining.saturating_sub(1);
-        }
-        let (expired, kept) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(_, remaining)| *remaining == 0);
-        *retired = kept;
-        expired.into_iter().map(|(image, _)| image).collect()
-    };
-    for old in expired {
-        old.destroy();
-    }
     if presented == Displayed {
         gpu::milestone("window store");
     }
@@ -3773,6 +3895,8 @@ mod drawable_pool_tests {
             drawable: 1,
             state: SlotState::Vended,
             reusable_at: None,
+            holds: 0,
+            began: None,
         };
         assert!(slot.submit());
         assert_eq!(slot.state, SlotState::Submitted);
@@ -3787,6 +3911,8 @@ mod drawable_pool_tests {
             drawable: 1,
             state: SlotState::Submitted,
             reusable_at: None,
+            holds: 0,
+            began: None,
         };
         assert!(!slot.submit());
         assert_eq!(slot.state, SlotState::Submitted);
@@ -3806,6 +3932,8 @@ mod drawable_pool_tests {
                 drawable: 1,
                 state: SlotState::Submitted,
                 reusable_at: None,
+                holds: 0,
+                began: None,
             }],
             pacing: None,
         };
@@ -4040,6 +4168,51 @@ mod drawable_pool_tests {
             "polling should escalate past the base rate and then cap, not repeat it forever"
         );
     }
+}
+
+/// A half-float drawable has eight bytes a pixel, and the readback buffer
+/// four: nothing may be allocated for it, let alone copied.
+#[cfg(test)]
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn a_half_float_drawable_is_refused_readback() {
+    if !sdl3::isolated::run_here() {
+        return;
+    }
+    crate::bootstrap();
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+        return;
+    }
+    const RGBA16_FLOAT: u64 = 115; // MTLPixelFormatRGBA16Float
+    let gpu = crate::vulkan::adapters().unwrap()[0].gpu().unwrap();
+    let format = vk::Format::R16G16B16A16_SFLOAT;
+    let image = gpu
+        .create_image(&ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format,
+            width: 16,
+            height: 16,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        })
+        .unwrap();
+    let handle = image.image;
+    let texture = crate::resource::drawable_texture(gpu, image, RGBA16_FLOAT);
+    let error = submit_owned_readback(gpu, texture, handle, format, 16, 16)
+        .err()
+        .expect("eight bytes a pixel do not fit");
+    assert!(error.contains("R16G16B16A16_SFLOAT"), "{error}");
+    assert!(
+        LAST_READBACK_OWNER.lock().unwrap().is_none(),
+        "a refused readback allocated its buffer"
+    );
+    objc::arc::release(texture);
 }
 
 #[cfg(test)]
@@ -4322,7 +4495,8 @@ fn failed_readback_fence_wait_retains_texture_and_buffer_past_drawable_release()
     let texture = crate::resource::drawable_texture(gpu, image, 80);
     assert!(!texture.is_null());
     gpu.inject_immediate_wait_failure_for_test();
-    let error = submit_owned_readback(gpu, texture, image_handle, 16, 16)
+    let format = vk::Format::B8G8R8A8_UNORM;
+    let error = submit_owned_readback(gpu, texture, image_handle, format, 16, 16)
         .err()
         .expect("injected post-submit failed wait");
     assert!(error.contains("injected immediate fence wait error"));

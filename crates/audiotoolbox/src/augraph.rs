@@ -62,6 +62,16 @@ impl Graph {
         self.nodes.iter().find(|entry| entry.node == node)
     }
 
+    /// Every unit there is, for a call made once the registry is unlocked: such
+    /// a call waits for the audio thread, whose callback may ask about a graph.
+    fn units(&self) -> Vec<*mut c_void> {
+        self.nodes
+            .iter()
+            .map(|entry| entry.unit)
+            .filter(|unit| !unit.is_null())
+            .collect()
+    }
+
     /// Make the unit for every node that has none yet.
     ///
     /// Answers the description of the first node it could not build, which is
@@ -136,16 +146,16 @@ pub unsafe extern "C" fn NewAUGraph(out: *mut *mut c_void) -> i32 {
 
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn DisposeAUGraph(handle: *mut c_void) -> i32 {
-    let mut graphs = GRAPHS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(index) = graphs.iter().position(|(h, _)| *h == handle as usize) else {
-        return INVALID_AUDIO_UNIT;
+    let (_, graph) = {
+        let mut graphs = GRAPHS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = graphs.iter().position(|(h, _)| *h == handle as usize) else {
+            return INVALID_AUDIO_UNIT;
+        };
+        graphs.remove(index)
     };
-    let (_, graph) = graphs.remove(index);
-    for entry in &graph.nodes {
-        if !entry.unit.is_null() {
-            // SAFETY: a unit this module made through `coreaudio`.
-            unsafe { coreaudio::AudioComponentInstanceDispose(entry.unit) };
-        }
+    for unit in graph.units() {
+        // SAFETY: a unit this module made through `coreaudio`.
+        unsafe { coreaudio::AudioComponentInstanceDispose(unit) };
     }
     coreaudio::trace(format_args!("DisposeAUGraph({handle:p})"), SUCCESS);
     SUCCESS
@@ -346,25 +356,23 @@ pub unsafe extern "C" fn AUGraphDisconnectNodeInput(
 /// `OSStatus AUGraphInitialize(AUGraph)` - initialize each unit in turn.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn AUGraphInitialize(handle: *mut c_void) -> i32 {
-    let Some(status) = with_graph(handle, |graph| {
-        if !graph.open {
-            return CANNOT_DO_IN_CURRENT_CONTEXT;
-        }
-        let mut status = SUCCESS;
-        for entry in &graph.nodes {
-            if entry.unit.is_null() {
-                continue;
-            }
-            // SAFETY: a unit this module made through `coreaudio`.
-            let one = unsafe { coreaudio::AudioUnitInitialize(entry.unit) };
-            if one != SUCCESS && status == SUCCESS {
-                status = one;
-            }
-        }
-        graph.initialized = status == SUCCESS;
-        status
-    }) else {
+    let Some(units) = with_graph(handle, |graph| graph.open.then(|| graph.units())) else {
         return INVALID_AUDIO_UNIT;
+    };
+    let status = match units {
+        None => CANNOT_DO_IN_CURRENT_CONTEXT,
+        Some(units) => {
+            let mut status = SUCCESS;
+            for unit in units {
+                // SAFETY: a unit this module made through `coreaudio`.
+                let one = unsafe { coreaudio::AudioUnitInitialize(unit) };
+                if one != SUCCESS && status == SUCCESS {
+                    status = one;
+                }
+            }
+            with_graph(handle, |graph| graph.initialized = status == SUCCESS);
+            status
+        }
     };
     coreaudio::trace(format_args!("AUGraphInitialize({handle:p})"), status);
     status
@@ -372,17 +380,16 @@ pub unsafe extern "C" fn AUGraphInitialize(handle: *mut c_void) -> i32 {
 
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn AUGraphUninitialize(handle: *mut c_void) -> i32 {
-    let Some(()) = with_graph(handle, |graph| {
-        for entry in &graph.nodes {
-            if !entry.unit.is_null() {
-                // SAFETY: a unit this module made through `coreaudio`.
-                unsafe { coreaudio::AudioUnitUninitialize(entry.unit) };
-            }
-        }
+    let Some(units) = with_graph(handle, |graph| {
         graph.initialized = false;
+        graph.units()
     }) else {
         return INVALID_AUDIO_UNIT;
     };
+    for unit in units {
+        // SAFETY: a unit this module made through `coreaudio`.
+        unsafe { coreaudio::AudioUnitUninitialize(unit) };
+    }
     SUCCESS
 }
 
@@ -390,25 +397,31 @@ pub unsafe extern "C" fn AUGraphUninitialize(handle: *mut c_void) -> i32 {
 /// pulls the rest of the graph.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn AUGraphStart(handle: *mut c_void) -> i32 {
-    let Some(status) = with_graph(handle, |graph| {
-        if !graph.initialized {
-            return CANNOT_DO_IN_CURRENT_CONTEXT;
-        }
-        let mut status = SUCCESS;
-        for entry in &graph.nodes {
-            if entry.unit.is_null() {
-                continue;
-            }
-            // SAFETY: a unit this module made through `coreaudio`.
-            let one = unsafe { coreaudio::AudioOutputUnitStart(entry.unit) };
-            if one != SUCCESS && status == SUCCESS {
-                status = one;
-            }
-        }
-        graph.running = status == SUCCESS;
-        status
+    let Some(units) = with_graph(handle, |graph| {
+        graph.initialized.then(|| {
+            // Before the units start: a callback may stop the graph at once.
+            graph.running = true;
+            graph.units()
+        })
     }) else {
         return INVALID_AUDIO_UNIT;
+    };
+    let status = match units {
+        None => CANNOT_DO_IN_CURRENT_CONTEXT,
+        Some(units) => {
+            let mut status = SUCCESS;
+            for unit in units {
+                // SAFETY: a unit this module made through `coreaudio`.
+                let one = unsafe { coreaudio::AudioOutputUnitStart(unit) };
+                if one != SUCCESS && status == SUCCESS {
+                    status = one;
+                }
+            }
+            if status != SUCCESS {
+                with_graph(handle, |graph| graph.running = false);
+            }
+            status
+        }
     };
     coreaudio::trace(format_args!("AUGraphStart({handle:p})"), status);
     status
@@ -416,17 +429,16 @@ pub unsafe extern "C" fn AUGraphStart(handle: *mut c_void) -> i32 {
 
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn AUGraphStop(handle: *mut c_void) -> i32 {
-    let Some(()) = with_graph(handle, |graph| {
-        for entry in &graph.nodes {
-            if !entry.unit.is_null() {
-                // SAFETY: a unit this module made through `coreaudio`.
-                unsafe { coreaudio::AudioOutputUnitStop(entry.unit) };
-            }
-        }
+    let Some(units) = with_graph(handle, |graph| {
         graph.running = false;
+        graph.units()
     }) else {
         return INVALID_AUDIO_UNIT;
     };
+    for unit in units {
+        // SAFETY: a unit this module made through `coreaudio`.
+        unsafe { coreaudio::AudioOutputUnitStop(unit) };
+    }
     coreaudio::trace(format_args!("AUGraphStop({handle:p})"), SUCCESS);
     SUCCESS
 }
@@ -501,5 +513,85 @@ exports::exports! {
         "AUGraphIsRunning" => AUGraphIsRunning,
         "AUGraphIsOpen" => AUGraphIsOpen,
         "AUGraphIsInitialized" => AUGraphIsInitialized,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    /// `kAudioUnitProperty_SetRenderCallback`.
+    const SET_RENDER_CALLBACK: u32 = 23;
+
+    static INSIDE: AtomicBool = AtomicBool::new(false);
+    static SAW_STOP: AtomicBool = AtomicBool::new(false);
+
+    /// Stays in the callback until the graphs are free to be asked about and
+    /// this one is stopped.
+    unsafe extern "C" fn outlasts_a_stop(
+        _: *mut c_void,
+        _: *mut u32,
+        _: *const c_void,
+        _: u32,
+        _: u32,
+        _: *mut c_void,
+    ) -> i32 {
+        INSIDE.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + LIMIT;
+        while Instant::now() < deadline && !SAW_STOP.load(Ordering::SeqCst) {
+            if GRAPHS.try_lock().is_ok_and(|graphs| !graphs[0].1.running) {
+                SAW_STOP.store(true, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        SUCCESS
+    }
+
+    #[test]
+    fn a_graph_waiting_for_a_callback_leaves_the_graphs_unlocked() {
+        if !sdl3::isolated::run_here_with_env(&[("SDL_AUDIO_DRIVER", "dummy")]) {
+            return;
+        }
+        let description = ComponentDescription {
+            kind: u32::from_be_bytes(*b"auou"),
+            subtype: u32::from_be_bytes(*b"def "),
+            manufacturer: u32::from_be_bytes(*b"appl"),
+            ..Default::default()
+        };
+        let callback: [*const c_void; 2] = [outlasts_a_stop as *const c_void, std::ptr::null()];
+        let (mut graph, mut unit, mut node) = (std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        // SAFETY: live structures, and a graph made here.
+        unsafe {
+            assert_eq!(NewAUGraph(&mut graph), SUCCESS);
+            assert_eq!(AUGraphAddNode(graph, &description, &mut node), SUCCESS);
+            assert_eq!(AUGraphOpen(graph), SUCCESS);
+            let nowhere = std::ptr::null_mut();
+            assert_eq!(AUGraphNodeInfo(graph, node, nowhere, &mut unit), SUCCESS);
+            let status = coreaudio::property::AudioUnitSetProperty(
+                unit,
+                SET_RENDER_CALLBACK,
+                0,
+                0,
+                callback.as_ptr().cast(),
+                size_of_val(&callback) as u32,
+            );
+            assert_eq!(status, SUCCESS);
+            assert_eq!(AUGraphInitialize(graph), SUCCESS);
+            assert_eq!(AUGraphStart(graph), SUCCESS);
+        }
+        let deadline = Instant::now() + LIMIT;
+        while !INSIDE.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the callback never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: the graph made above.
+        unsafe {
+            assert_eq!(AUGraphStop(graph), SUCCESS);
+            assert!(SAW_STOP.load(Ordering::SeqCst));
+            assert_eq!(DisposeAUGraph(graph), SUCCESS);
+        }
     }
 }

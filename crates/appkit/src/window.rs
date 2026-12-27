@@ -4176,12 +4176,12 @@ unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
     views.retain(|view| unsafe { accepts(*view, accepts_sel) } != 0);
     let top_then_left = |view: &Id| {
         let rect = crate::view::rect_in_window(*view);
-        (-(rect.origin.y + rect.size.height), rect.origin.x)
+        (rect.origin.y + rect.size.height, rect.origin.x)
     };
+    // A total order: `sort_by` may panic over a NaN that equals everything.
     views.sort_by(|a, b| {
-        top_then_left(a)
-            .partial_cmp(&top_then_left(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let ((top_a, left_a), (top_b, left_b)) = (top_then_left(a), top_then_left(b));
+        top_b.total_cmp(&top_a).then(left_a.total_cmp(&left_b))
     });
     let set_next_sel = objc::sel::get("setNextKeyView:");
     for (i, view) in views.iter().enumerate() {
@@ -5581,6 +5581,20 @@ mod tests {
         body.ignores_mouse_events = 1;
         assert_eq!(presentation(body), Presentation::Tooltip);
         body.ignores_mouse_events = 0;
+
+        // A utility window floating above its document is a palette, which on
+        // Wayland is a popup its program can move; at the ordinary level, or a
+        // window that is not a utility, it is not.
+        let titled_utility = style::TITLED | style::UTILITY_WINDOW | style::FULL_SIZE_CONTENT;
+        assert!(is_palette(titled_utility, window_level::FLOATING));
+        assert!(!is_palette(titled_utility, window_level::NORMAL));
+        assert!(!is_palette(titled_utility, window_level::POPUP_MENU));
+        assert!(!is_palette(style::TITLED, window_level::FLOATING));
+        assert_eq!(
+            Presentation::Palette.popup_flags(),
+            Some(sdl3::video::flags::POPUP_MENU),
+            "a palette takes the keyboard"
+        );
 
         // A utility window floating above its document is a palette, which on
         // Wayland is a popup its program can move; at the ordinary level, or a

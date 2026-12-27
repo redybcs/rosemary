@@ -1,0 +1,35 @@
+#version 450
+// ROSEMARY_DLSS: how far each pixel of a scene moved since the frame before,
+// as far as the camera explains it, and the scene's depth as an image.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, std430) readonly buffer Depth { float depth[]; };
+layout(binding = 1, r32f) uniform writeonly image2D depth_image;
+layout(binding = 2, rgba16f) uniform writeonly image2D motion;
+
+layout(push_constant) uniform Params {
+    // Rows taking (x, y, 1, depth) in this frame to clip x, y and w in the last.
+    vec4 x;
+    vec4 y;
+    vec4 w;
+    uvec4 size;
+} p;
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(at, p.size.xy))) {
+        return;
+    }
+    float stored = depth[at.y * p.size.x + at.x];
+    vec2 uv = (vec2(at) + 0.5) / vec2(p.size.xy);
+    vec4 from = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, stored);
+    float w = dot(p.w, from);
+    vec2 moved = vec2(0.0);
+    if (w > 1e-5) {
+        vec2 before = vec2(dot(p.x, from), dot(p.y, from)) / w;
+        moved = (before - from.xy) * vec2(0.5, -0.5) * vec2(p.size.xy);
+    }
+    imageStore(depth_image, ivec2(at), vec4(stored));
+    imageStore(motion, ivec2(at), vec4(moved, 0.0, 0.0));
+}

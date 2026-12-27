@@ -285,7 +285,7 @@ pub(crate) struct AacDecoder {
     frame: Ptr,
     /// Set once `avcodec_open2` has succeeded, which needs the
     /// `AudioSpecificConfig` as `extradata` first.
-    opened: bool,
+    pub(crate) opened: bool,
     pub(crate) reported_first_packet: Once,
 }
 

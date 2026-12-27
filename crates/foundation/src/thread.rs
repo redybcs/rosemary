@@ -141,6 +141,8 @@ struct Thread {
     dictionary: Mutex<usize>,
     /// The loop of the thread this object stands for, known once it runs.
     run_loop: OnceLock<Arc<RunLoop>>,
+    /// The `NSRunLoop` for it, owned, once asked for.
+    run_loop_object: OnceLock<usize>,
     performs: Mutex<Performs>,
 }
 
@@ -159,6 +161,7 @@ impl Thread {
             quality_of_service: AtomicI64::new(quality_of_service),
             dictionary: Mutex::new(0),
             run_loop: OnceLock::new(),
+            run_loop_object: OnceLock::new(),
             performs: Mutex::new(Performs::default()),
         }
     }
@@ -213,6 +216,7 @@ impl Drop for Thread {
         for object in [&mut self.name, &mut self.dictionary] {
             objc::arc::release(*object.get_mut().unwrap_or_else(|e| e.into_inner()) as Id);
         }
+        objc::arc::release(self.run_loop_object.take().unwrap_or_default() as Id);
     }
 }
 
@@ -325,6 +329,29 @@ pub fn main() -> Id {
     }) as Id
 }
 
+/// The calling thread's loop. Asked for through the thread's object, whose end
+/// drops the timers still scheduled on it.
+pub(crate) fn current_run_loop() -> Arc<RunLoop> {
+    // SAFETY: the calling thread's object.
+    unsafe { state(current()) }
+        .and_then(|thread| thread.run_loop.get().cloned())
+        .unwrap_or_else(runloop::current)
+}
+
+/// The one `NSRunLoop` of `object`, a thread object whose loop is known.
+pub(crate) fn run_loop_object(object: Id) -> Id {
+    // SAFETY: a thread object this module made.
+    let Some(thread) = (unsafe { state(object) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(run_loop) = thread.run_loop.get() else {
+        return std::ptr::null_mut();
+    };
+    *thread
+        .run_loop_object
+        .get_or_init(|| crate::timer::new_run_loop(Arc::clone(run_loop)) as usize) as Id
+}
+
 /// Post `NSWillBecomeMultiThreadedNotification`, once, before the first thread
 /// starts.
 ///
@@ -363,6 +390,9 @@ fn end(object: Id, notify: bool) {
         let pool = objc::arc::pool_push();
         crate::notification::post(WILL_EXIT, object, std::ptr::null_mut());
         objc::arc::pool_pop(pool);
+    }
+    if let Some(run_loop) = thread.run_loop.get() {
+        crate::timer::invalidate_all_on(run_loop);
     }
     // After the notification: an observer asking `-isExecuting` hears YES, as
     // on macOS.
@@ -468,10 +498,12 @@ unsafe extern "C" fn begin(object: Id) -> Entry {
         apply_name(name);
         objc::arc::release(name);
         let quality_of_service = thread.quality_of_service.load(Ordering::Acquire);
-        if quality_of_service != QOS_DEFAULT {
-            // SAFETY: a class Darwin rejects is refused, not applied.
-            unsafe { darwin::pthread::set_qos_class_self_np(quality_of_service as u32, 0) };
-        }
+        let class = match quality_of_service {
+            QOS_DEFAULT => darwin::pthread::QOS_CLASS_UNSPECIFIED,
+            class => class as u32,
+        };
+        // A class Darwin rejects is refused, not applied.
+        darwin::pthread::apply_start_qos(class, 0);
         thread
             .pool
             .store(objc::arc::pool_push() as usize, Ordering::Release);
@@ -994,8 +1026,8 @@ fn schedule(object: Id, thread: &Thread) {
 
 /// Whether the calling thread is the one `info`, a thread object, stands for.
 ///
-/// `NSRunLoop` here runs the main thread's loop from whichever thread asks, so
-/// the main thread's source can be reached from another thread.
+/// AppKit's event calls run the main thread's loop on whichever thread makes
+/// them, so the main thread's source can be reached from another thread.
 fn on_own_thread(info: usize) -> bool {
     current() == info as Id
 }
@@ -1540,8 +1572,8 @@ mod tests {
         ON_MAIN.store(true, Ordering::SeqCst);
     }
 
-    /// The main loop can be run from another thread here, by `NSRunLoop`; a
-    /// main-thread perform still waits for the main thread.
+    /// The main loop can be run from another thread here, by AppKit's event
+    /// calls; a main-thread perform still waits for the main thread.
     #[test]
     fn a_main_thread_perform_does_not_run_on_another_thread() {
         let receiver = instance_of(
@@ -1573,6 +1605,7 @@ mod tests {
 
     #[test]
     fn a_detached_block_runs_on_a_thread_of_its_own() {
+        crate::bootstrap();
         // Before the block's thread ends, or this thread's object may be made
         // where that one's was.
         let (here, main) = (current(), main());

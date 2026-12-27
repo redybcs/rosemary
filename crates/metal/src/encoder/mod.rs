@@ -34,14 +34,16 @@ use visibility::*;
 
 use objc::address::AddressSet;
 
+#[cfg(test)]
+pub(crate) use command_buffer::{CAMERA_SHOWN, runs_and_copies_for_test};
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;
 pub(crate) use queue::new_command_queue;
 pub(crate) use recorder::Recorder;
 #[cfg(test)]
-pub(crate) use recorder::settle_for_test;
-pub(crate) use retire::Submission;
+pub(crate) use recorder::{record_for_test, settle_for_test};
+pub(crate) use retire::{Submission, timestamp_delta};
 
 use ash::vk;
 use metal_translate::ir::ResourceKind;
@@ -65,6 +67,11 @@ use crate::stats::{self, Counter};
 pub(crate) static TEST_RECORDED_BARRIERS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Has memory for snapshots and for what is carried to managed buffers run out.
+#[cfg(test)]
+pub(crate) static TEST_REFUSE_SNAPSHOTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The slots of each of a stage's binding tables. Index the tables by
 /// `stage_slot`.
 const SLOTS: usize = 32;
@@ -76,6 +83,8 @@ const _: () = assert!(SLOTS <= SlotSet::CAPACITY);
 #[derive(Clone, Copy)]
 struct BufferBinding {
     buffer: vk::Buffer,
+    /// Where in it the guest's buffer begins, and the binding.
+    base: u64,
     offset: u64,
     /// The offset past which the binding has no bytes.
     end: u64,
@@ -94,6 +103,7 @@ impl Default for BufferBinding {
     fn default() -> Self {
         Self {
             buffer: vk::Buffer::null(),
+            base: 0,
             offset: 0,
             end: 0,
             range: vk::WHOLE_SIZE,
@@ -271,6 +281,8 @@ pub(crate) struct CommandBuffer {
     batches: Vec<gpu::Batch>,
     /// Event values the batch now recording waits for.
     waits: Vec<(vk::Semaphore, u64)>,
+    /// `ROSEMARY_TICK_FPS`: what it takes to draw this frame again.
+    drawing: crate::redraw::Drawing,
     descriptor_pools: Vec<vk::DescriptorPool>,
     /// The sets written from those pools, by layout and contents. A set is
     /// never written again once a draw has used it, so a draw which needs the
@@ -283,6 +295,11 @@ pub(crate) struct CommandBuffer {
     arena: UploadArena,
     /// Blit sources read from host pages at commit; see [`Self::copy_source`].
     snapshots: Vec<Snapshot>,
+    own_copies: Vec<OwnCopy>,
+    /// The newest of `own_copies` of each `MTLBuffer`.
+    own_copy_at: crate::hash::FastMap<Id, usize>,
+    /// Whether it makes them, without which it is not drawn again.
+    makes_own_copies: bool,
     framebuffers: Vec<vk::Framebuffer>,
     /// Sub-encoders' secondary command buffers this one executes.
     secondaries: Vec<gpu::SecondaryContext>,
@@ -366,6 +383,9 @@ pub(crate) struct Encoder {
     /// and the buffer at its vertex slot 0, where its camera would be.
     late_warp: Option<crate::latewarp::Candidate>,
     late_warp_buffer: Id,
+    /// `ROSEMARY_TICK_FPS`: the buffers at slots 0, where cameras are, and 1,
+    /// where the places of bodies are.
+    redraw_buffers: [[Id; 2]; STAGES],
     /// The buffers at each vertex slot and their offsets, in a pass into a
     /// drawable whose overlay text a control client wants.
     overlay_buffers: Option<Box<[(Id, u64); SLOTS]>>,
@@ -792,6 +812,10 @@ impl UploadArena {
         gpu: &Gpu,
         length: u64,
     ) -> Option<(vk::Buffer, u64, *mut u8)> {
+        #[cfg(test)]
+        if TEST_REFUSE_SNAPSHOTS.load(Ordering::Acquire) {
+            return None;
+        }
         if length <= gpu::UPLOAD_CHUNK {
             return self.reserve(gpu, length);
         }
@@ -825,6 +849,20 @@ impl UploadArena {
     }
 }
 
+/// A buffer the program writes in place, as what is drawn again has it: copied
+/// into upload memory ahead of that, so the program may write to it meanwhile.
+struct OwnCopy {
+    /// The command buffer that reads it.
+    run: vk::CommandBuffer,
+    from: vk::Buffer,
+    to: vk::Buffer,
+    at: u64,
+    length: u64,
+}
+
+/// A larger buffer is read in place, or every frame would take long to copy.
+const LARGEST_OWN_COPY: u64 = 4 << 20;
+
 /// Bytes a blit reads from host pages, copied into upload memory at commit.
 struct Snapshot {
     /// The `MTLBuffer`, retained by the command buffer with the copy.
@@ -855,6 +893,7 @@ impl Default for RenderPassDescriptor {
             visibility_result_buffer: std::ptr::null_mut(),
             visibility_result_type: 0,
             render_target_array_length: 0,
+            odometer: [0; 2],
         }
     }
 }

@@ -126,6 +126,12 @@ pub fn held() -> (Vec<u32>, Vec<u8>) {
     (state.keys.keys().copied().collect(), buttons)
 }
 
+/// Whether any window's input is claimed. From any thread.
+#[inline]
+pub fn active() -> bool {
+    CLAIMED.load(Ordering::Acquire) != 0
+}
+
 /// Whether `window`'s input is claimed.
 #[inline]
 pub fn claims(window: Window) -> bool {

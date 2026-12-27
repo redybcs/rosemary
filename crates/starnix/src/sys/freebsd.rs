@@ -37,6 +37,8 @@ pub mod memory {
 
     /// Removed in FreeBSD 11, which always overcommits anonymous memory.
     pub const NORESERVE: libc::c_int = 0;
+    /// The limit inaccessible reservations count against.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
     /// `MAP_ALIGNED_SUPER` only makes promotion possible; it promises nothing.
     pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
@@ -533,6 +535,11 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+/// `renameat2` arrived in 15.0, and a build has to load on 14.
+pub fn rename_exclusive(_from: &std::ffi::CStr, _to: &std::ffi::CStr) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 // `posix_fallocate` is all there is, and it grows the file.

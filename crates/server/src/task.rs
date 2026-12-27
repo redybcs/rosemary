@@ -12,7 +12,7 @@
 //! ([`WorkView`]) and encodes completions into one ([`Sink`]), byte for byte
 //! the same as their `Wire` forms.
 
-use crate::codec::{Decoder, Encoder, Malformed, Wire};
+use crate::codec::{Decoder, Encoder, MAX_FRAME, Malformed, Wire};
 
 /// The most data one piece of work carries either way. A larger read or write
 /// is split by the server, so the handler's buffers have a fixed size.
@@ -176,10 +176,15 @@ pub enum Op<'a> {
 impl<'a> Op<'a> {
     fn take(input: &mut Decoder<'a>) -> Result<Self, Malformed> {
         Ok(match u8::take(input)? {
-            READ => Op::Read {
-                address: input.take()?,
-                size: input.take()?,
-            },
+            READ => {
+                let (address, size) = (input.take()?, input.take()?);
+                // No reply could carry it, and splitting it would cost the
+                // server memory for every piece.
+                if size > MAX_FRAME as u64 {
+                    return Err(Malformed);
+                }
+                Op::Read { address, size }
+            }
             WRITE => Op::Write {
                 address: input.take()?,
                 data: input.bytes()?,
@@ -621,6 +626,13 @@ mod tests {
         for outcome in outcomes {
             assert_eq!(decode::<TaskOutcome>(&encode(&outcome)).unwrap(), outcome);
         }
+    }
+
+    #[test]
+    fn a_read_no_reply_could_carry_is_refused_before_it_is_split() {
+        let read = |size| encode(&TaskOp::Read { address: 0, size });
+        assert!(decode::<TaskOp>(&read(MAX_FRAME as u64)).is_ok());
+        assert_eq!(decode::<TaskOp>(&read(1 << 40)), Err(Malformed));
     }
 
     #[test]

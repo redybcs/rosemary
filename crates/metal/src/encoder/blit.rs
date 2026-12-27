@@ -11,6 +11,9 @@ fn refuse(what: &str, reason: impl std::fmt::Display) {
     gpu::trace(format!("{what}: {reason}, so the copy is not recorded"));
 }
 
+/// Why a copy is refused whose buffer resolved to none.
+const UNREACHABLE: &str = "the device could not be given the buffer's memory";
+
 /// Whether a buffer holds `length` bytes from `offset`.
 fn holds(buffer: &Buffer, offset: u64, length: u64) -> bool {
     offset
@@ -18,51 +21,116 @@ fn holds(buffer: &Buffer, offset: u64, length: u64) -> bool {
         .is_some_and(|end| end <= buffer.inner.length)
 }
 
-/// The buffer layout one Metal buffer/texture copy names, as Vulkan spells it:
-/// the row length and image height in texels, and the bytes the copy reaches.
-///
-/// The two texel counts are exactly what this crate has always passed; only
-/// the byte total is new, and it exists so the caller can check the range
-/// against the buffer before `ash` hands the copy to the driver. `None` where
-/// the guest's numbers overflow or do not fit a Vulkan `uint32_t`.
-fn linear_bytes(
+/// The buffer layout one Metal buffer/texture copy names, as Vulkan spells it.
+struct LinearLayout {
+    row_texels: u32,
+    /// The rows of texels between one image and the next, where `per_image`
+    /// is unset.
+    image_rows: u32,
+    /// The bytes between images which are not a whole number of rows apart:
+    /// Vulkan cannot say so, and each is a copy of its own.
+    per_image: Option<u64>,
+    /// The bytes the copy reaches.
+    total: u64,
+}
+
+/// Lay out a copy of one `aspect` of `image`, or `None` where the guest's
+/// numbers overflow, do not fit a Vulkan `uint32_t` or overlap the images.
+fn linear_layout(
     image: &crate::gpu::GpuImage,
+    aspect: vk::ImageAspectFlags,
     size: &MtlSize,
     bytes_per_row: u64,
     bytes_per_image: u64,
-) -> Option<(u64, u64, u64)> {
+) -> Option<LinearLayout> {
     let (block_width, block_height) = gpu::block_extent(image.format);
-    let texel = u64::from(gpu::texel_size(image.format)).max(1);
+    // A buffer holds one aspect of a combined texture, packed by itself.
+    let texel = match (aspect, image.format) {
+        (vk::ImageAspectFlags::STENCIL, _) => 1,
+        (vk::ImageAspectFlags::DEPTH, vk::Format::D32_SFLOAT_S8_UINT) => 4,
+        (_, format) => u64::from(gpu::texel_size(format)).max(1),
+    };
     let row_texels = if bytes_per_row == 0 {
         size.width
     } else {
         bytes_per_row / texel * u64::from(block_width)
     };
-    let rows = if bytes_per_image == 0 || bytes_per_row == 0 {
-        size.height
-    } else {
-        bytes_per_image / bytes_per_row * u64::from(block_height)
-    };
-    u32::try_from(row_texels).ok()?;
-    u32::try_from(rows).ok()?;
-    // What the copy above addresses: the slices before the last one are a
-    // whole `rows` of blocks each, and the last reaches only the region's own
-    // height. Each step is checked, because every input is a guest
-    // `NSUInteger`.
+    // The last image reaches only the region's own height, and its last row
+    // only the region's own width. Each step is checked, because every input
+    // is a guest `NSUInteger`.
     let row_bytes = row_texels
         .max(size.width)
+        .max(1)
         .div_ceil(u64::from(block_width))
         .checked_mul(texel)?;
-    let slice_rows = rows.max(size.height).div_ceil(u64::from(block_height));
-    let last_rows = size.height.max(1).div_ceil(u64::from(block_height));
-    let total = size
-        .depth
+    let rows = size.height.max(1).div_ceil(u64::from(block_height));
+    let last_row = size
+        .width
         .max(1)
-        .checked_sub(1)?
-        .checked_mul(slice_rows)?
-        .checked_add(last_rows)?
-        .checked_mul(row_bytes)?;
-    Some((row_texels, rows, total))
+        .div_ceil(u64::from(block_width))
+        .checked_mul(texel)?;
+    let tight_image = rows.checked_mul(row_bytes)?;
+    // Metal reads `bytesPerImage` only where there is more than one image.
+    let image_bytes = if bytes_per_image != 0 && size.depth > 1 {
+        bytes_per_image
+    } else {
+        tight_image
+    };
+    // Metal wants whole texels between images, as Vulkan does.
+    if image_bytes < tight_image || image_bytes % texel != 0 {
+        return None;
+    }
+    let image_rows = (image_bytes / row_bytes).checked_mul(u64::from(block_height))?;
+    let total = image_bytes
+        .checked_mul(size.depth.max(1) - 1)?
+        .checked_add(tight_image - row_bytes)?
+        .checked_add(last_row)?;
+    Some(LinearLayout {
+        row_texels: u32::try_from(row_texels).ok()?,
+        image_rows: u32::try_from(image_rows).ok()?,
+        per_image: (image_bytes % row_bytes != 0).then_some(image_bytes),
+        total,
+    })
+}
+
+impl LinearLayout {
+    /// The Vulkan copies between a buffer from `offset` and `region` of an
+    /// image: one, unless each image needs its own.
+    fn copies(
+        &self,
+        offset: u64,
+        aspect: vk::ImageAspectFlags,
+        region: &gpu::CheckedRegion,
+    ) -> impl Iterator<Item = vk::BufferImageCopy> {
+        let [x, y, z] = region.origin.map(|axis| axis as i32);
+        let [width, height, depth] = region.size;
+        let (copies, step, depth) = match self.per_image {
+            Some(step) => (depth, step, 1),
+            None => (1, 0, depth),
+        };
+        let copy = vk::BufferImageCopy::default()
+            .buffer_row_length(self.row_texels)
+            .buffer_image_height(self.image_rows)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: aspect,
+                mip_level: region.level,
+                base_array_layer: region.slice,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth,
+            });
+        (0..copies).map(move |at| {
+            copy.buffer_offset(offset + u64::from(at) * step)
+                .image_offset(vk::Offset3D {
+                    x,
+                    y,
+                    z: z + at as i32,
+                })
+        })
+    }
 }
 
 /// `-synchronizeResource:`: the CPU's copy of a managed buffer takes what the
@@ -79,12 +147,16 @@ fn record_synchronize_resource(encoder: &mut Encoder, resource: Id) {
         return;
     }
     let command = encoder.command();
+    command.leave_redrawing();
     // SAFETY: a buffer of this crate's, checked above.
     let buffer = unsafe { object::body::<Buffer>(resource) };
     let Some((device, length)) = buffer.device_copy() else {
         return;
     };
     let (host, offset) = buffer.host_range(0, length);
+    if host == vk::Buffer::null() {
+        return refuse("synchronizeResource:", UNREACHABLE);
+    }
     let region = vk::BufferCopy::default()
         .src_offset(0)
         .dst_offset(offset)
@@ -150,6 +222,7 @@ fn record_copy_buffer_to_buffer(
         return;
     }
     let command = encoder.command();
+    command.leave_redrawing();
     // SAFETY: only buffers of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -170,7 +243,13 @@ fn record_copy_buffer_to_buffer(
     // Destination first: a copy within one buffer imports it, so the source
     // is then read on the device rather than snapshotted.
     let (to, destination_offset) = to.device_range(destination_offset, size);
+    if to == vk::Buffer::null() {
+        return refuse("copyFromBuffer:toBuffer:", UNREACHABLE);
+    }
     let (from, source_offset) = command.copy_source(source, source_offset, size);
+    if from == vk::Buffer::null() {
+        return refuse("copyFromBuffer:toBuffer:", UNREACHABLE);
+    }
     let region = vk::BufferCopy::default()
         .src_offset(source_offset)
         .dst_offset(destination_offset)
@@ -220,18 +299,18 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture(
     }
 }
 
-/// The aspect of `image` a copy with these `MTLBlitOption`s names: a
-/// combined depth/stencil texture is copied one aspect at a time.
-fn blit_aspect(image: &crate::gpu::GpuImage, options: u64) -> vk::ImageAspectFlags {
+/// The one aspect of `image` a copy with these `MTLBlitOption`s names. Metal
+/// has a copy of a combined depth/stencil texture name exactly one of them.
+fn blit_aspect(image: &crate::gpu::GpuImage, options: u64) -> Option<vk::ImageAspectFlags> {
     const DEPTH_FROM_DEPTH_STENCIL: u64 = 1;
     const STENCIL_FROM_DEPTH_STENCIL: u64 = 2;
-    if options & DEPTH_FROM_DEPTH_STENCIL != 0 {
-        vk::ImageAspectFlags::DEPTH
-    } else if options & STENCIL_FROM_DEPTH_STENCIL != 0 {
-        vk::ImageAspectFlags::STENCIL
-    } else {
-        image.aspect
-    }
+    let aspect = match options & (DEPTH_FROM_DEPTH_STENCIL | STENCIL_FROM_DEPTH_STENCIL) {
+        0 => image.aspect,
+        DEPTH_FROM_DEPTH_STENCIL => vk::ImageAspectFlags::DEPTH,
+        STENCIL_FROM_DEPTH_STENCIL => vk::ImageAspectFlags::STENCIL,
+        _ => return None,
+    };
+    (aspect.as_raw().is_power_of_two() && image.aspect.contains(aspect)).then_some(aspect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -286,6 +365,7 @@ fn record_copy_buffer_to_texture_options(
         return;
     }
     let command = encoder.command();
+    command.leave_redrawing();
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -305,14 +385,23 @@ fn record_copy_buffer_to_texture_options(
         Ok(checked) => checked,
         Err(reason) => return refuse("copyFromBuffer:toTexture:", reason),
     };
-    let Some((row_texels, rows, total)) =
-        linear_bytes(&to.image, &size, bytes_per_row, bytes_per_image)
+    let Some(aspect) = blit_aspect(&to.image, options) else {
+        return refuse(
+            "copyFromBuffer:toTexture:",
+            format!(
+                "options {options:#x} do not name one aspect of a {:?} texture",
+                to.image.format
+            ),
+        );
+    };
+    let Some(layout) = linear_layout(&to.image, aspect, &size, bytes_per_row, bytes_per_image)
     else {
         return refuse(
             "copyFromBuffer:toTexture:",
             format!("{bytes_per_row} bytes a row and {bytes_per_image} an image"),
         );
     };
+    let total = layout.total;
     if !holds(from, source_offset, total) {
         return refuse(
             "copyFromBuffer:toTexture:",
@@ -323,27 +412,9 @@ fn record_copy_buffer_to_texture_options(
         );
     }
     let (buffer, source_offset) = command.copy_source(source, source_offset, total);
-    let aspect = blit_aspect(&to.image, options);
-    let region = vk::BufferImageCopy::default()
-        .buffer_offset(source_offset)
-        .buffer_row_length(row_texels as u32)
-        .buffer_image_height(rows as u32)
-        .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: aspect,
-            mip_level: checked.level,
-            base_array_layer: checked.slice,
-            layer_count: 1,
-        })
-        .image_offset(vk::Offset3D {
-            x: checked.origin[0] as i32,
-            y: checked.origin[1] as i32,
-            z: checked.origin[2] as i32,
-        })
-        .image_extent(vk::Extent3D {
-            width: checked.size[0],
-            height: checked.size[1],
-            depth: checked.size[2],
-        });
+    if buffer == vk::Buffer::null() {
+        return refuse("copyFromBuffer:toTexture:", UNREACHABLE);
+    }
     encoder.track_copy(
         Operand::Buffer(buffer, source_offset, total),
         Operand::Texture(
@@ -354,13 +425,15 @@ fn record_copy_buffer_to_texture_options(
     );
     // SAFETY: recording into this command buffer; the image is in GENERAL.
     encoder.record_named("blit copyBufferToTexture", || unsafe {
-        command.gpu.device.cmd_copy_buffer_to_image(
-            command.command_buffer,
-            buffer,
-            to.image.image,
-            vk::ImageLayout::GENERAL,
-            &[region],
-        );
+        for copy in layout.copies(source_offset, aspect, &checked) {
+            command.gpu.device.cmd_copy_buffer_to_image(
+                command.command_buffer,
+                buffer,
+                to.image.image,
+                vk::ImageLayout::GENERAL,
+                &[copy],
+            );
+        }
     });
 }
 
@@ -448,6 +521,7 @@ fn record_copy_texture_to_buffer_options(
         return;
     }
     let command = encoder.command();
+    command.leave_redrawing();
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
@@ -467,14 +541,23 @@ fn record_copy_texture_to_buffer_options(
         Ok(checked) => checked,
         Err(reason) => return refuse("copyFromTexture:toBuffer:", reason),
     };
-    let Some((row_texels, rows, total)) =
-        linear_bytes(&from.image, &size, bytes_per_row, bytes_per_image)
+    let Some(aspect) = blit_aspect(&from.image, options) else {
+        return refuse(
+            "copyFromTexture:toBuffer:",
+            format!(
+                "options {options:#x} do not name one aspect of a {:?} texture",
+                from.image.format
+            ),
+        );
+    };
+    let Some(layout) = linear_layout(&from.image, aspect, &size, bytes_per_row, bytes_per_image)
     else {
         return refuse(
             "copyFromTexture:toBuffer:",
             format!("{bytes_per_row} bytes a row and {bytes_per_image} an image"),
         );
     };
+    let total = layout.total;
     if !holds(to, destination_offset, total) {
         return refuse(
             "copyFromTexture:toBuffer:",
@@ -485,27 +568,9 @@ fn record_copy_texture_to_buffer_options(
         );
     }
     let (buffer, destination_offset) = to.device_range(destination_offset, total);
-    let aspect = blit_aspect(&from.image, options);
-    let region = vk::BufferImageCopy::default()
-        .buffer_offset(destination_offset)
-        .buffer_row_length(row_texels as u32)
-        .buffer_image_height(rows as u32)
-        .image_subresource(vk::ImageSubresourceLayers {
-            aspect_mask: aspect,
-            mip_level: checked.level,
-            base_array_layer: checked.slice,
-            layer_count: 1,
-        })
-        .image_offset(vk::Offset3D {
-            x: checked.origin[0] as i32,
-            y: checked.origin[1] as i32,
-            z: checked.origin[2] as i32,
-        })
-        .image_extent(vk::Extent3D {
-            width: checked.size[0],
-            height: checked.size[1],
-            depth: checked.size[2],
-        });
+    if buffer == vk::Buffer::null() {
+        return refuse("copyFromTexture:toBuffer:", UNREACHABLE);
+    }
     encoder.track_copy(
         Operand::Texture(
             source,
@@ -516,13 +581,15 @@ fn record_copy_texture_to_buffer_options(
     );
     // SAFETY: recording into this command buffer; the image is in GENERAL.
     encoder.record_named("blit copyTextureToBuffer", || unsafe {
-        command.gpu.device.cmd_copy_image_to_buffer(
-            command.command_buffer,
-            from.image.image,
-            vk::ImageLayout::GENERAL,
-            buffer,
-            &[region],
-        );
+        for copy in layout.copies(destination_offset, aspect, &checked) {
+            command.gpu.device.cmd_copy_image_to_buffer(
+                command.command_buffer,
+                from.image.image,
+                vk::ImageLayout::GENERAL,
+                buffer,
+                &[copy],
+            );
+        }
     });
 }
 
@@ -548,7 +615,11 @@ pub(super) unsafe extern "C" fn copy_texture_slices(
     let origin = MtlOrigin { x: 0, y: 0, z: 0 };
     for level in 0..level_count {
         let [width, height, depth] = from.image.level_extent((source_level + level) as u32);
-        let size = MtlSize { width: width.into(), height: height.into(), depth: depth.into() };
+        let size = MtlSize {
+            width: width.into(),
+            height: height.into(),
+            depth: depth.into(),
+        };
         for slice in 0..slice_count {
             unsafe {
                 copy_texture_to_texture(
@@ -686,6 +757,10 @@ fn record_copy_texture_to_texture(
         });
     let extent = region.extent;
     let copied = [extent.width, extent.height, extent.depth];
+    let all = |image: &crate::gpu::GpuImage| {
+        (image.levels, image.layers) == (1, 1) && copied == image.level_extent(0)
+    };
+    command.redraw_copy(from.image.image, to.image.image, all(&to.image));
     encoder.track_copy(
         Operand::Texture(
             source,
@@ -730,22 +805,22 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
     if image.is_texture_buffer() {
         return gpu::trace("generateMipmapsForTexture: of a texture buffer, which has no image");
     }
+    command.redraw_copy(image.image.image, image.image.image, true);
     let whole = Operand::Texture(texture, image.image.image, Texels::all(&image.image));
     encoder.track_copy(whole, whole);
     let device = &command.gpu.device;
     let vk_command = command.command_buffer;
-    let mut width = image.image.width as i32;
-    let mut height = image.image.height as i32;
     let (base, layer) = (image.image.base_level, image.image.base_layer);
-    width = (width >> base).max(1);
-    height = (height >> base).max(1);
+    // The far corner of a level, whose depth is one but for a 3D texture.
+    let corner = |level: u32| {
+        let [x, y, z] = image.image.level_extent(level).map(|axis| axis as i32);
+        vk::Offset3D { x, y, z }
+    };
     for level in base + 1..base + image.image.levels {
         if level > base + 1 {
             // Each level is made from the one the last blit made.
             command.order_copies();
         }
-        let next_width = (width / 2).max(1);
-        let next_height = (height / 2).max(1);
         let blit = vk::ImageBlit::default()
             .src_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: image.image.aspect,
@@ -753,28 +828,14 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
                 base_array_layer: layer,
                 layer_count: image.image.layers,
             })
-            .src_offsets([
-                vk::Offset3D { x: 0, y: 0, z: 0 },
-                vk::Offset3D {
-                    x: width,
-                    y: height,
-                    z: 1,
-                },
-            ])
+            .src_offsets([vk::Offset3D::default(), corner(level - 1)])
             .dst_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: image.image.aspect,
                 mip_level: level,
                 base_array_layer: layer,
                 layer_count: image.image.layers,
             })
-            .dst_offsets([
-                vk::Offset3D { x: 0, y: 0, z: 0 },
-                vk::Offset3D {
-                    x: next_width,
-                    y: next_height,
-                    z: 1,
-                },
-            ]);
+            .dst_offsets([vk::Offset3D::default(), corner(level)]);
         // SAFETY: recording into this command buffer; the image is in GENERAL.
         encoder.record_named("blit generateMipmaps", || unsafe {
             device.cmd_blit_image(
@@ -787,7 +848,5 @@ fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
                 vk::Filter::LINEAR,
             );
         });
-        width = next_width;
-        height = next_height;
     }
 }

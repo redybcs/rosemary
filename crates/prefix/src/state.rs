@@ -123,9 +123,7 @@ impl State {
 
     /// Write atomically: a state file is what says a prefix exists at all.
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
-        let staged = path.with_extension("yaml.new");
-        std::fs::write(&staged, self.render())?;
-        std::fs::rename(staged, path)
+        crate::provision::write_atomically(path, self.render().as_bytes())
     }
 }
 

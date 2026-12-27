@@ -7,6 +7,18 @@ struct Rejected;
 impl Encoder {
     pub(super) fn new(command_buffer: Id, kind: Kind) -> Box<Self> {
         stats::count(Counter::Encoders);
+        if kind != Kind::Render && crate::redraw::on() {
+            // SAFETY: the caller has this command buffer's recorder half.
+            unsafe { CommandBuffer::of(command_buffer) }.leave_redrawing();
+        }
+        crate::capture::note(|| {
+            let kind = match kind {
+                Kind::Render => "render",
+                Kind::Compute => "compute",
+                Kind::Blit => "blit",
+            };
+            format!("{kind} encoder on {command_buffer:p}")
+        });
         if kind == Kind::Compute {
             // Dispatches are not tracked by what they touch, so they wait for
             // all the work before them. Blits wait copy by copy.
@@ -48,6 +60,7 @@ impl Encoder {
             capture_buffers: Vec::new(),
             late_warp: None,
             late_warp_buffer: std::ptr::null_mut(),
+            redraw_buffers: [[std::ptr::null_mut(); 2]; STAGES],
             overlay_buffers: None,
             visibility: None,
             visibility_run: None,
@@ -384,8 +397,10 @@ impl Encoder {
         } else {
             ARGUMENT_HANDLE_SIZE
         };
-        let start = parent.offset.checked_add(u64::from(at))?;
-        if parent.object.is_null() || start.checked_add(u64::from(width))? > parent.end {
+        // Where the guest has it, which may not be where the device reads it.
+        let start = (parent.offset - parent.base).checked_add(u64::from(at))?;
+        let end = parent.end - parent.base;
+        if parent.object.is_null() || start.checked_add(u64::from(width))? > end {
             return None;
         }
         let buffer = unsafe { object::body_ref::<Buffer>(parent.object) };
@@ -590,10 +605,15 @@ impl Encoder {
                 let bound = match indirect {
                     Some((id, offset)) if !id.is_null() => {
                         let body = unsafe { object::body_ref::<Buffer>(id) };
+                        let (buffer, base) = self
+                            .command()
+                            .own_copy(id)
+                            .unwrap_or_else(|| (body.device_buffer(), 0));
                         BufferBinding {
-                            buffer: body.device_buffer(),
-                            offset,
-                            end: body.inner.length,
+                            buffer,
+                            base,
+                            offset: base + offset,
+                            end: base + body.inner.length,
                             object: id,
                             ..Default::default()
                         }

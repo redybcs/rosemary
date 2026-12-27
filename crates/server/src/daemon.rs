@@ -29,7 +29,11 @@ const OUTSIDER_GRACE: Duration = Duration::from_secs(3);
 const LAUNCHD_GRACE: Duration = Duration::from_secs(30);
 /// How long what is left once launchd is gone has before SIGKILL.
 const DRAIN_GRACE: Duration = Duration::from_secs(3);
-/// How long a new server waits for whoever holds the lock to listen or let go.
+/// The longest a shutdown takes, by the waits in [`Shutdown::step`].
+pub(crate) const SHUTDOWN_LIMIT: Duration = Duration::from_secs(
+    OUTSIDER_GRACE.as_secs() * 2 + LAUNCHD_GRACE.as_secs() + DRAIN_GRACE.as_secs() * 2,
+);
+/// How long a new server waits for a lock whose holder does not listen.
 const HANDOVER: Duration = Duration::from_secs(5);
 
 /// The prefix's launchd, which the server starts before any guest runs.
@@ -70,8 +74,8 @@ pub fn run(options: &Options) -> io::Result<Outcome> {
     let deadline = Instant::now() + HANDOVER;
     // SAFETY: a valid descriptor this function owns for as long as it serves.
     while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        // A holder that does not listen may be on its way out, and leaving the
-        // prefix to it would leave the prefix without a server.
+        // A holder that does not listen is about to, or is on its way out and
+        // must be replaced: its clients are waiting for this server.
         if UnixStream::connect(&socket).is_ok() || Instant::now() >= deadline {
             return Ok(Outcome::AlreadyRunning);
         }
@@ -503,12 +507,16 @@ fn answer(
                     application.pid
                 ));
             }
-            match starnix::process::identity(application.pid) {
-                Some(identity) => {
-                    Reply::Launch(shared.registry().launch(application, launch, identity))
-                }
-                None => Reply::Refused(format!("pid {} is not running", application.pid)),
+            let pid = application.pid;
+            let Some(identity) = starnix::process::identity(pid) else {
+                return Reply::Refused(format!("pid {pid} is not running"));
+            };
+            let mut registry = shared.registry();
+            if turned_away(pid, &mut registry, shared) {
+                return Reply::ShuttingDown;
             }
+            let imaged = state.checked_in == Some(pid);
+            Reply::Launch(registry.launch(application, launch, identity, imaged))
         }
         Request::Applications { identifier } => {
             Reply::Applications(shared.registry().applications(identifier.as_deref()))
@@ -620,6 +628,12 @@ fn perform(shared: &Shared, pid: i32, image: u64, op: TaskOp) -> TaskOutcome {
     }
 }
 
+/// Whether `pid` is new to a prefix that is shutting down, which only takes
+/// launchd's own from then on.
+fn turned_away(pid: i32, registry: &mut Registry, shared: &Shared) -> bool {
+    shared.stopping.load(Ordering::Relaxed) && !registry.in_launchd_tree(pid)
+}
+
 fn check_in(
     checkin: Checkin,
     identity: Identity,
@@ -631,18 +645,15 @@ fn check_in(
     let serviceable = checkin.serviceable;
     let (credentials, system, image) = {
         let mut registry = shared.registry();
+        // Before it is recorded, or the shutdown would signal it.
+        if turned_away(pid, &mut registry, shared) {
+            return Reply::ShuttingDown;
+        }
         let credentials = registry.checkin(pid, id, checkin, identity);
         let image = registry.image(pid).unwrap_or(0);
         (credentials, registry.is_system(pid), image)
     };
     shared.mailboxes.open(pid, image, serviceable);
-    if !system && shared.stopping.load(Ordering::Relaxed) {
-        shared.registry().forget(pid);
-        return match shared.shutdown.load(Ordering::Relaxed) {
-            true => Reply::Refused("the prefix is shutting down".into()),
-            false => Reply::Leaving,
-        };
-    }
     state.checked_in = Some(pid);
     if system && !state.system {
         state.system = true;

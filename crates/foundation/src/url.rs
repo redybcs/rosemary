@@ -778,7 +778,7 @@ unsafe extern "C" fn set_resource_value(
 ///
 /// URLs in this runtime are stored already resolved, so a "relative" URL is
 /// resolved at construction and `-baseURL` is always nil.
-fn resolve_reference(base: &corefoundation::url::Contents, reference: &str) -> String {
+pub(crate) fn resolve_reference(base: &corefoundation::url::Contents, reference: &str) -> String {
     let has_scheme = {
         let probe = corefoundation::url::Contents::probe(reference);
         !probe.is_empty()

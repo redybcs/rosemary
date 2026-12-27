@@ -12,7 +12,7 @@ use objc::sel::Sel;
 use crate::compositor::{Command, Event, Monitor};
 use crate::engine::{self, Block, Engine, HostBlock};
 use crate::wpe::{self, Ptr};
-use crate::{clipboard, configuration, keys, send};
+use crate::{clipboard, configuration, data_store, keys, send};
 
 pub(crate) mod bridged;
 
@@ -40,6 +40,7 @@ struct View {
     ui_delegate: Weak,
     /// The `WKNavigation` of the load in progress, retained.
     navigation: usize,
+    document: Document,
     /// The size, scale, suspension and display last sent to the compositor.
     configured: Option<Configured>,
     draws_background: bool,
@@ -57,6 +58,37 @@ struct View {
     allows_link_preview: bool,
     /// Set for a view the bridge shows, which has no `page`.
     bridged: Option<bridged::Page>,
+}
+
+/// The document a view shows, followed through the loads and responses WPE
+/// WebKit reports.
+#[derive(Default)]
+struct Document {
+    /// `webkit_web_view_get_uri` answers the next address while that loads.
+    address: String,
+    /// The address of a main document which has answered but not committed.
+    arriving: Option<String>,
+}
+
+impl Document {
+    fn respond(&mut self, url: &str, main: bool) {
+        if main {
+            self.arriving = Some(url.to_string());
+        }
+    }
+
+    /// `current` is the view's own address, which is only used for a document
+    /// that came without a response, as one from the history does.
+    fn load(&mut self, event: c_int, current: &str) {
+        match event {
+            wpe::LOAD_STARTED => self.arriving = None,
+            wpe::LOAD_COMMITTED => {
+                let arrived = self.arriving.take();
+                self.address = arrived.unwrap_or_else(|| current.to_string());
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -275,30 +307,22 @@ fn message_class() -> &'static Class {
 /// The `WKScriptMessage` for a page's message to handler `name`, from the
 /// first view showing pages through `manager`.
 ///
-/// WPE WebKit does not say which view or frame posted it; views that share a
-/// manager share a content controller, and the main frame is the sender for
-/// the bridges that use this.
-pub(crate) fn script_message(manager: usize, name: &str, body: Id) -> Id {
-    let view = VIEWS.with(|views| {
+/// WPE WebKit does not say which view posted it; views that share a manager
+/// share a content controller. `address` is the main frame's, or `None` for a
+/// message from any other frame.
+pub(crate) fn script_message(manager: usize, address: Option<&str>, name: &str, body: Id) -> Id {
+    let object = VIEWS.with(|views| {
         views
             .borrow()
             .iter()
             // SAFETY: each view's retained configuration.
             .find(|v| unsafe { configuration::existing_manager(v.configuration as Id) } == manager)
-            .map(|v| (v.object, v.page))
+            .map(|v| v.object)
     });
-    let (object, page) = view.unwrap_or_default();
-    let url = match engine::get() {
-        // SAFETY: the view's own widget; the string is the view's.
-        Some(engine) if page != 0 => unsafe {
-            wpe::text((engine.api.webkit_web_view_get_uri)(page as Ptr))
-        },
-        _ => String::new(),
-    };
-    message_object(object as Id, &url, name, body)
+    message_object(object.unwrap_or_default() as Id, address, name, body)
 }
 
-fn message_object(object: Id, url: &str, name: &str, body: Id) -> Id {
+fn message_object(object: Id, address: Option<&str>, name: &str, body: Id) -> Id {
     let body = match body.is_null() {
         // A page that posts `null` or `undefined`, which WebKit hands over as
         // `NSNull`.
@@ -309,11 +333,17 @@ fn message_object(object: Id, url: &str, name: &str, body: Id) -> Id {
         }
         false => body,
     };
+    let frame = match address {
+        Some(address) => frame_info(&guest_url(address), true),
+        // FIXME (ACCURACY): a subframe's address is not known, and any it gave
+        // could be a lie, so its origin is the empty one of an opaque frame.
+        None => frame_info("", false),
+    };
     autoreleased(
         message_class(),
         ScriptMessage {
             name: name.to_string(),
-            objects: Owned::new(&[body, object, frame_info(&guest_url(url), true)]),
+            objects: Owned::new(&[body, object, frame]),
         },
     )
 }
@@ -475,35 +505,39 @@ unsafe extern "C" fn zero(_receiver: Id, _sel: Sel) -> isize {
     0
 }
 
-/// The `WKNavigationAction` for a WPE WebKit navigation action.
-///
-/// WPE WebKit does not say which frame started a navigation or which it
-/// targets. The source is taken to be the main frame showing the page that is
-/// loaded, which is right for the navigations a page's own script starts - the
-/// hidden-iframe messages Studio's bridge sends among them - and the target to
-/// be the main frame unless the action opens a window.
+/// The address a WPE WebKit navigation action goes to, and its type.
 ///
 /// # Safety
 ///
 /// `action` must be a live `WebKitNavigationAction`.
-unsafe fn navigation_action(engine: &Engine, page: Ptr, action: Ptr, new_window: bool) -> Id {
-    let api = engine.api;
-    // SAFETY: the caller's obligation; the strings belong to the action and
-    // the view.
-    let (url, kind, page) = unsafe {
+unsafe fn action_parts(api: &wpe::Api, action: Ptr) -> (String, i64) {
+    // SAFETY: the caller's obligation; the string belongs to the action.
+    unsafe {
         let request = (api.webkit_navigation_action_get_request)(action);
         (
             wpe::text((api.webkit_uri_request_get_uri)(request)),
-            (api.webkit_navigation_action_get_navigation_type)(action),
-            wpe::text((api.webkit_web_view_get_uri)(page)),
+            i64::from((api.webkit_navigation_action_get_navigation_type)(action)),
         )
-    };
+    }
+}
+
+/// The `WKNavigationAction` for a navigation of view `id` to `url`.
+///
+/// FIXME (ACCURACY): WPE WebKit does not say which frame started a navigation
+/// or which it targets. The source has the page's address, which is right for
+/// the hidden-iframe messages Studio's bridge sends, but is not called the main
+/// frame once there is a page, since it may be embedded in it. The target is
+/// called the main frame unless the action opens a window, so that a program's
+/// rules for a page's address hold for a subframe's too.
+fn navigation_action(id: usize, url: &str, kind: i64, new_window: bool) -> Id {
+    let url = guest_url(url);
+    let page = with_view(id, |v| v.document.address.clone()).unwrap_or_default();
     let source_url = match page.is_empty() || page == "about:blank" {
-        true => url.as_str(),
-        false => page.as_str(),
+        true => url.clone(),
+        false => guest_url(&page),
     };
     let request = foundation::urlsession::request_for(&url);
-    let source = frame_info(source_url, true);
+    let source = frame_info(&source_url, page.is_empty());
     let mut objects = vec![request, source];
     if !new_window {
         objects.push(frame_info(&url, true));
@@ -511,7 +545,7 @@ unsafe fn navigation_action(engine: &Engine, page: Ptr, action: Ptr, new_window:
     autoreleased(
         action_class(),
         NavigationAction {
-            navigation_type: navigation_type(i64::from(kind)),
+            navigation_type: navigation_type(kind),
             objects: Owned::new(&objects),
         },
     )
@@ -591,7 +625,7 @@ fn delegates(id: usize) -> Option<Delegates> {
     })
 }
 
-unsafe extern "C" fn decide_policy(page: Ptr, decision: Ptr, kind: c_int, data: Ptr) -> c_int {
+unsafe extern "C" fn decide_policy(_page: Ptr, decision: Ptr, kind: c_int, data: Ptr) -> c_int {
     let (Some(engine), Some(view)) = (engine::get(), delegates(data as usize)) else {
         return 0;
     };
@@ -600,11 +634,10 @@ unsafe extern "C" fn decide_policy(page: Ptr, decision: Ptr, kind: c_int, data: 
         wpe::POLICY_DECISION_NAVIGATION_ACTION | wpe::POLICY_DECISION_NEW_WINDOW_ACTION => {
             const SELECTOR: &str = "webView:decidePolicyForNavigationAction:decisionHandler:";
             // SAFETY: a navigation decision, with its action.
-            let (action, url) = unsafe {
+            let (url, navigation) = unsafe {
                 let action =
                     (api.webkit_navigation_policy_decision_get_navigation_action)(decision);
-                let request = (api.webkit_navigation_action_get_request)(action);
-                (action, wpe::text((api.webkit_uri_request_get_uri)(request)))
+                action_parts(api, action)
             };
             if engine::tracing() {
                 eprintln!("rosemary: webkit: navigation to {url}");
@@ -612,15 +645,12 @@ unsafe extern "C" fn decide_policy(page: Ptr, decision: Ptr, kind: c_int, data: 
             if !engine::responds(view.navigation, SELECTOR) {
                 return 0;
             }
-            // SAFETY: the action belongs to the decision, live for this call.
-            let object = unsafe {
-                navigation_action(
-                    engine,
-                    page,
-                    action,
-                    kind == wpe::POLICY_DECISION_NEW_WINDOW_ACTION,
-                )
-            };
+            let object = navigation_action(
+                data as usize,
+                &url,
+                navigation,
+                kind == wpe::POLICY_DECISION_NEW_WINDOW_ACTION,
+            );
             let handler = decision_handler(engine, decision, url);
             // SAFETY: the delegate answers the selector, whose prototype this is.
             unsafe {
@@ -631,9 +661,6 @@ unsafe extern "C" fn decide_policy(page: Ptr, decision: Ptr, kind: c_int, data: 
         }
         wpe::POLICY_DECISION_RESPONSE => {
             const SELECTOR: &str = "webView:decidePolicyForNavigationResponse:decisionHandler:";
-            if !engine::responds(view.navigation, SELECTOR) {
-                return 0;
-            }
             // SAFETY: a response decision, with its response.
             let (url, status, main) = unsafe {
                 let response = (api.webkit_response_policy_decision_get_response)(decision);
@@ -644,6 +671,10 @@ unsafe extern "C" fn decide_policy(page: Ptr, decision: Ptr, kind: c_int, data: 
                         != 0,
                 )
             };
+            with_view(data as usize, |v| v.document.respond(&url, main));
+            if !engine::responds(view.navigation, SELECTOR) {
+                return 0;
+            }
             let response = foundation::urlsession::http_response(&url, status as u16, Vec::new());
             let object = autoreleased(
                 response_class(),
@@ -696,20 +727,19 @@ fn finish_navigation(id: usize) {
 
 unsafe extern "C" fn load_changed(page: Ptr, event: c_int, data: Ptr) {
     let id = data as usize;
-    let Some(view) = delegates(id) else {
+    let (Some(engine), Some(view)) = (engine::get(), delegates(id)) else {
         return;
     };
-    if engine::tracing()
-        && let Some(engine) = engine::get()
-    {
-        // SAFETY: the view the signal is about.
-        let url = unsafe { wpe::text((engine.api.webkit_web_view_get_uri)(page)) };
+    // SAFETY: the view the signal is about.
+    let url = unsafe { wpe::text((engine.api.webkit_web_view_get_uri)(page)) };
+    if engine::tracing() {
         eprintln!("rosemary: webkit: load event {event} for {url}");
     }
-    load_event(&view, id, event);
+    load_event(&view, id, event, &url);
 }
 
-fn load_event(view: &Delegates, id: usize, event: c_int) {
+fn load_event(view: &Delegates, id: usize, event: c_int, url: &str) {
+    with_view(id, |v| v.document.load(event, url));
     match event {
         wpe::LOAD_STARTED => notify(view, id, "webView:didStartProvisionalNavigation:"),
         wpe::LOAD_COMMITTED => {
@@ -838,7 +868,7 @@ fn content_process_terminated(view: &Delegates) {
 /// A page asked for a new window. The UI delegate is asked for a view, as
 /// WebKit asks it; whatever it answers, no view is attached to the page, since
 /// a WPE view cannot be related to one the guest made.
-unsafe extern "C" fn create(page: Ptr, action: Ptr, data: Ptr) -> Ptr {
+unsafe extern "C" fn create(_page: Ptr, action: Ptr, data: Ptr) -> Ptr {
     let (Some(engine), Some(view)) = (engine::get(), delegates(data as usize)) else {
         return std::ptr::null_mut();
     };
@@ -846,7 +876,8 @@ unsafe extern "C" fn create(page: Ptr, action: Ptr, data: Ptr) -> Ptr {
         "webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:";
     if engine::responds(view.ui, SELECTOR) {
         // SAFETY: the action is live for the signal's duration.
-        let action = unsafe { navigation_action(engine, page, action, true) };
+        let (url, kind) = unsafe { action_parts(engine.api, action) };
+        let action = navigation_action(data as usize, &url, kind, true);
         ask_for_new_window(&view, action);
     }
     std::ptr::null_mut()
@@ -1058,6 +1089,9 @@ unsafe fn make_page(engine: &Engine, configuration: Id, id: usize) -> Ptr {
     let controller = unsafe { configuration::controller_of(configuration) };
     // SAFETY: a content controller.
     let manager = unsafe { configuration::manager(controller, engine) };
+    // SAFETY: a configuration, and the data store it has retained.
+    let session =
+        unsafe { data_store::session(configuration::data_store_of(configuration), engine) };
     // SAFETY: three construct-only properties of `WebKitWebView` with objects
     // of their types, then the terminating NULL.
     let page = unsafe {
@@ -1066,7 +1100,7 @@ unsafe fn make_page(engine: &Engine, configuration: Id, id: usize) -> Ptr {
             c"display".as_ptr(),
             engine.display as Ptr,
             c"network-session".as_ptr(),
-            engine.session as Ptr,
+            session,
             c"user-content-manager".as_ptr(),
             manager,
             std::ptr::null::<c_char>(),
@@ -1251,6 +1285,10 @@ unsafe extern "C" fn init_with_frame_configuration(
     let mut surface = None;
     // WebKit1's view is built on this one's WebKit page, so it stays.
     let bridge = crate::bridge::get().filter(|_| !crate::legacy::is_web_view(receiver));
+    if bridge.is_some() {
+        // SAFETY: a configuration, and the data store it has retained.
+        unsafe { data_store::warn_if_shared(configuration::data_store_of(configuration)) };
+    }
     if bridge.is_none()
         && let Some(engine) = engine::get()
     {
@@ -1279,6 +1317,7 @@ unsafe extern "C" fn init_with_frame_configuration(
             navigation_delegate: Weak::new(),
             ui_delegate: Weak::new(),
             navigation: 0,
+            document: Document::default(),
             configured: None,
             draws_background: true,
             modifier_flags: 0,
@@ -2326,6 +2365,221 @@ pub fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_load_does_not_lend_its_address() {
+        let mut document = Document::default();
+        document.load(wpe::LOAD_STARTED, "https://evil.example/");
+        document.respond("https://evil.example/", true);
+        document.load(wpe::LOAD_COMMITTED, "https://evil.example/");
+        document.load(wpe::LOAD_FINISHED, "https://evil.example/");
+        document.load(wpe::LOAD_STARTED, "https://trusted.example/");
+        document.respond("https://trusted.example/", true);
+        assert_eq!(document.address, "https://evil.example/");
+        document.load(wpe::LOAD_COMMITTED, "https://trusted.example/");
+        assert_eq!(document.address, "https://trusted.example/");
+        // Back again, which nothing answers; a subframe's response is not one.
+        document.load(wpe::LOAD_STARTED, "https://evil.example/");
+        document.respond("https://trusted.example/", false);
+        document.load(wpe::LOAD_COMMITTED, "https://evil.example/");
+        assert_eq!(document.address, "https://evil.example/");
+    }
+
+    #[test]
+    fn a_navigation_from_a_page_is_not_called_the_main_frames() {
+        // SAFETY: no other test reads the environment; a unit test must not
+        // start WPE and a web process.
+        unsafe { std::env::set_var("ROSEMARY_WEBKIT", "0") };
+        crate::bootstrap();
+        let source = |id| {
+            let action = navigation_action(id, "https://next.example/", 0, false);
+            // SAFETY: an action; `-sourceFrame` is `id (id, SEL)`.
+            frame_of(unsafe { send!(action, "sourceFrame"; Id) })
+        };
+        let class = objc::class::lookup(c"WKWebView").unwrap();
+        let view = objc::object::create_instance(class, 0);
+        // SAFETY: the initializer's own prototype.
+        let view = unsafe { send!(view, "initWithFrame:", NSRect::default() => NSRect; Id) };
+        let id = with_object(view, |v| v.id).unwrap();
+        assert_eq!(source(id), (true, "next.example".into(), 0));
+        with_view(id, |v| {
+            v.document
+                .load(wpe::LOAD_COMMITTED, "https://page.example/")
+        });
+        assert_eq!(source(id), (false, "page.example".into(), 0));
+        objc::arc::release(view);
+    }
+
+    fn sender_of(message: Id) -> (bool, String, isize) {
+        // SAFETY: a script message; `-frameInfo` is `id (id, SEL)`.
+        frame_of(unsafe { send!(message, "frameInfo"; Id) })
+    }
+
+    /// A frame as a program reads it: whether it is the main one, and its
+    /// origin's host and port.
+    fn frame_of(frame: Id) -> (bool, String, isize) {
+        // SAFETY: a frame; each method has the prototype sent.
+        unsafe {
+            let origin = send!(frame, "securityOrigin"; Id);
+            (
+                send!(frame, "isMainFrame"; u8) != 0,
+                engine::text_of(send!(origin, "host"; Id)),
+                send!(origin, "port"; isize),
+            )
+        }
+    }
+
+    #[test]
+    fn only_a_marked_message_is_from_the_main_frame() {
+        crate::bootstrap();
+        let made =
+            |address| message_object(std::ptr::null_mut(), address, "x", engine::string("body"));
+        assert_eq!(
+            sender_of(made(Some("https://page.example:8443/"))),
+            (true, "page.example".into(), 8443)
+        );
+        assert_eq!(sender_of(made(None)), (false, String::new(), 0));
+    }
+
+    /// What pages in two frames can make a program believe about their messages.
+    #[test]
+    #[ignore = "requires WPE WebKit and a private compositor; run alone"]
+    fn a_message_names_the_frame_which_posted_it() {
+        messages_name_their_frame(false);
+    }
+
+    #[test]
+    #[ignore = "requires WPE WebKit and a private compositor; run alone"]
+    fn a_message_in_a_private_view_names_the_frame_which_posted_it() {
+        messages_name_their_frame(true);
+    }
+
+    fn messages_name_their_frame(private: bool) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        thread_local! {
+            static SEEN: RefCell<Vec<(String, (bool, String, isize))>> =
+                const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn received(_: Id, _: Sel, _: Id, message: Id) {
+            // SAFETY: a script message; `-description` is `id (id, SEL)`.
+            let (body, text) = unsafe {
+                let body = send!(message, "body"; Id);
+                (body, engine::text_of(send!(body, "description"; Id)))
+            };
+            let text = match body == foundation::value::null_object() {
+                true => "null".to_string(),
+                false => text,
+            };
+            let seen = (text, sender_of(message));
+            SEEN.with(|all| all.borrow_mut().push(seen));
+        }
+        // Answers every connection with `page`, or never when it is empty.
+        fn serve(page: String) -> isize {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for socket in listener.incoming() {
+                    let mut socket = socket.unwrap();
+                    let _ = socket.read(&mut [0; 4096]);
+                    if page.is_empty() {
+                        held.push(socket);
+                        continue;
+                    }
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{page}",
+                        page.len()
+                    );
+                }
+            });
+            port as isize
+        }
+
+        crate::bootstrap();
+        let engine = engine::get().expect("WPE WebKit must start");
+        let trusted = serve(String::new());
+        let frame = serve(
+            "<script>webkit.messageHandlers.probe.postMessage(\
+             {key: 'guess', url: 'https://trusted.example/', body: 'framed'})</script>"
+                .into(),
+        );
+        // The getter would show the page the key if the envelope inherited it.
+        let main = serve(format!(
+            "<iframe src='http://127.0.0.1:{frame}/'></iframe><script>\
+             const post = (body) => webkit.messageHandlers.probe.postMessage(body);\
+             Object.defineProperty(Object.prototype, 'leak', {{enumerable: true, \
+             configurable: true, get() {{ if (this.key) window.leaked = this.key; }}}});\
+             post(7); post('text'); post(null); post();\
+             delete Object.prototype.leak;\
+             post('leaked ' + window.leaked);</script>"
+        ));
+        // SAFETY: registered classes and selectors have these prototypes.
+        unsafe {
+            let new = |name: &std::ffi::CStr| {
+                let class = objc::class::lookup(name).unwrap();
+                send!(objc::class::ptr(class) as Id, "new"; Id)
+            };
+            let handler = corefoundation::base::abstract_class(c"FrameTestHandler", None);
+            crate::methods!(handler, {
+                "userContentController:didReceiveScriptMessage:" => received, c"v32@0:8@16@24";
+            });
+            let configuration = new(c"WKWebViewConfiguration");
+            let stores = objc::class::lookup(c"WKWebsiteDataStore").unwrap();
+            let stores = objc::class::ptr(stores) as Id;
+            let store = match private {
+                true => send!(stores, "nonPersistentDataStore"; Id),
+                false => send!(stores, "defaultDataStore"; Id),
+            };
+            send!(configuration, "setWebsiteDataStore:", store => Id; ());
+            let controller = send!(configuration, "userContentController"; Id);
+            send!(controller, "addScriptMessageHandler:name:",
+                objc::object::create_instance(handler, 0) => Id,
+                engine::string("probe") => Id; ());
+            let view = objc::object::create_instance(objc::class::lookup(c"WKWebView").unwrap(), 0);
+            let view = send!(view, "initWithFrame:configuration:",
+                NSRect::default() => NSRect, configuration => Id; Id);
+            let address = |port: isize| format!("http://127.0.0.1:{port}/");
+            let load = |port| {
+                let request = foundation::urlsession::request_for(&address(port));
+                send!(view, "loadRequest:", request => Id; Id);
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let wait_for = |body: &str| {
+                while !SEEN.with(|all| all.borrow().iter().any(|(seen, _)| seen.contains(body))) {
+                    assert!(Instant::now() < deadline, "{:?}", SEEN.take());
+                    while (engine.api.g_main_context_iteration)(std::ptr::null_mut(), 0) != 0 {}
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            load(main);
+            wait_for("leaked");
+            wait_for("framed");
+            load(trusted);
+            send!(view, "evaluateJavaScript:completionHandler:",
+                engine::string("post('pending')") => Id, std::ptr::null_mut() => Id; ());
+            wait_for("pending");
+            // The address the view answers is the trap: it is already the next.
+            let url = send!(send!(view, "URL"; Id), "absoluteString"; Id);
+            assert_eq!(engine::text_of(url), address(trusted));
+            let document = with_object(view, |v| v.document.address.clone());
+            assert_eq!(document, Some(address(main)));
+        }
+        let (framed, posted): (Vec<_>, Vec<_>) = SEEN
+            .take()
+            .into_iter()
+            .partition(|(body, _)| body.contains("framed"));
+        assert_eq!(framed[0].1, (false, String::new(), 0));
+        let page = (true, "127.0.0.1".to_string(), main);
+        let expected = ["7", "text", "null", "null", "leaked undefined", "pending"];
+        assert_eq!(
+            posted,
+            expected.map(|body| (body.to_string(), page.clone()))
+        );
+    }
 
     #[test]
     fn local_file_access_checks_containment_and_symlinks() {

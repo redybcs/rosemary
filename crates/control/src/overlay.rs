@@ -2,8 +2,9 @@
 //! a debug display: a client may read it as it is drawn, and leave it out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 /// One character's box, in the frame's pixels, and where its picture is in the
 /// font's texture, in the program's own units.
@@ -26,7 +27,8 @@ pub(crate) struct Text {
 
 struct State {
     hiding: Vec<u64>,
-    reading: Vec<Sender<Text>>,
+    /// Clients waiting for the next text, each at most once.
+    reading: Vec<(u64, Sender<Text>)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -60,9 +62,15 @@ pub(crate) fn hidden() -> bool {
     !state().hiding.is_empty()
 }
 
-/// Send the next text drawn to `reader`.
-pub(crate) fn read(reader: Sender<Text>) {
-    change(|state| state.reading.push(reader));
+/// The next text drawn, for `client`; `None` when there is none in `timeout`.
+pub(crate) fn read(client: u64, timeout: Duration) -> Option<Text> {
+    let (sender, text) = mpsc::channel();
+    change(|state| state.reading.push((client, sender)));
+    let text = text.recv_timeout(timeout).ok();
+    if text.is_none() {
+        change(|state| state.reading.retain(|(reader, _)| *reader != client));
+    }
+    text
 }
 
 /// Whether the renderer is to look for such text at all.
@@ -85,7 +93,7 @@ pub fn drawn(glyphs: impl FnOnce() -> Vec<Glyph>) -> bool {
             time: crate::now(),
             glyphs: glyphs(),
         };
-        for reader in readers {
+        for (_, reader) in readers {
             // A reader that gave up is fine.
             let _ = reader.send(text.clone());
         }
@@ -108,12 +116,15 @@ mod tests {
             v: 6,
         };
         assert!(!wanted());
-        let (sender, reader) = std::sync::mpsc::channel();
-        read(sender);
-        assert!(wanted());
+        let reader = std::thread::spawn(|| read(1, Duration::from_secs(60)));
+        while !wanted() {
+            std::thread::yield_now();
+        }
         assert!(!drawn(|| vec![glyph]), "reading does not hide");
-        assert_eq!(reader.recv().unwrap().glyphs, [glyph]);
+        assert_eq!(reader.join().unwrap().unwrap().glyphs, [glyph]);
         assert!(!wanted());
+        assert!(read(1, Duration::ZERO).is_none());
+        assert!(!wanted(), "a read that timed out is gone");
         hide(1, true);
         hide(2, true);
         hide(1, false);

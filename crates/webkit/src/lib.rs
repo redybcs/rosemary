@@ -65,6 +65,7 @@ const CLASSES: &[&std::ffi::CStr] = &[
     c"WKPreferences",
     c"WKUserContentController",
     c"WKWebsiteDataStore",
+    c"WKWebsiteDataRecord",
     c"WKHTTPCookieStore",
     c"WKUserScript",
     c"WKWebView",
@@ -147,10 +148,8 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "WebViewProgressEstimateChangedNotification",
         "WebViewProgressFinishedNotification",
     ]));
-    let cookies = foundation::notification::name_object("WKWebsiteDataTypeCookies");
-    symbols.push((
-        "_WKWebsiteDataTypeCookies".to_string(),
-        corefoundation::base::global_cell("_WKWebsiteDataTypeCookies", cookies),
+    symbols.extend(corefoundation::base::named_string_globals(
+        &data_store::DATA_TYPES.map(|(name, _)| name),
     ));
     symbols
 }

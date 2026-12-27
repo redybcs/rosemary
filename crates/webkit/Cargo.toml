@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-exports.workspace = true
 appkit.workspace = true
 objc.workspace = true
 corefoundation.workspace = true

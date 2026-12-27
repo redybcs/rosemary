@@ -80,12 +80,16 @@ pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
 /// The binary spelling: a trailer that says how wide the offsets are, a table of
 /// them, and one tagged object at each.
 mod binary {
+    use std::cell::Cell;
+
     use super::*;
 
     struct Reader<'a> {
         bytes: &'a [u8],
         offsets: Vec<usize>,
         ref_size: usize,
+        /// What may still be built; see [`BUDGET_FLOOR`].
+        budget: Cell<usize>,
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
@@ -117,6 +121,12 @@ mod binary {
             bytes,
             offsets,
             ref_size,
+            budget: Cell::new(
+                bytes
+                    .len()
+                    .saturating_mul(BUDGET_PER_BYTE)
+                    .saturating_add(BUDGET_FLOOR),
+            ),
         };
         reader.object(root, 0)
     }
@@ -133,11 +143,33 @@ mod binary {
     /// a guest's say-so.
     const MAX_DEPTH: usize = 64;
 
+    /// The bytes a plist may expand to: a floor, and a share for each byte of
+    /// the file.
+    ///
+    /// An object is built anew at every reference to it, so a few hundred bytes
+    /// of shared containers can describe more than any memory holds. A real
+    /// writer shares only leaves: each object it stands for takes a reference
+    /// of at least one byte, for which the share allows a whole `Value` and as
+    /// much again. The floor lets a small file repeat long strings freely.
+    const BUDGET_PER_BYTE: usize = 2 * size_of::<Value>();
+    const BUDGET_FLOOR: usize = 64 << 20;
+
     impl Reader<'_> {
+        fn charge(&self, cost: usize) -> Result<(), Error> {
+            let left = self
+                .budget
+                .get()
+                .checked_sub(cost)
+                .ok_or_else(|| bad("a plist whose shared objects expand without bound"))?;
+            self.budget.set(left);
+            Ok(())
+        }
+
         fn object(&self, index: usize, depth: usize) -> Result<Value, Error> {
             if depth > MAX_DEPTH {
                 return Err(bad("a plist nested past sixty-four levels"));
             }
+            self.charge(size_of::<Value>())?;
             let at = *self
                 .offsets
                 .get(index)
@@ -177,14 +209,16 @@ mod binary {
                 ))),
                 0x4 => {
                     let (len, body) = self.counted(at, low)?;
-                    Ok(Value::Data(self.slice(body, len)?.to_vec()))
+                    let raw = self.slice(body, len)?;
+                    self.charge(len)?;
+                    Ok(Value::Data(raw.to_vec()))
                 }
                 // ASCII, one byte a character.
                 0x5 => {
                     let (len, body) = self.counted(at, low)?;
-                    Ok(Value::String(
-                        String::from_utf8_lossy(self.slice(body, len)?).into_owned(),
-                    ))
+                    let raw = self.slice(body, len)?;
+                    self.charge(len)?;
+                    Ok(Value::String(String::from_utf8_lossy(raw).into_owned()))
                 }
                 // UTF-16, big-endian, `len` *characters* rather than bytes.
                 0x6 => {
@@ -193,6 +227,7 @@ mod binary {
                         .checked_mul(2)
                         .ok_or_else(|| bad("a UTF-16 string longer than the file"))?;
                     let raw = self.slice(body, bytes)?;
+                    self.charge(bytes)?;
                     let units: Vec<u16> = raw
                         .chunks_exact(2)
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -222,7 +257,12 @@ mod binary {
                             // A non-string key is legal in the format and means
                             // nothing to a reader of a bundle; named rather than
                             // dropped.
-                            other => format!("<non-string key {other:?}>"),
+                            other => {
+                                let key = format!("<non-string key {other:?}>");
+                                // Each level of such keys escapes the last.
+                                self.charge(key.len())?;
+                                key
+                            }
                         };
                         out.insert(key, self.object(v, depth + 1)?);
                     }
@@ -279,6 +319,10 @@ mod binary {
 mod xml {
     use super::*;
 
+    /// How deep a document may nest, as `propertylist` allows. Refused here, as
+    /// freeing a deeper value recurses and could overflow the stack.
+    const MAX_DEPTH: usize = 512;
+
     pub fn parse(bytes: &[u8]) -> Result<Value, Error> {
         let text: String = String::from_utf8_lossy(bytes).into_owned();
         let mut stack: Vec<Value> = Vec::new();
@@ -309,6 +353,9 @@ mod xml {
                     _ => root = Some(value),
                 };
 
+            if matches!(tag, "dict" | "array") && stack.len() > MAX_DEPTH {
+                return Err(bad(format!("a plist nested past {MAX_DEPTH} levels")));
+            }
             match tag {
                 "dict" => {
                     stack.push(Value::Dictionary(BTreeMap::new()));
@@ -851,6 +898,54 @@ mod tests {
         out[16..24].copy_from_slice(&root.to_be_bytes());
         out[24..32].copy_from_slice(&table.to_be_bytes());
         out
+    }
+
+    /// A binary plist of `objects`, the first of them the root.
+    fn binary(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(object);
+        }
+        let table = bytes.len() as u64;
+        bytes.extend_from_slice(&offsets);
+        bytes.extend_from_slice(&trailer(4, 1, objects.len() as u64, 0, table));
+        bytes
+    }
+
+    #[test]
+    fn shared_containers_cannot_expand_without_bound() {
+        // Each array holds the next one twice, and each dictionary has the next
+        // one as its key.
+        for container in [0xa2, 0xd1] {
+            let mut objects: Vec<Vec<u8>> = (1..=60).map(|n| vec![container, n, n]).collect();
+            objects.push(vec![0x09]);
+            assert!(parse(&binary(&objects)).is_err(), "{container:#x}");
+        }
+    }
+
+    #[test]
+    fn a_shared_string_is_repeated_within_reason() {
+        let string = |len: u32| {
+            let mut object = vec![0x5f, 0x12];
+            object.extend_from_slice(&len.to_be_bytes());
+            object.resize(object.len() + len as usize, b'x');
+            object
+        };
+        let mut array = vec![0xaf, 0x10, 200];
+        array.resize(array.len() + 200, 1);
+        let value = parse(&binary(&[array.clone(), string(10_000)])).expect("two megabytes");
+        assert_eq!(value.as_array().map(<[_]>::len), Some(200));
+        // The same shape at two hundred megabytes from one.
+        assert!(parse(&binary(&[array, string(1 << 20)])).is_err());
+    }
+
+    #[test]
+    fn xml_nests_as_deep_as_a_property_list_may() {
+        let nested = |n: usize| ["<array>".repeat(n), "</array>".repeat(n)].concat();
+        assert!(parse(nested(513).as_bytes()).is_ok());
+        assert!(parse(nested(514).as_bytes()).is_err());
     }
 
     #[test]

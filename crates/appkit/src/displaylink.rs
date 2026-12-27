@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use corefoundation::runloop::RunLoop;
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -13,6 +14,8 @@ pub struct DisplayLink {
     selector: Sel,
     display: usize,
     timer: *const c_void,
+    /// The loop and the modes of it `timer` is in; none while it is in none.
+    home: Option<Box<Home>>,
     timestamp: f64,
     target_timestamp: f64,
     frame_interval: isize,
@@ -22,6 +25,11 @@ pub struct DisplayLink {
     invalidated: u8,
     /// The media time the link's timer was last armed for.
     due: f64,
+}
+
+struct Home {
+    run_loop: Arc<RunLoop>,
+    modes: Vec<String>,
 }
 
 /// `CAFrameRateRange`: three `float`s, which AAPCS64 passes and returns in
@@ -187,35 +195,60 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
     objc::arc::release(object);
 }
 
-/// Put the link on the main loop at its current interval.
-fn schedule(object: Id) {
+/// Put the link in `mode` of `run_loop` at its current interval. One already on
+/// a loop only gains the mode, and only on that loop.
+fn schedule(object: Id, run_loop: &Arc<RunLoop>, mode: &str) {
     let link = link_of(object);
-    if !link.timer.is_null() || link.invalidated != 0 {
+    if link.invalidated != 0 {
+        return;
+    }
+    if let Some(home) = &mut link.home {
+        if Arc::ptr_eq(&home.run_loop, run_loop) && !home.modes.iter().any(|m| m == mode) {
+            // SAFETY: the `Arc` leaked below, held while the link has a home.
+            let timer = unsafe { borrowed(link.timer) };
+            run_loop.add_timer(&timer, mode);
+            home.modes.push(mode.to_owned());
+        }
         return;
     }
     let interval = std::time::Duration::from_secs_f64(interval_of(link));
     let timer =
         corefoundation::runloop::new_timer(interval, Some(interval), Some(fire), object as usize);
-    corefoundation::runloop::main().add_timer(&timer, corefoundation::runloop::DEFAULT_MODE);
     // The run loop's own reference, given back by `unschedule`.
     objc::arc::retain(object);
-    link.timer = Arc::into_raw(timer) as *const c_void;
+    link.timer = Arc::into_raw(Arc::clone(&timer)) as *const c_void;
+    link.home = Some(Box::new(Home {
+        run_loop: Arc::clone(run_loop),
+        modes: vec![mode.to_owned()],
+    }));
+    // Last: another thread's loop may fire it at once.
+    run_loop.add_timer(&timer, mode);
 }
 
-/// Take the link off the loop; true if it was on one.
-fn unschedule(object: Id) -> bool {
+/// A link's timer, without taking over the reference the link holds.
+///
+/// # Safety
+///
+/// `timer` is the `Arc` [`schedule`] leaked into a link still on a loop.
+unsafe fn borrowed(
+    timer: *const c_void,
+) -> std::mem::ManuallyDrop<Arc<corefoundation::runloop::Timer>> {
+    // SAFETY: the caller's guarantee.
+    std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(timer.cast()) })
+}
+
+/// Take the link off its loop, answering where it was.
+fn unschedule(object: Id) -> Option<Box<Home>> {
     let link = link_of(object);
-    if link.timer.is_null() {
-        return false;
-    }
+    let home = link.home.take()?;
     // SAFETY: an `Arc` `schedule` leaked into the object, taken back once
     // because the pointer is cleared here.
     let timer = unsafe { Arc::from_raw(link.timer as *const corefoundation::runloop::Timer) };
     link.timer = std::ptr::null();
-    corefoundation::runloop::main().remove_timer(&timer, corefoundation::runloop::DEFAULT_MODE);
+    home.run_loop.forget_timer(&timer);
     timer.invalidate();
     objc::arc::release(object);
-    true
+    Some(home)
 }
 
 /// Reschedule only if the interval between calls actually moved. Roblox sets
@@ -240,8 +273,10 @@ fn reschedule(object: Id) {
     // across the removal so that a link whose only reference is the run
     // loop's is not deallocated before being re-scheduled.
     objc::arc::retain(object);
-    if unschedule(object) {
-        schedule(object);
+    if let Some(home) = unschedule(object) {
+        for mode in &home.modes {
+            schedule(object, &home.run_loop, mode);
+        }
     }
     objc::arc::release(object);
 }
@@ -274,6 +309,7 @@ unsafe extern "C" fn display_link_with_target(
         (*object).selector = selector;
         (*object).display = display_of_receiver(receiver) as usize;
         (*object).timer = std::ptr::null();
+        (&raw mut (*object).home).write(None);
         (*object).timestamp = 0.0;
         (*object).target_timestamp = 0.0;
         (*object).frame_interval = 1;
@@ -292,13 +328,46 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     objc::arc::finalize(receiver);
 }
 
-unsafe extern "C" fn add_to_run_loop(receiver: Id, _sel: Sel, _run_loop: Id, _mode: Id) {
-    // One loop and one mode in this runtime: see `NSRunLoop`'s `addTimer:`.
-    schedule(receiver);
+unsafe extern "C" fn add_to_run_loop(receiver: Id, _sel: Sel, run_loop: Id, mode: Id) {
+    // SAFETY: an `NSRunLoop` and a mode name, or nil.
+    unsafe {
+        if let Some(run_loop) = foundation::timer::run_loop_of(run_loop) {
+            let mode = corefoundation::api::mode_name(mode as *const c_void);
+            schedule(receiver, run_loop, &mode);
+        }
+    }
 }
 
-unsafe extern "C" fn remove_from_run_loop(receiver: Id, _sel: Sel, _run_loop: Id, _mode: Id) {
-    unschedule(receiver);
+unsafe extern "C" fn remove_from_run_loop(receiver: Id, _sel: Sel, run_loop: Id, mode: Id) {
+    // SAFETY: an `NSRunLoop` and a mode name, or nil.
+    let (run_loop, mode) = unsafe {
+        (
+            foundation::timer::run_loop_of(run_loop),
+            corefoundation::api::mode_name(mode as *const c_void),
+        )
+    };
+    let link = link_of(receiver);
+    let Some(home) = &mut link.home else {
+        return;
+    };
+    if !run_loop.is_some_and(|l| Arc::ptr_eq(l, &home.run_loop)) {
+        return;
+    }
+    let Some(at) = home.modes.iter().position(|m| *m == mode) else {
+        return;
+    };
+    home.modes.remove(at);
+    if home.modes.is_empty() {
+        unschedule(receiver);
+        return;
+    }
+    // SAFETY: the link still has a home.
+    let timer = unsafe { borrowed(link.timer) };
+    home.run_loop.remove_timer(&timer, &mode);
+    // The common modes overlap the others: put back what is still asked for.
+    for mode in &home.modes {
+        home.run_loop.add_timer(&timer, mode);
+    }
 }
 
 /// `-invalidate`: off every loop, and the target released. Not reversible.
@@ -540,7 +609,11 @@ mod tests {
         objc::arc::retain(link);
 
         let before = CALLS.load(Ordering::SeqCst);
-        schedule(link);
+        schedule(
+            link,
+            &corefoundation::runloop::main(),
+            corefoundation::runloop::DEFAULT_MODE,
+        );
         // The main loop is shared with every other test in the process, and
         // another one stopping it ends a run early; so run until it has fired.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -569,6 +642,73 @@ mod tests {
         objc::arc::release(link);
     }
 
+    static CALLED_ON: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+        std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn note_thread(_receiver: Id, _sel: Sel, _link: Id) {
+        CALLED_ON.lock().unwrap().push(std::thread::current().id());
+    }
+
+    #[test]
+    fn a_link_on_a_workers_loop_calls_there_until_its_mode_is_removed() {
+        use corefoundation::runloop::{COMMON_MODES, DEFAULT_MODE, current, result};
+        crate::bootstrap();
+        let class = corefoundation::base::register(
+            c"DisplayLinkWorkerTarget",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        let selector = objc::sel::get("tick:");
+        class.replace_method(selector, note_thread as *const c_void, c"v24@0:8@16");
+        // SAFETY: the class was registered with room for its `isa`.
+        let target = unsafe { corefoundation::base::allocate::<usize>(class) } as usize;
+        let worker = std::thread::spawn(move || {
+            let selector = objc::sel::get("tick:");
+            let send_class = |selector: &str| {
+                let sel = objc::sel::get(selector);
+                let class = objc::class::lookup(c"NSRunLoop").unwrap();
+                let imp = objc::class::method_implementation(class.metaclass(), sel);
+                // SAFETY: `+currentRunLoop` and `+mainRunLoop` are `id (id, SEL)`.
+                unsafe {
+                    let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(imp);
+                    f(objc::class::ptr(class) as Id, sel)
+                }
+            };
+            let (own, main) = (send_class("currentRunLoop"), send_class("mainRunLoop"));
+            let nil = std::ptr::null();
+            let [default, common] = [DEFAULT_MODE, COMMON_MODES].map(foundation::string::from_str);
+            // SAFETY: live objects, each method's own prototype.
+            unsafe {
+                let link = display_link_with_target(target as Id, nil, target as Id, selector);
+                objc::arc::retain(link);
+                add_to_run_loop(link, nil, own, common);
+                add_to_run_loop(link, nil, own, default);
+                // A link is on one loop, and only a match takes it off.
+                add_to_run_loop(link, nil, main, default);
+                remove_from_run_loop(link, nil, main, default);
+                remove_from_run_loop(link, nil, own, common);
+                reschedule(link);
+                current().run_in_mode(DEFAULT_MODE, 0.1, false);
+                assert!(!CALLED_ON.lock().unwrap().is_empty());
+
+                remove_from_run_loop(link, nil, own, default);
+                assert_eq!(
+                    current().run_in_mode(DEFAULT_MODE, 5.0, false),
+                    result::FINISHED
+                );
+                assert_eq!(objc::arc::retain_count(link), 2, "ours and the pool's");
+                add_to_run_loop(link, nil, own, common);
+                invalidate(link, nil);
+                assert!(current().is_empty(DEFAULT_MODE));
+                objc::arc::release(link);
+            }
+            std::thread::current().id()
+        });
+        let worker = worker.join().unwrap();
+        assert!(CALLED_ON.lock().unwrap().iter().all(|on| *on == worker));
+    }
+
     #[test]
     fn reschedule_does_not_deallocate_when_only_held_by_runloop() {
         crate::bootstrap();
@@ -594,7 +734,11 @@ mod tests {
             unsafe { std::mem::transmute(method.implementation()) };
         let link = unsafe { f(screen, make, target, selector) };
 
-        schedule(link);
+        schedule(
+            link,
+            &corefoundation::runloop::main(),
+            corefoundation::runloop::DEFAULT_MODE,
+        );
         // Release the initial allocation reference so that only the run loop retains it:
         objc::arc::release(link);
 

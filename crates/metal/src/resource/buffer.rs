@@ -111,7 +111,7 @@ fn note_mirrored(gpu: &Gpu) {
     });
 }
 
-fn mark_modified(receiver: Id, start: u64, end: u64) {
+pub(crate) fn mark_modified(receiver: Id, start: u64, end: u64) {
     let gpu = match MIRRORED.load(std::sync::atomic::Ordering::Acquire) {
         0 => return,
         // SAFETY: the receiver is a live buffer of this crate.
@@ -185,6 +185,12 @@ pub(crate) fn settle_modified(changes: Vec<Modified>) -> Vec<Id> {
         stale.add(change.start, end);
     }
     buffers
+}
+
+/// Whether some commit has taken every marked buffer.
+#[cfg(test)]
+pub(crate) fn none_modified_for_test() -> bool {
+    MODIFIED.lock().unwrap().is_empty()
 }
 
 /// `-[MTLBuffer didModifyRange:]`.
@@ -328,6 +334,13 @@ impl Buffer {
         self.mirror
             .as_ref()
             .map(|mirror| (mirror.buffer.buffer, self.inner.length))
+    }
+
+    /// Hold up whoever carries this managed buffer over next.
+    #[cfg(test)]
+    pub(crate) fn lock_stale_for_test(&self) -> std::sync::MutexGuard<'_, StaleRanges> {
+        let mirror = self.mirror.as_ref().expect("a managed buffer");
+        mirror.stale.lock().unwrap()
     }
 
     /// A managed buffer's device copy and its stale ranges, which are

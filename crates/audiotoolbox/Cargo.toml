@@ -11,5 +11,8 @@ coreaudio.workspace = true
 darwin.workspace = true
 sdl3.workspace = true
 
+[dev-dependencies]
+sdl3 = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

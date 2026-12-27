@@ -201,19 +201,19 @@ fn sorted(values: &[CFTypeRef], descriptors: Id) -> Vec<CFTypeRef> {
             .unwrap_or_default();
     let sel = objc::sel::get("compareObject:toObject:");
     let mut out = values.to_vec();
-    out.sort_by(|a, b| {
+    corefoundation::api::merge_sort(&mut out, &|a, b| {
         for descriptor in &descriptors {
             // SAFETY: `NSComparisonResult (id, SEL, id, id)`.
             let result = unsafe {
                 let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> isize =
                     std::mem::transmute(objc::msg::entry());
-                f(*descriptor, sel, *a as Id, *b as Id)
+                f(*descriptor, sel, a as Id, b as Id)
             };
             if result != 0 {
-                return result.cmp(&0);
+                return result < 0;
             }
         }
-        std::cmp::Ordering::Equal
+        true
     });
     out
 }
@@ -288,6 +288,26 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_descriptor_sorts_values_that_have_no_order() {
+        crate::bootstrap();
+        let values = crate::collections::tests_unordered_numbers();
+        let class = objc::class::ptr(objc::class::lookup(c"NSSortDescriptor").expect("installed"));
+        let nil = std::ptr::null_mut();
+        // SAFETY: a constructor installed above.
+        let descriptor = unsafe { with_key(class as Id, std::ptr::null(), nil, 1) };
+        let descriptors = corefoundation::collections::new_array(
+            &[descriptor as CFTypeRef],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        let mut out = sorted(&values, descriptors as Id);
+        out.sort_unstable();
+        let mut expected = values;
+        expected.sort_unstable();
+        assert_eq!(out, expected);
+    }
 
     #[test]
     fn descriptors_sort_by_key_then_by_the_next_descriptor() {

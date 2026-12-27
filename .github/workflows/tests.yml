@@ -1,0 +1,44 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+
+      # Read-only: a pull request's build is never pushed.
+      - uses: cachix/cachix-action@v16
+        with:
+          name: rosemary
+
+      # Tests which need a GPU skip themselves without ROSEMARY_TEST_VULKAN.
+      - run: nix develop --command cargo test --locked --workspace --lib --exclude appkit --exclude darwin --exclude starnix
+
+      # Some of these disturb each other through process-wide state.
+      - run: nix develop --command cargo test --locked -p appkit -p darwin -p starnix --lib -- --test-threads=1

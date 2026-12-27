@@ -148,6 +148,10 @@ pub unsafe extern "C" fn AudioUnitSetProperty(
             .unwrap_or(INVALID_COMPONENT);
     };
     let status = unsafe { set(&unit, id, scope, element, data, size) };
+    // A callback just replaced may still be running, and the guest frees what
+    // it was using next.
+    let calls = std::sync::Arc::clone(&unit.lock().unwrap_or_else(|e| e.into_inner()).calls);
+    calls.wait();
     crate::trace::say(
         format_args!("set property {id} scope {scope} element {element}"),
         status,
@@ -282,7 +286,10 @@ unsafe fn set(
         }
         let format = unsafe { *(data as *const Format) };
         match scope {
-            scope::INPUT => unit.input_format = format,
+            scope::INPUT => {
+                unit.input_format = format;
+                unit.format_set = true;
+            }
             scope::OUTPUT => unit.format = format,
             _ => return INVALID_SCOPE,
         }
@@ -315,7 +322,7 @@ unsafe fn set(
                         if crate::stream::sdl_spec(&format).is_none() {
                             return FORMAT_NOT_SUPPORTED;
                         }
-                        if !unit.capture.is_null() {
+                        if unit.capture.is_some() {
                             return CANNOT_DO_IN_CURRENT_CONTEXT;
                         }
                         unit.capture_format = Some(format);
@@ -366,10 +373,11 @@ unsafe fn set(
             }
             // A format set after the device is open would have the guest's
             // callback filling one format while SDL converted another.
-            if !unit.stream.is_null() {
+            if unit.stream.is_some() {
                 return CANNOT_DO_IN_CURRENT_CONTEXT;
             }
             unit.format = format;
+            unit.format_set = true;
             SUCCESS
         }
         id if carries_a_callback(id) => {
@@ -416,7 +424,7 @@ unsafe fn set(
                 return INVALID_PROPERTY_VALUE;
             }
             let enabled = unsafe { *(data as *const u32) } != 0;
-            if !unit.stream.is_null() || !unit.capture.is_null() {
+            if unit.stream.is_some() || unit.capture.is_some() {
                 return CANNOT_DO_IN_CURRENT_CONTEXT;
             }
             match scope {

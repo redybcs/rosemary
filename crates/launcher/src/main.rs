@@ -43,7 +43,7 @@ const SELECTED_VAR: &str = "ROSEMARY_GLIBC_SELECTED";
 const EXE_VAR: &str = "ROSEMARY_EXE";
 const ROOT_VAR: &str = "ROSEMARY_BUNDLE_ROOT";
 /// `LD_LIBRARY_PATH` as it was before the bundle added to it, for children
-/// that should not inherit the bundle's libraries.
+/// that should not inherit the bundle's libraries. Empty when there was none.
 const HOST_LIBRARY_PATH_VAR: &str = "ROSEMARY_HOST_LD_LIBRARY_PATH";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,14 +181,14 @@ fn choose(layout: &Layout, conf: &Conf) -> (Mode, String) {
 fn prepare_environment(layout: &Layout, conf: &Conf, exe: &Path, mode: Mode) {
     // A relaunch from inside a Rosemary starts from the original value, not
     // from the bundle's additions to it.
-    let original = env::var_os(HOST_LIBRARY_PATH_VAR).or_else(|| env::var_os("LD_LIBRARY_PATH"));
-    let path = library_path(layout, original.as_deref(), mode);
+    let original = env::var_os(HOST_LIBRARY_PATH_VAR)
+        .or_else(|| env::var_os("LD_LIBRARY_PATH"))
+        .unwrap_or_default();
+    let path = library_path(layout, &original, mode);
     // SAFETY: single-threaded: nothing has been spawned, and `exec` follows.
     unsafe {
         env::set_var("LD_LIBRARY_PATH", path);
-        if let Some(original) = &original {
-            env::set_var(HOST_LIBRARY_PATH_VAR, original);
-        }
+        env::set_var(HOST_LIBRARY_PATH_VAR, &original);
         env::set_var(SELECTED_VAR, mode.name());
         env::set_var(EXE_VAR, exe);
         env::set_var(ROOT_VAR, &layout.root);
@@ -234,16 +234,14 @@ fn prepare_environment(layout: &Layout, conf: &Conf, exe: &Path, mode: Mode) {
 /// search them itself: the bundled glibc's loader reads no `ld.so.cache`, and
 /// the fallbacks must come after the host's libraries, which `LD_LIBRARY_PATH`
 /// would otherwise shadow.
-fn library_path(layout: &Layout, original: Option<&OsStr>, mode: Mode) -> OsString {
+fn library_path(layout: &Layout, original: &OsStr, mode: Mode) -> OsString {
     let fallback = layout.fallback_libs();
     let has_fallback = fallback.is_dir();
     let mut dirs: Vec<PathBuf> = vec![layout.libs()];
     if mode == Mode::Bundled {
         dirs.push(layout.glibc_libs());
     }
-    if let Some(original) = original {
-        dirs.extend(env::split_paths(original).filter(|dir| !dir.as_os_str().is_empty()));
-    }
+    dirs.extend(env::split_paths(original).filter(|dir| !dir.as_os_str().is_empty()));
     if mode == Mode::Bundled || has_fallback {
         dirs.extend(host_library_dirs());
     }
@@ -377,7 +375,7 @@ mod tests {
     #[test]
     fn bundled_path_puts_the_bundle_before_the_original_before_the_host() {
         let l = layout(Path::new("/b"));
-        let path = library_path(&l, Some(OsStr::new("/steam/a:/steam/b")), Mode::Bundled);
+        let path = library_path(&l, OsStr::new("/steam/a:/steam/b"), Mode::Bundled);
         let dirs: Vec<_> = env::split_paths(&path).collect();
         assert_eq!(
             dirs[..4],
@@ -393,7 +391,7 @@ mod tests {
     #[test]
     fn host_path_leaves_glibc_and_host_directories_alone() {
         let l = layout(Path::new("/b"));
-        let path = library_path(&l, Some(OsStr::new("/x")), Mode::Host);
+        let path = library_path(&l, OsStr::new("/x"), Mode::Host);
         assert_eq!(
             env::split_paths(&path).collect::<Vec<_>>(),
             [PathBuf::from("/b/lib"), PathBuf::from("/x")]
@@ -405,7 +403,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("launcher-fallback-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("lib-fallback")).unwrap();
         let l = layout(&dir);
-        let path = library_path(&l, Some(OsStr::new("/x")), Mode::Host);
+        let path = library_path(&l, OsStr::new("/x"), Mode::Host);
         let dirs: Vec<_> = env::split_paths(&path).collect();
         assert_eq!(dirs.first(), Some(&dir.join("lib")));
         assert_eq!(dirs.get(1), Some(&PathBuf::from("/x")));
@@ -416,11 +414,32 @@ mod tests {
     #[test]
     fn a_repeated_directory_is_listed_once() {
         let l = layout(Path::new("/b"));
-        let path = library_path(&l, Some(OsStr::new("/b/lib:/x:/x:")), Mode::Host);
+        let path = library_path(&l, OsStr::new("/b/lib:/x:/x:"), Mode::Host);
         assert_eq!(
             env::split_paths(&path).collect::<Vec<_>>(),
             [PathBuf::from("/b/lib"), PathBuf::from("/x")]
         );
+    }
+
+    #[test]
+    fn a_relaunch_starts_from_the_first_launch_s_library_path() {
+        let l = layout(Path::new("/b"));
+        let host = || env::var_os(HOST_LIBRARY_PATH_VAR);
+        for original in [None, Some("/x")] {
+            // SAFETY: no other test here uses these variables, and every
+            // access is through `std::env`, which takes a lock.
+            unsafe {
+                env::remove_var(HOST_LIBRARY_PATH_VAR);
+                match original {
+                    None => env::remove_var("LD_LIBRARY_PATH"),
+                    Some(path) => env::set_var("LD_LIBRARY_PATH", path),
+                }
+            }
+            for _launch in 0..2 {
+                prepare_environment(&l, &Conf::default(), Path::new("/b/bin/r"), Mode::Host);
+                assert_eq!(host(), Some(OsString::from(original.unwrap_or_default())));
+            }
+        }
     }
 
     #[test]

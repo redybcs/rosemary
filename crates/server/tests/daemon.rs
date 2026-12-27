@@ -426,6 +426,95 @@ fn shutdown_kills_a_process_outside_launchd_that_ignores_sigterm() {
 }
 
 #[test]
+fn a_newcomer_to_a_prefix_shutting_down_is_told_so_and_left_alone() {
+    let _serial = serial();
+    let directory = scratch("newcomer");
+    let file = |name| directory.with_extension(name);
+    let (ready, stopping, gate) = (file("ready"), file("stopping"), file("gate"));
+    for file in [&ready, &stopping, &gate] {
+        let _ = std::fs::remove_file(file);
+    }
+    // A launchd that takes until the gate opens to stop.
+    let script = format!(
+        "trap ': > {}' TERM; : > {}; while ! [ -e {} ]; do sleep 0.01; done",
+        stopping.display(),
+        ready.display(),
+        gate.display()
+    );
+    let server = start_with(
+        &directory,
+        daemon::Init {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            current_dir: "/".into(),
+            console: None,
+            ready: None,
+        },
+    );
+    let wait_for = |file: &Path| {
+        for _ in 0..1000 {
+            if file.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{} never appeared", file.display());
+    };
+    let socket = location::socket_in(&directory);
+    wait_for(&ready);
+    daemon::stop(&socket).unwrap();
+    wait_for(&stopping);
+
+    let mut client = Client::connect(&socket).unwrap();
+    let launch = Request::Launch {
+        application: server::protocol::Application {
+            pid: starnix::process::me(),
+            ..Default::default()
+        },
+        launch: server::protocol::Launch::Open,
+    };
+    for request in [launch, checkin("/bin/newcomer")] {
+        assert!(matches!(
+            client.call(&request).unwrap(),
+            Reply::ShuttingDown
+        ));
+    }
+    assert!(processes(&mut client).is_empty());
+    assert!(matches!(
+        client
+            .call(&Request::Applications { identifier: None })
+            .unwrap(),
+        Reply::Applications(list) if list.is_empty()
+    ));
+
+    std::fs::write(&gate, "").unwrap();
+    assert!(matches!(server.join().unwrap(), Outcome::Finished));
+    for file in [&ready, &stopping, &gate] {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[test]
+fn a_server_started_as_the_last_one_leaves_takes_over() {
+    use std::os::fd::AsRawFd;
+    let _serial = serial();
+    let directory = scratch("handover");
+    location::prepare(&directory).unwrap();
+    // The last server's lock, held a moment after it stopped listening.
+    let lock = std::fs::File::create(location::lock_in(&directory)).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let options = Options {
+        directory: directory.clone(),
+        linger: Duration::ZERO,
+        init: None,
+    };
+    let next = std::thread::spawn(move || daemon::run(&options).unwrap());
+    std::thread::sleep(Duration::from_millis(50));
+    drop(lock);
+    assert!(matches!(next.join().unwrap(), Outcome::Finished));
+}
+
+#[test]
 fn launchd_is_started_first_and_asked_to_stop_last() {
     let _serial = serial();
     let directory = scratch("launchd");
@@ -488,7 +577,7 @@ fn a_guest_that_meets_an_idle_server_leaving_is_told_to_wait_for_the_next() {
         // Long enough for the server to have been idle.
         std::thread::sleep(Duration::from_millis(400));
         let reply = Client::connect(&socket).and_then(|mut client| client.call(&checkin("/a")));
-        matches!(reply, Ok(Reply::Leaving))
+        matches!(reply, Ok(Reply::ShuttingDown))
     });
     assert!(told);
     assert!(matches!(server.join().unwrap(), Outcome::Finished));

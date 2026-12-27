@@ -23,11 +23,11 @@ unsafe extern "C" fn lookup(receiver: Id, sel: Sel, slot: *mut Id) -> *const c_v
     let generation = crate::class::generation();
     // SAFETY: the caller's obligations.
     let resolved = unsafe { resolve(receiver, sel, slot) };
-    if let Some(imp) = resolved {
+    if let Some((class, imp)) = resolved {
         // SAFETY: as above.
-        unsafe { sends::remember(receiver, sel, slot, imp, generation) };
+        unsafe { sends::remember(receiver, class, sel, slot, imp, generation) };
     }
-    resolved.unwrap_or(refused)
+    resolved.map_or(refused, |(_, imp)| imp)
 }
 
 /// Every send [`msg_send`] resolved, cached by the receiver's class and the
@@ -106,40 +106,33 @@ mod sends {
             .flatten()
     }
 
-    /// Cache what [`resolve`] found for a direct send, unless the receiver was
-    /// forwarded, its class is still being initialized, a method table changed
-    /// since `generation`, or hardening is on (the probe checks nothing).
+    /// Cache what [`resolve`] found on `class` for a direct send, unless the
+    /// message was forwarded, or [`remember_class`] declines.
+    ///
+    /// The class is `resolve`'s, never the receiver's `isa` read again: another
+    /// thread may have changed that since, and the entry would send every
+    /// instance of the new class to the old one's method.
     ///
     /// # Safety
     ///
     /// As [`lookup`].
     pub(super) unsafe fn remember(
         receiver: Id,
+        class: &'static crate::class::Class,
         sel: Sel,
         slot: *mut Id,
         imp: *const c_void,
         generation: usize,
     ) {
-        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || crate::debug::enabled() {
-            return;
-        }
         // SAFETY: the trampoline's spill slot, by the caller.
-        if !slot.is_null() && unsafe { *slot } != receiver {
-            return;
+        if slot.is_null() || unsafe { *slot } == receiver {
+            remember_class(class, sel, imp, generation);
         }
-        // SAFETY: a live object, whose first word is what the probe reads.
-        let isa = unsafe { *(receiver as *const usize) };
-        // SAFETY: `resolve` just found a method on this class.
-        let Some(class) = (unsafe { crate::class::from_ptr(isa as *const crate::class::Class) })
-        else {
-            return;
-        };
-        fill(isa, class, sel, imp, generation);
     }
 
-    /// Cache what a super send found searching from `class`, under the same
-    /// conditions: the entry is the one a direct send to an instance of
-    /// `class` would make, so the two kinds of send share it.
+    /// Cache what a direct or super send found searching from `class`, unless
+    /// the class is still being initialized, a method table changed since
+    /// `generation`, or hardening is on (the probe checks nothing).
     pub(super) fn remember_class(
         class: &'static crate::class::Class,
         sel: Sel,
@@ -149,23 +142,6 @@ mod sends {
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) || crate::debug::enabled() {
             return;
         }
-        fill(
-            crate::class::ptr(class) as usize,
-            class,
-            sel,
-            imp,
-            generation,
-        );
-    }
-
-    /// Write the entry for `key`, the probes' word for `class`.
-    fn fill(
-        key: usize,
-        class: &'static crate::class::Class,
-        sel: Sel,
-        imp: *const c_void,
-        generation: usize,
-    ) {
         // A probe skips `+initialize`, so it must not find a class before
         // that has run.
         if !crate::class::is_initialized(class) {
@@ -181,6 +157,7 @@ mod sends {
             return;
         }
         *filled = true;
+        let key = crate::class::ptr(class) as usize;
         let entry = &TABLE[index(key, sel as usize)];
         let sequence = entry.sequence.load(Ordering::Relaxed);
         entry.sequence.store(sequence + 1, Ordering::Release);
@@ -295,12 +272,17 @@ macro_rules! aarch64_probe {
 /// The method `sel` resolves to for `receiver`, after the class has had its
 /// `+resolveInstanceMethod:` (or `+resolveClassMethod:`) chance to add one,
 /// and after `-forwardingTargetForSelector:` has had its chance to name
-/// another receiver - which is then written to `slot`.
+/// another receiver - which is then written to `slot`. With it, the class of
+/// that receiver the method was looked up on.
 ///
 /// # Safety
 ///
 /// As [`lookup`].
-unsafe fn resolve(receiver: Id, sel: Sel, slot: *mut Id) -> Option<*const c_void> {
+unsafe fn resolve(
+    receiver: Id,
+    sel: Sel,
+    slot: *mut Id,
+) -> Option<(&'static crate::class::Class, *const c_void)> {
     let mut receiver = receiver;
     // Bounded: two proxies naming each other must not hang the send.
     for _ in 0..8 {
@@ -315,7 +297,7 @@ unsafe fn resolve(receiver: Id, sel: Sel, slot: *mut Id) -> Option<*const c_void
                 // SAFETY: the trampoline's spill slot, by the caller.
                 unsafe { *slot = receiver };
             }
-            return Some(method.implementation());
+            return Some((class, method.implementation()));
         }
         let target = unsafe { forwarding_target(class, receiver, sel) };
         if target.is_null() || target == receiver || slot.is_null() {
@@ -493,12 +475,12 @@ unsafe extern "C" fn lookup_stret(receiver: Id, sel: Sel, slot: *mut Id) -> *con
     let generation = crate::class::generation();
     // SAFETY: the caller's obligations.
     let resolved = unsafe { resolve(receiver, sel, slot) };
-    if let Some(imp) = resolved {
+    if let Some((class, imp)) = resolved {
         // SAFETY: as above. An `IMP` is the same whichever entry point sent to
         // it, so the probes of both share the table.
-        unsafe { sends::remember(receiver, sel, slot, imp, generation) };
+        unsafe { sends::remember(receiver, class, sel, slot, imp, generation) };
     }
-    resolved.unwrap_or(refused)
+    resolved.map_or(refused, |(_, imp)| imp)
 }
 
 /// `objc_msgSend`'s address.
@@ -1274,25 +1256,92 @@ mod tests {
         assert!(seen.len() >= 60, "{} distinct entries of 64", seen.len());
     }
 
+    /// Held by the test which empties the send cache for seconds on end, and
+    /// by those which look for their own sends in it.
+    static CACHE_USERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn cache_user() -> std::sync::MutexGuard<'static, ()> {
+        CACHE_USERS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The `IMP` that `send` leaves cached for `(class, sel)`.
+    ///
+    /// The cache is the whole process's: any test registering a class empties
+    /// it, and a send which finds it being written caches nothing. So `send`
+    /// is repeated until it is cached; the limit only keeps a cache that never
+    /// fills from hanging the test.
+    fn cached_by(send: impl Fn(), class: usize, sel: Sel) -> Option<usize> {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            send();
+            let cached = sends::cached(class, sel as usize);
+            if cached.is_some() || std::time::Instant::now() > limit {
+                return cached;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// A lookup which began before a method was replaced caches nothing if it
+    /// ends after.
+    #[test]
+    fn a_lookup_overtaken_by_a_replacement_is_not_cached() {
+        let sel = crate::sel!("rosemaryOvertakenAnswer");
+        let class = class_answering(c"RosemaryOvertakenLookup", sel, answer_one);
+        let instance = crate::object::create_instance(class, 0);
+        assert_eq!(send_answer(instance, sel), 1);
+        let generation = crate::class::generation();
+        class.replace_method(sel, answer_two as crate::class::Imp, c"Q16@0:8");
+        sends::remember_class(class, sel, answer_one as *const c_void, generation);
+        assert_eq!(sends::cached(isa(instance), sel as usize), None);
+        assert_eq!(send_answer(instance, sel), 2);
+    }
+
+    static RECLASSED: AtomicUsize = AtomicUsize::new(0);
+    static RECLASSED_TO: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands for a thread which changes the receiver's class while a send to
+    /// it is being looked up, as starting to observe it does.
+    unsafe extern "C" fn reclass_receiver(_class: Id, _sel: Sel) {
+        let object = RECLASSED.load(Ordering::Acquire) as Id;
+        let class = RECLASSED_TO.load(Ordering::Acquire) as *const crate::class::Class;
+        // SAFETY: a live object, and a registered class of the same layout.
+        unsafe { crate::object::set_class(object, &*class) };
+    }
+
+    #[test]
+    fn a_receiver_changing_class_during_lookup_does_not_cache_for_the_new_class() {
+        let sel = crate::sel!("rosemaryReclassedAnswer");
+        let after = class_answering(c"RosemaryReclassedAfter", sel, answer_two);
+        let before = class_answering(c"RosemaryReclassedBefore", sel, answer_one);
+        assert!(before.metaclass().add_method(
+            crate::sel!("initialize"),
+            reclass_receiver as crate::class::Imp,
+            c"v16@0:8",
+        ));
+        let other = crate::object::create_instance(after, 0);
+        // Runs `+initialize`, which caching waits for.
+        assert_eq!(send_answer(other, sel), 2);
+        let receiver = crate::object::create_instance(before, 0);
+        RECLASSED.store(receiver as usize, Ordering::Release);
+        RECLASSED_TO.store(crate::class::ptr(after) as usize, Ordering::Release);
+        assert_eq!(send_answer(receiver, sel), 1);
+        assert_eq!(isa(receiver), crate::class::ptr(after) as usize);
+        assert_eq!(send_answer(receiver, sel), 2);
+        assert_eq!(send_answer(other, sel), 2);
+    }
+
     #[test]
     fn a_cached_send_follows_a_replaced_implementation() {
         let sel = crate::sel!("rosemaryCachedAnswer");
         let class = class_answering(c"RosemaryCachedSendReplaced", sel, answer_one);
         let instance = crate::object::create_instance(class, 0);
-        // Another test registering a class meanwhile empties the cache, so it
-        // is asked only of sends no registration came between.
-        loop {
-            let generation = crate::class::generation();
-            assert_eq!(send_answer(instance, sel), 1);
-            assert_eq!(send_answer(instance, sel), 1);
-            let cached = sends::cached(isa(instance), sel as usize);
-            if crate::class::generation() != generation {
-                continue;
-            }
-            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-                assert_eq!(cached, Some(answer_one as *const () as usize));
-            }
-            break;
+        assert_eq!(send_answer(instance, sel), 1);
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            let _user = cache_user();
+            let send = || assert_eq!(send_answer(instance, sel), 1);
+            let cached = cached_by(send, isa(instance), sel);
+            assert_eq!(cached, Some(answer_one as *const () as usize));
         }
         class.replace_method(sel, answer_two as crate::class::Imp, c"Q16@0:8");
         assert_eq!(send_answer(instance, sel), 2);
@@ -1332,11 +1381,9 @@ mod tests {
         let instance = crate::object::create_instance(class, 0);
         assert_eq!(send_quad(instance, sel), Quad([1, 2, 3, 4]));
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            // Retried: another test changing a method table empties the cache.
-            let cached = (0..100).find_map(|_| {
-                assert_eq!(send_quad(instance, sel), Quad([1, 2, 3, 4]));
-                sends::cached(isa(instance), sel as usize)
-            });
+            let _user = cache_user();
+            let send = || assert_eq!(send_quad(instance, sel), Quad([1, 2, 3, 4]));
+            let cached = cached_by(send, isa(instance), sel);
             assert_eq!(cached, Some(quad_one as *const () as usize));
         }
         class.replace_method(sel, quad_two as crate::class::Imp, c"{Quad=QQQQ}16@0:8");
@@ -1397,11 +1444,9 @@ mod tests {
             assert_eq!(send_super::<u64>(entry_super(), instance, derived, sel), 2);
         }
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            // Retried: another test changing a method table empties the cache.
-            let cached = (0..100).find_map(|_| {
-                assert_eq!(send_super::<u64>(entry_super2(), instance, derived, sel), 1);
-                sends::cached(crate::class::ptr(base) as usize, sel as usize)
-            });
+            let _user = cache_user();
+            let send = || assert_eq!(send_super::<u64>(entry_super2(), instance, derived, sel), 1);
+            let cached = cached_by(send, crate::class::ptr(base) as usize, sel);
             assert_eq!(cached, Some(answer_one as *const () as usize));
         }
         base.replace_method(sel, answer_three as crate::class::Imp, c"Q16@0:8");
@@ -1497,6 +1542,7 @@ mod tests {
 
     #[test]
     fn sends_racing_replaced_implementations_reach_one_of_them() {
+        let _user = cache_user();
         let sel = crate::sel!("rosemaryCachedRace");
         let class = class_answering(c"RosemaryCachedRace", sel, answer_one);
         let instance = crate::object::create_instance(class, 0) as usize;

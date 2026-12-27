@@ -1,0 +1,479 @@
+//! What the passes Rosemary adds between a program's own share: a compute
+//! pipeline with one descriptor set, and the copies in and out of a scene.
+
+use ash::vk;
+
+use crate::gpu::{self, Gpu, GpuBuffer, GpuImage, ImageDescription};
+
+const EVERYTHING: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::MEMORY_READ.as_raw() | vk::AccessFlags::MEMORY_WRITE.as_raw(),
+);
+const WHOLE_COLOR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// What a shader's binding is given.
+pub(crate) enum Binding<'a> {
+    Image(&'a GpuImage),
+    Buffer(&'a GpuBuffer),
+}
+
+impl Binding<'_> {
+    fn kind(&self) -> vk::DescriptorType {
+        match self {
+            Self::Image(_) => vk::DescriptorType::STORAGE_IMAGE,
+            Self::Buffer(_) => vk::DescriptorType::STORAGE_BUFFER,
+        }
+    }
+}
+
+/// A compute pipeline over `P` push constants, and its bindings in order.
+pub(crate) struct ComputePass<P> {
+    device: ash::Device,
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    params: std::marker::PhantomData<P>,
+}
+
+impl<P: Copy> ComputePass<P> {
+    pub(crate) fn new(gpu: &Gpu, spirv: &[u8], bindings: &[Binding]) -> Result<Self, String> {
+        let device = &gpu.device;
+        let fail = |what: &str, error: vk::Result| format!("{what}: {error:?}");
+        let pushed = std::mem::size_of::<P>() as u32;
+        if gpu.limits.max_push_constants_size < pushed {
+            return Err(format!(
+                "the device holds {} bytes of push constants of the {pushed} needed",
+                gpu.limits.max_push_constants_size
+            ));
+        }
+        let slots: Vec<_> = bindings
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(index as u32)
+                    .descriptor_type(binding.kind())
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        // SAFETY: well-formed create infos on this live device, here and below.
+        let set_layout = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&slots),
+                None,
+            )
+        }
+        .map_err(|e| fail("descriptor set layout", e))?;
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(pushed)];
+        let set_layouts = [set_layout];
+        let layout = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&push),
+                None,
+            )
+        }
+        .map_err(|e| fail("pipeline layout", e))?;
+        let words =
+            ash::util::read_spv(&mut std::io::Cursor::new(spirv)).map_err(|e| e.to_string())?;
+        let module = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+        }
+        .map_err(|e| fail("shader module", e))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout)];
+        let pipeline =
+            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }
+                .map_err(|(_, e)| fail("pipeline", e))?[0];
+        unsafe { device.destroy_shader_module(module, None) };
+        let sizes: Vec<_> = slots
+            .iter()
+            .map(|slot| vk::DescriptorPoolSize {
+                ty: slot.descriptor_type,
+                descriptor_count: 1,
+            })
+            .collect();
+        let pool = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(1)
+                    .pool_sizes(&sizes),
+                None,
+            )
+        }
+        .map_err(|e| fail("descriptor pool", e))?;
+        // SAFETY: a pool with room for exactly this set.
+        let set = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&set_layouts),
+            )
+        }
+        .map_err(|e| fail("descriptor set", e))?[0];
+        for (index, binding) in bindings.iter().enumerate() {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(index as u32)
+                .descriptor_type(binding.kind());
+            let (images, buffers);
+            let write = match binding {
+                Binding::Image(image) => {
+                    images = [vk::DescriptorImageInfo::default()
+                        .image_view(image.view)
+                        .image_layout(vk::ImageLayout::GENERAL)];
+                    write.image_info(&images)
+                }
+                Binding::Buffer(buffer) => {
+                    buffers = [vk::DescriptorBufferInfo::default()
+                        .buffer(buffer.buffer)
+                        .range(vk::WHOLE_SIZE)];
+                    write.buffer_info(&buffers)
+                }
+            };
+            // SAFETY: the set and the view or buffer named are live.
+            unsafe { device.update_descriptor_sets(&[write], &[]) };
+        }
+        Ok(Self {
+            device: device.clone(),
+            pipeline,
+            layout,
+            set_layout,
+            pool,
+            set,
+            params: std::marker::PhantomData,
+        })
+    }
+
+    /// Run the shader over a `width` by `height` image in groups of 8 by 8.
+    pub(crate) fn dispatch(&self, cb: vk::CommandBuffer, params: P, width: u32, height: u32) {
+        let (device, stage) = (&self.device, vk::PipelineBindPoint::COMPUTE);
+        // SAFETY: the pipeline, layout and set are live and match, and `P` is
+        // plain old data of exactly the pushed size.
+        unsafe {
+            device.cmd_bind_pipeline(cb, stage, self.pipeline);
+            device.cmd_bind_descriptor_sets(cb, stage, self.layout, 0, &[self.set], &[]);
+            let push = std::slice::from_raw_parts(
+                (&raw const params).cast::<u8>(),
+                std::mem::size_of::<P>(),
+            );
+            device.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            device.cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
+        }
+    }
+}
+
+impl<P> Drop for ComputePass<P> {
+    fn drop(&mut self) {
+        // SAFETY: objects of this device's, which the owner lets go of only
+        // once no work uses them.
+        unsafe {
+            self.device.destroy_descriptor_pool(self.pool, None);
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// An image shaders read and write.
+pub(crate) fn image(
+    gpu: &Gpu,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> Result<GpuImage, String> {
+    gpu.create_image(&ImageDescription {
+        image_type: vk::ImageType::TYPE_2D,
+        view_type: vk::ImageViewType::TYPE_2D,
+        format,
+        width,
+        height,
+        depth: 1,
+        levels: 1,
+        layers: 1,
+        samples: 1,
+        usage: gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE,
+        cube: false,
+        components: vk::ComponentMapping::default(),
+    })
+}
+
+/// Order everything recorded after this behind everything before it.
+///
+/// The passes here follow a program's own, which may have been left to order
+/// themselves against later work; this is later work no tracker knows about.
+pub(crate) fn barrier(device: &ash::Device, cb: vk::CommandBuffer) {
+    let all = vk::PipelineStageFlags::ALL_COMMANDS;
+    let memory = [vk::MemoryBarrier::default()
+        .src_access_mask(EVERYTHING)
+        .dst_access_mask(EVERYTHING)];
+    // SAFETY: recording into a command buffer outside a render pass.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cb,
+            all,
+            all,
+            vk::DependencyFlags::empty(),
+            &memory,
+            &[],
+            &[],
+        )
+    };
+}
+
+/// Give fresh images the layout every image here is used in.
+pub(crate) fn initialize(device: &ash::Device, cb: vk::CommandBuffer, images: &[&GpuImage]) {
+    let barriers: Vec<_> = images
+        .iter()
+        .map(|image| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image.image)
+                .subresource_range(WHOLE_COLOR)
+                .dst_access_mask(EVERYTHING)
+        })
+        .collect();
+    // SAFETY: as above.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barriers,
+        )
+    };
+}
+
+/// Copy a whole colour image to one of the same size, converting its format.
+pub(crate) fn copy_color(
+    device: &ash::Device,
+    cb: vk::CommandBuffer,
+    from: vk::Image,
+    to: vk::Image,
+    width: u32,
+    height: u32,
+) {
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let corners = [
+        vk::Offset3D::default(),
+        vk::Offset3D {
+            x: width as i32,
+            y: height as i32,
+            z: 1,
+        },
+    ];
+    let region = vk::ImageBlit::default()
+        .src_subresource(layers)
+        .src_offsets(corners)
+        .dst_subresource(layers)
+        .dst_offsets(corners);
+    let general = vk::ImageLayout::GENERAL;
+    // SAFETY: both images are live, whole and in the general layout.
+    unsafe {
+        device.cmd_blit_image(
+            cb,
+            from,
+            general,
+            to,
+            general,
+            &[region],
+            vk::Filter::NEAREST,
+        )
+    };
+}
+
+/// Copy a whole 32-bit depth image to a buffer of a float per pixel.
+pub(crate) fn copy_depth(
+    device: &ash::Device,
+    cb: vk::CommandBuffer,
+    from: vk::Image,
+    to: &GpuBuffer,
+    width: u32,
+    height: u32,
+) {
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                .layer_count(1),
+        )
+        .image_extent(vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        });
+    // SAFETY: the image is live and in the general layout, and the buffer
+    // holds a 32-bit depth texel per pixel.
+    unsafe {
+        device.cmd_copy_image_to_buffer(cb, from, vk::ImageLayout::GENERAL, to.buffer, &[region])
+    };
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::latewarp::Scene;
+
+    pub(crate) fn gpu() -> Option<&'static Gpu> {
+        crate::vulkan::adapters().ok()?.first()?.gpu().ok()
+    }
+
+    /// A scene uploaded from memory, run through a pass and read back.
+    pub(crate) struct TestScene {
+        gpu: &'static Gpu,
+        color: GpuImage,
+        depth: GpuImage,
+        upload: GpuBuffer,
+        depths: GpuBuffer,
+    }
+
+    impl TestScene {
+        pub(crate) fn new(gpu: &'static Gpu, width: u32, height: u32) -> Self {
+            let texels = u64::from(width) * u64::from(height);
+            let depth = gpu
+                .create_image(&ImageDescription {
+                    image_type: vk::ImageType::TYPE_2D,
+                    view_type: vk::ImageViewType::TYPE_2D,
+                    format: vk::Format::D32_SFLOAT,
+                    width,
+                    height,
+                    depth: 1,
+                    levels: 1,
+                    layers: 1,
+                    samples: 1,
+                    usage: gpu::USAGE_RENDER_TARGET,
+                    cube: false,
+                    components: vk::ComponentMapping::default(),
+                })
+                .unwrap();
+            Self {
+                gpu,
+                color: image(gpu, vk::Format::R16G16B16A16_SFLOAT, width, height).unwrap(),
+                depth,
+                upload: gpu.create_buffer(texels * 8).unwrap(),
+                depths: gpu.create_buffer(texels * 4).unwrap(),
+            }
+        }
+
+        pub(crate) fn run(
+            &self,
+            colors: &[[f32; 4]],
+            depths: &[f32],
+            pass: impl FnOnce(vk::CommandBuffer, Scene),
+        ) -> Vec<[f32; 4]> {
+            let (width, height) = (self.color.width, self.color.height);
+            let halves: Vec<_> = colors.iter().map(|c| c.map(half::f16::from_f32)).collect();
+            // SAFETY: mapped buffers of exactly these sizes, idle between runs.
+            unsafe {
+                self.upload
+                    .contents
+                    .cast::<[half::f16; 4]>()
+                    .copy_from_nonoverlapping(halves.as_ptr(), halves.len());
+                self.depths
+                    .contents
+                    .cast::<f32>()
+                    .copy_from_nonoverlapping(depths.as_ptr(), depths.len());
+            }
+            let region = |aspect| {
+                [vk::BufferImageCopy::default()
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(aspect)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })]
+            };
+            let color = region(vk::ImageAspectFlags::COLOR);
+            let general = vk::ImageLayout::GENERAL;
+            self.gpu
+                .one_shot(|device, cb| {
+                    initialize(device, cb, &[&self.color]);
+                    let fresh = [vk::ImageMemoryBarrier::default()
+                        .new_layout(general)
+                        .image(self.depth.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            ..WHOLE_COLOR
+                        })
+                        .dst_access_mask(EVERYTHING)];
+                    // SAFETY: live images and buffers of matching sizes.
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            cb,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &fresh,
+                        );
+                        let (from, to) = (self.upload.buffer, self.color.image);
+                        device.cmd_copy_buffer_to_image(cb, from, to, general, &color);
+                        device.cmd_copy_buffer_to_image(
+                            cb,
+                            self.depths.buffer,
+                            self.depth.image,
+                            general,
+                            &region(vk::ImageAspectFlags::DEPTH),
+                        );
+                    }
+                    let scene = Scene {
+                        color: self.color.image,
+                        depth: self.depth.image,
+                        width,
+                        height,
+                        jitter: [0.0; 2],
+                    };
+                    pass(cb, scene);
+                    barrier(device, cb);
+                    // SAFETY: as above.
+                    unsafe {
+                        let (from, to) = (self.color.image, self.upload.buffer);
+                        device.cmd_copy_image_to_buffer(cb, from, general, to, &color);
+                    }
+                    barrier(device, cb);
+                })
+                .unwrap();
+            // SAFETY: the work is done, and the buffer holds the picture.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.upload.contents.cast::<[half::f16; 4]>(),
+                    colors.len(),
+                )
+            }
+            .iter()
+            .map(|c| c.map(half::f16::to_f32))
+            .collect()
+        }
+    }
+}

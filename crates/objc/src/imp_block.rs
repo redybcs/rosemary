@@ -192,6 +192,14 @@ mod tests {
     use super::*;
     use std::ffi::c_void;
 
+    /// Held by each test which takes a slot: one freed by another test could
+    /// be taken again before that test has looked at what freeing it left.
+    static SLOTS: Mutex<()> = Mutex::new(());
+
+    fn slots() -> std::sync::MutexGuard<'static, ()> {
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A global block literal with one captured word; global, so neither the
     /// copy nor the release has anything to do.
     #[repr(C)]
@@ -223,6 +231,7 @@ mod tests {
 
     #[test]
     fn a_block_imp_passes_self_and_drops_the_selector() {
+        let _slots = slots();
         let block = literal(add as *const c_void, 0, 7);
         let imp = unsafe { imp_implementationWithBlock(&*block as *const Literal as Id) };
         let call: unsafe extern "C" fn(i64, usize, i64) -> i64 =
@@ -246,6 +255,7 @@ mod tests {
 
     #[test]
     fn many_imps_each_keep_their_own_block() {
+        let _slots = slots();
         let blocks: Vec<_> = (0..1000)
             .map(|i| literal(add as *const c_void, 0, i))
             .collect();
@@ -273,6 +283,7 @@ mod tests {
 
     #[test]
     fn a_struct_returning_block_imp_keeps_the_hidden_pointer_first() {
+        let _slots = slots();
         let block = literal(big as *const c_void, crate::block::USE_STRET_FLAG, 1);
         let imp = unsafe { imp_implementationWithBlock(&*block as *const Literal as Id) };
         let call: unsafe extern "C" fn(i64, usize, i64) -> Big =

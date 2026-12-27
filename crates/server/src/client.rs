@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::codec;
 use crate::credentials::{Change, Credentials, Denied};
+use crate::daemon::SHUTDOWN_LIMIT;
 use crate::location;
 use crate::protocol::{
     Application, Checkin, Launch, Process, Region, Reply, Request, Thread, Usage, VERSION,
@@ -117,6 +118,11 @@ struct Session {
     /// holding its parent's connection.
     pid: i32,
     checkin: Option<Checkin>,
+    /// The application this process is, which every server it checks in with
+    /// is told: one that replaced another has not heard of the launch.
+    application: Option<Application>,
+    /// When a server that is shutting down first turned this process away.
+    turned_away_at: Option<Instant>,
     /// When connecting last failed, so a process without a server does not
     /// try - and launch - on every question.
     failed_at: Option<Instant>,
@@ -183,6 +189,8 @@ static SESSION: ForkSafe<Session> = ForkSafe::new(Session {
     client: None,
     pid: 0,
     checkin: None,
+    application: None,
+    turned_away_at: None,
     failed_at: None,
     warned: false,
     service_failed_at: None,
@@ -230,11 +238,10 @@ fn pid() -> i32 {
 
 /// How long a process waits for a server it launched to start listening.
 const STARTUP: Duration = Duration::from_secs(5);
-/// How long a process waits for an idle server to leave before giving up on a
-/// successor. Longer than an empty launchd takes to exit.
-const SUCCESSION: Duration = Duration::from_secs(10);
 /// How long after a failure before trying again.
 const RETRY: Duration = Duration::from_secs(2);
+/// How often a server that is shutting down is asked again.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(50);
 
 fn open(config: &Config, launch: bool) -> io::Result<Client> {
     let socket = location::socket_in(&config.directory);
@@ -264,10 +271,26 @@ fn open(config: &Config, launch: bool) -> io::Result<Client> {
     }
 }
 
-/// Check in on a fresh connection, if this process has said who it is.
-fn introduce(client: &mut Client, checkin: Option<&mut Checkin>) -> io::Result<()> {
-    let Some(checkin) = checkin else {
-        return Ok(());
+/// Pause before turning again to a server that is shutting down, or to the one
+/// that replaces it. False once this process has waited as long as a shutdown
+/// takes, which it does only once.
+fn outlast(session: &mut Session) -> bool {
+    let since = *session.turned_away_at.get_or_insert_with(|| {
+        eprintln!("rosemary: waiting for the prefix to finish shutting down");
+        Instant::now()
+    });
+    let waiting = since.elapsed() < SHUTDOWN_LIMIT;
+    if waiting {
+        std::thread::sleep(SHUTDOWN_POLL);
+    }
+    waiting
+}
+
+/// Tell the server on `client` who this process is. False when that server is
+/// shutting down.
+fn introduce(session: &mut Session, client: &mut Client) -> io::Result<bool> {
+    let Some(checkin) = &mut session.checkin else {
+        return Ok(true);
     };
     checkin.pid = pid();
     match client.call(&Request::Checkin(checkin.clone()))? {
@@ -286,23 +309,31 @@ fn introduce(client: &mut Client, checkin: Option<&mut Checkin>) -> io::Result<(
             checkin.credentials = credentials;
             checkin.fresh = false;
             checkin.setid = Default::default();
-            Ok(())
         }
-        Reply::Leaving => Err(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            "the last server is still shutting down",
-        )),
-        Reply::Refused(why) => Err(io::Error::other(why)),
-        _ => Err(io::Error::other("unexpected reply to a checkin")),
+        Reply::ShuttingDown => return Ok(false),
+        Reply::Refused(why) => return Err(io::Error::other(why)),
+        _ => return Err(io::Error::other("unexpected reply to a checkin")),
     }
+    if let Some(application) = &session.application {
+        // It runs already, so it is listed and never handed over.
+        let request = Request::Launch {
+            application: application.clone(),
+            launch: Launch::Direct,
+        };
+        if matches!(client.call(&request)?, Reply::ShuttingDown) {
+            return Ok(false);
+        }
+    }
+    session.turned_away_at = None;
+    Ok(true)
 }
 
-/// Whether `error` is what a server that left, or is leaving, gives a process
-/// that had just reached it.
-fn left(error: &io::Error) -> bool {
+/// Whether the other end went away, as a server does that exits before it has
+/// answered everybody who reached it.
+fn hung_up(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
     )
 }
 
@@ -314,6 +345,9 @@ fn ensure(session: &mut Session, launch: bool) -> Option<()> {
         // Closes this process's copy of the parent's descriptor only.
         session.client = None;
         session.pid = pid();
+        // The parent is the application, not its child.
+        session.application = None;
+        session.turned_away_at = None;
         session.failed_at = None;
         // The parent's service connection: work fetched on it would be the
         // parent's, done to the child's memory.
@@ -327,18 +361,18 @@ fn ensure(session: &mut Session, launch: bool) -> Option<()> {
     if session.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         return None;
     }
-    let deadline = Instant::now() + SUCCESSION;
+    let mut cut_off = false;
     let attempt = loop {
-        let attempt = open(config, launch).and_then(|mut client| {
-            introduce(&mut client, session.checkin.as_mut())?;
-            Ok(client)
+        let introduced = open(config, launch).and_then(|mut client| {
+            let accepted = introduce(session, &mut client)?;
+            Ok(accepted.then_some(client))
         });
-        match attempt {
-            // Its successor is started once it is gone.
-            Err(e) if launch && left(&e) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            attempt => break attempt,
+        match introduced {
+            Ok(Some(client)) => break Ok(client),
+            Ok(None) if launch && outlast(session) => {}
+            Ok(None) => break Err(io::Error::other("the prefix is shutting down")),
+            Err(e) if launch && !cut_off && hung_up(&e) => cut_off = true,
+            Err(e) => break Err(e),
         }
     };
     match attempt {
@@ -461,22 +495,35 @@ fn serve(session: &mut Session, config: &Config) {
     }
 }
 
-/// Send `request`, reconnecting once if the connection broke.
+/// Send `request`, reconnecting once if the connection broke, and to the next
+/// server if this one is shutting down.
 pub fn call(request: &Request) -> Option<Reply> {
     if !configured() {
         return None;
     }
     let mut session = SESSION.lock();
-    for _ in 0..2 {
+    let mut cut_off = false;
+    loop {
         ensure(&mut session, true)?;
         match session.client.as_mut()?.call(request) {
+            Ok(Reply::ShuttingDown) => {
+                session.client = None;
+                if !outlast(&mut session) {
+                    return None;
+                }
+            }
             Ok(reply) => return Some(reply),
             // The server went away - restarted, or killed - and the next
             // attempt checks in with whichever replaced it.
-            Err(_) => session.client = None,
+            Err(_) => {
+                session.client = None;
+                if cut_off {
+                    return None;
+                }
+                cut_off = true;
+            }
         }
     }
-    None
 }
 
 /// Introduce this process to the server; it is listed from now on.
@@ -638,15 +685,24 @@ pub fn name_thread(tid: i32, name: &str) {
 /// application for `launch`: then `Some` of that one. `None` without a server,
 /// where every launch is a new instance.
 pub fn launch(application: Application, launch: Launch) -> Option<Option<Application>> {
+    if !configured() {
+        return None;
+    }
     let mut application = application;
     application.pid = pid();
-    match call(&Request::Launch {
-        application,
+    let reply = call(&Request::Launch {
+        application: application.clone(),
         launch,
-    })? {
-        Reply::Launch(running) => Some(running),
+    });
+    let running = match reply {
+        Some(Reply::Launch(running)) => Some(running),
         _ => None,
+    };
+    if !matches!(running, Some(Some(_))) {
+        // Kept without a server too, for the first one there is.
+        SESSION.lock().application = Some(application);
     }
+    running
 }
 
 /// The running applications, oldest first, with `identifier` if given.
@@ -664,10 +720,90 @@ mod tests {
     use super::*;
     use starnix::socket::Peer;
 
+    /// A server for `directory` which takes the launch and is then found
+    /// shutting down. It answers one request on each connection.
+    fn dying_server(directory: &Path) -> std::thread::JoinHandle<Vec<&'static str>> {
+        location::prepare(directory).unwrap();
+        let socket = location::socket_in(directory);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let replies = [
+                Some(Reply::ShuttingDown),
+                Some(Reply::Launch(None)),
+                Some(Reply::ShuttingDown),
+                // Reached, but gone before it answered.
+                None,
+            ];
+            let asked = replies.map(|reply| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let frame = codec::read_frame(&mut stream).unwrap().unwrap();
+                if let Some(reply) = &reply {
+                    codec::write_frame(&mut stream, &codec::encode(reply)).unwrap();
+                } else {
+                    std::fs::remove_file(&socket).unwrap();
+                }
+                match codec::decode(&frame).unwrap() {
+                    Request::Launch { .. } => "launch",
+                    Request::Checkin(_) => "checkin",
+                    _ => "other",
+                }
+            });
+            asked.to_vec()
+        })
+    }
+
+    /// The only test here that may configure this process's client.
+    #[test]
+    fn a_program_started_during_a_shutdown_joins_the_next_server() {
+        fn start(directory: &Path) -> io::Result<()> {
+            let options = crate::daemon::Options {
+                directory: directory.to_path_buf(),
+                linger: Duration::from_secs(60),
+                init: None,
+            };
+            // Serves this process's connection until the process ends.
+            std::thread::spawn(move || crate::daemon::run(&options));
+            Ok(())
+        }
+        let directory =
+            std::env::temp_dir().join(format!("rosemary-server-next-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let dying = dying_server(&directory);
+        configure(Config {
+            directory: directory.clone(),
+            launch: Some(start),
+        });
+
+        let application = Application {
+            bundle: "/Applications/A.app".into(),
+            ..Application::default()
+        };
+        assert_eq!(launch(application, Launch::Open), Some(None));
+        let who = check_in(Checkin {
+            path: "/Applications/A.app/Contents/MacOS/A".into(),
+            fresh: true,
+            ..Checkin::default()
+        });
+        assert!(who.is_some(), "not checked in");
+        assert_eq!(
+            dying.join().unwrap(),
+            ["launch", "launch", "checkin", "checkin"]
+        );
+        let running = applications(None).unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(
+            (running[0].pid, running[0].bundle.as_str()),
+            (pid(), "/Applications/A.app")
+        );
+        assert!(processes().unwrap().iter().any(|p| p.pid == pid()));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn a_server_run_by_another_user_is_refused() {
         // SAFETY: `getuid` has no preconditions.
         let me = unsafe { libc::getuid() };
+        // SAFETY: `getgid` has no preconditions.
         let gid = unsafe { libc::getgid() };
         let other = Peer {
             pid: Some(1),
@@ -679,7 +815,7 @@ mod tests {
         assert!(is_this_user(Some(Peer {
             pid: None,
             uid: me,
-            gid
+            gid,
         })));
     }
 }

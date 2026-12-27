@@ -21,7 +21,8 @@ pub(crate) struct Texture {
 }
 
 impl Texture {
-    /// The framebuffer attachment for one mip level and array slice.
+    /// The framebuffer attachment for one mip level and array slice, or slice
+    /// of a 3D texture's depth.
     pub fn attachment_view(&self, level: u32, slice: u32) -> vk::ImageView {
         // Independent command buffers may attach the same texture concurrently.
         let mut views = self
@@ -52,13 +53,16 @@ impl Texture {
     /// Read from the image rather than the descriptor, so that the figure a
     /// deallocation subtracts is the one its creation added.
     pub fn accounted(&self) -> i64 {
-        if !self.parent.is_null() {
+        if !self.parent.is_null() || self.is_texture_buffer() {
             return 0;
         }
-        i64::from(gpu::texel_size(self.image.format))
-            * i64::from(self.image.width)
-            * i64::from(self.image.height)
-            * i64::from(self.image.layers)
+        let image = &self.image;
+        heap::image_bytes(
+            image.format,
+            [image.width, image.height, image.depth].map(u64::from),
+            u64::from(image.levels),
+            u64::from(image.layers) * u64::from(image.samples.as_raw()),
+        ) as i64
     }
 }
 
@@ -349,7 +353,7 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
         usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
         swizzle: IDENTITY_SWIZZLE,
     };
-    object::make(
+    let texture = object::make(
         c"RosemaryMTLTexture",
         Texture {
             argument: Default::default(),
@@ -361,7 +365,10 @@ pub(crate) fn drawable_texture(gpu: &'static Gpu, image: GpuImage, pixel_format:
             texel_view: vk::BufferView::null(),
             buffer: std::ptr::null_mut(),
         },
-    )
+    );
+    // SAFETY: the texture this call just made.
+    crate::account(unsafe { object::body_ref::<Texture>(texture) }.accounted());
+    texture
 }
 
 pub(super) fn descriptor_field(descriptor: &TextureDescriptor, sel: Sel) -> u64 {
@@ -576,10 +583,11 @@ pub(super) unsafe extern "C" fn replace_region(
     let (block_width, block_height) = gpu::block_extent(texture.image.format);
     let texel = u64::from(gpu::texel_size(texture.image.format));
     let rows = height.div_ceil(u64::from(block_height));
+    let tight_row = width.div_ceil(u64::from(block_width)) * texel;
     let row_bytes = if bytes_per_row != 0 {
         bytes_per_row
     } else {
-        width.div_ceil(u64::from(block_width)) * texel
+        tight_row
     };
     // Metal reads `bytesPerImage` only for a copy with more than one slice to
     // it, and says to pass zero for a 2D texture; a guest which passes the
@@ -588,32 +596,47 @@ pub(super) unsafe extern "C" fn replace_region(
     //
     // This matters because the encoding for this selector did not describe
     // `bytesPerImage` at all until recently, so the argument never arrived.
-    let image_bytes = if bytes_per_image != 0 && depth > 1 {
-        bytes_per_image
-    } else {
-        row_bytes * rows
-    };
-    let Some(total) = image_bytes.checked_mul(depth) else {
-        return gpu::trace(format!(
-            "replaceRegion: {image_bytes} bytes an image over {depth} images overflows"
-        ));
-    };
-    if total == 0 {
-        return;
-    }
-    // The staging buffer is `total` bytes and the copy below reads
-    // `row_length * image_height * depth` of it, so a `bytesPerImage` which
-    // does not cover its own rows would have Vulkan read past the allocation.
+    //
+    // The last row ends with the region's own texels: a region at the right
+    // edge of a larger picture has no more of the guest's memory after it.
+    // The Vulkan copy below ends there too, as long as neither stride is
+    // shorter than what it steps over.
+    let sizes = row_bytes.checked_mul(rows).and_then(|all_rows| {
+        let image_bytes = if bytes_per_image != 0 && depth > 1 {
+            bytes_per_image
+        } else {
+            all_rows
+        };
+        if row_bytes < tight_row || image_bytes < all_rows {
+            return None;
+        }
+        let total = image_bytes
+            .checked_mul(depth - 1)?
+            .checked_add(all_rows - row_bytes + tight_row)
+            .filter(|&total| isize::try_from(total).is_ok())?;
+        let image_rows = image_bytes / row_bytes.max(1);
+        let image_height = image_rows.checked_mul(u64::from(block_height))?;
+        // Vulkan counts the step between images in rows. Where it is not a
+        // whole number of them, each image is a copy of its own.
+        let one_copy = image_rows * row_bytes == image_bytes;
+        Some((
+            total,
+            if one_copy { total } else { image_bytes },
+            if one_copy { depth as u32 } else { 1 },
+            u32::try_from(image_height).ok()?,
+        ))
+    });
     let row_length = row_bytes / texel.max(1) * u64::from(block_width);
-    let image_height = rows * u64::from(block_height);
-    if image_bytes < row_bytes * rows
-        || u32::try_from(row_length).is_err()
-        || u32::try_from(image_height).is_err()
-    {
+    let (Some((total, copy_bytes, copy_depth, image_height)), Ok(row_length)) =
+        (sizes, u32::try_from(row_length))
+    else {
         return gpu::trace(format!(
             "replaceRegion: {bytes_per_row} bytes a row and {bytes_per_image} an image do not \
              describe a {width}x{height}x{depth} region"
         ));
+    };
+    if total == 0 {
+        return;
     }
     // SAFETY: the guest promised `total` readable bytes. They are copied
     // into staging before this returns, as Metal copies them.
@@ -624,40 +647,43 @@ pub(super) unsafe extern "C" fn replace_region(
     let image = texture.image.image;
     let aspect = texture.image.aspect;
     let heap = texture.image.placement.as_deref();
-    let result = texture.gpu.defer(|gpu, batch| {
-        let (buffer, offset) = batch.stage(gpu, source, alignment)?;
+    let result = texture.gpu.defer_write(texture.image.image, |gpu, batch| {
         batch.touch_subresource(gpu, image, heap, checked.level, checked.slice);
-        let copy = vk::BufferImageCopy::default()
-            .buffer_offset(offset)
-            .buffer_row_length(row_length as u32)
-            .buffer_image_height(image_height as u32)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: aspect,
-                mip_level: checked.level,
-                base_array_layer: checked.slice,
-                layer_count: 1,
-            })
-            .image_offset(vk::Offset3D {
-                x: checked.origin[0] as i32,
-                y: checked.origin[1] as i32,
-                z: checked.origin[2] as i32,
-            })
-            .image_extent(vk::Extent3D {
-                width: checked.size[0],
-                height: checked.size[1],
-                depth: checked.size[2],
-            });
-        // SAFETY: recording into the batch's command buffer, which the batch
-        // lock gives this thread alone; the image is in GENERAL from creation.
-        unsafe {
-            gpu.device.cmd_copy_buffer_to_image(
-                batch.command_buffer(),
-                buffer,
-                image,
-                vk::ImageLayout::GENERAL,
-                &[copy],
-            )
-        };
+        for (at, bytes) in source.chunks(copy_bytes as usize).enumerate() {
+            let (buffer, offset) = batch.stage(gpu, bytes, alignment)?;
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(row_length)
+                .buffer_image_height(image_height)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: aspect,
+                    mip_level: checked.level,
+                    base_array_layer: checked.slice,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D {
+                    x: checked.origin[0] as i32,
+                    y: checked.origin[1] as i32,
+                    z: checked.origin[2] as i32 + at as i32,
+                })
+                .image_extent(vk::Extent3D {
+                    width: checked.size[0],
+                    height: checked.size[1],
+                    depth: copy_depth,
+                });
+            // SAFETY: recording into the batch's command buffer, which the
+            // batch lock gives this thread alone; the image is in GENERAL
+            // from creation.
+            unsafe {
+                gpu.device.cmd_copy_buffer_to_image(
+                    batch.command_buffer(),
+                    buffer,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &[copy],
+                )
+            };
+        }
         Ok(())
     });
     if let Err(reason) = result {

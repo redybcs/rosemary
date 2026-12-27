@@ -6,6 +6,8 @@ pub(crate) struct AttachmentDescriptor {
     pub texture: Id,
     pub level: u64,
     pub slice: u64,
+    /// The slice of a 3D texture, which has only one of the other kind.
+    pub depth_plane: u64,
     pub load_action: u64,
     pub store_action: u64,
     pub clear_color: [f64; 4],
@@ -178,6 +180,9 @@ pub(crate) struct RenderPassDescriptor {
     /// `MTLVisibilityResultType`.
     pub visibility_result_type: u64,
     pub render_target_array_length: u64,
+    /// `ROSEMARY_LATE_WARP`: how much mouse motion the program had been given
+    /// when it began the pass, which records later on another thread.
+    pub odometer: [u32; 2],
 }
 
 /// `ROSEMARY_TRACE_PASSES=1`: each distinct render pass shape, once.
@@ -730,7 +735,11 @@ fn gather_attachments(
         samples(&mut key, texture.image.samples, first);
         // Absolute in the underlying image, which a texture view's are not.
         let level = color.level as u32 + texture.image.base_level;
-        let color_slice = color.slice as u32 + texture.image.base_layer;
+        let is_3d = texture.image.depth > 1;
+        let color_slice = match is_3d {
+            true => color.depth_plane as u32,
+            false => color.slice as u32 + texture.image.base_layer,
+        };
         views.push(texture.attachment_view(level, color_slice));
         let (base_width, base_height) = (texture.image.width, texture.image.height);
         let source_image = texture.image.image;
@@ -751,6 +760,9 @@ fn gather_attachments(
             if multisampled {
                 resolve_mask |= 1 << packed_index;
                 resolve_views.push(target.view);
+            } else if is_3d && color_slice != 0 {
+                // FIXME (ACCURACY): the copy names array slices only.
+                gpu::trace_once("a one-sample resolve of a 3D texture's later slice is left out");
             } else {
                 copies.push(PendingCopy {
                     source: source_image,
@@ -765,7 +777,8 @@ fn gather_attachments(
                 });
             }
         }
-        if capturing {
+        // A capture reads array slices only.
+        if capturing && !(is_3d && color_slice != 0) {
             capture_targets.push(crate::capture::Target {
                 image: source_image,
                 aspect: vk::ImageAspectFlags::COLOR,
@@ -1210,8 +1223,47 @@ pub(crate) fn begin_render_pass(
 ) {
     let command = encoder.command();
     let gpu = command.gpu;
+    if crate::redraw::on() {
+        let loads = |attachment: &AttachmentDescriptor| {
+            load_op(attachment.load_action) == vk::AttachmentLoadOp::LOAD
+        };
+        let attachments = descriptor
+            .colors
+            .iter()
+            .chain([&descriptor.depth, &descriptor.stencil])
+            .filter(|attachment| !attachment.texture.is_null())
+            .map(|attachment| {
+                // SAFETY: only textures of this crate's are attached.
+                let texture = unsafe { object::body_ref::<Texture>(attachment.texture) };
+                (texture.image.image, loads(attachment))
+            })
+            // Resolving draws all of an image, which a later pass may load.
+            .chain(
+                descriptor
+                    .colors
+                    .iter()
+                    .filter(|color| resolves(color.store_action))
+                    .filter(|color| !color.resolve_texture.is_null())
+                    .map(|color| {
+                        // SAFETY: as above.
+                        let texture = unsafe { object::body_ref::<Texture>(color.resolve_texture) };
+                        (texture.image.image, false)
+                    }),
+            )
+            .collect::<Vec<_>>();
+        command.keep_redrawing(&attachments, secondary);
+        if attachments
+            .iter()
+            .any(|(image, _)| crate::latewarp::is_drawable(*image))
+        {
+            command.time_scene();
+        }
+    }
     if crate::latewarp::watching() && !secondary {
-        crate::latewarp::before_pass(gpu, command.command_buffer, descriptor);
+        if let Some(frame) = crate::latewarp::before_pass(gpu, command.command_buffer, descriptor) {
+            command.drawing.frame = Some(frame);
+            CAMERA_SHOWN.store(true, Ordering::Relaxed);
+        }
         encoder.late_warp = crate::latewarp::candidate(descriptor);
         encoder.late_warp_buffer = std::ptr::null_mut();
     }
@@ -1295,6 +1347,11 @@ pub(crate) fn begin_render_pass(
         extent: vk::Extent2D { width, height },
     };
     trace_pass(&key, width, height);
+    crate::capture::note(|| {
+        let loads: Vec<_> = key.colors.iter().map(|color| color.1).collect();
+        let depth = key.depth.map(|depth| depth.1);
+        format!("begins {width}x{height}, colours {loads:?}, depth {depth:?}")
+    });
     encoder.capture_pass = crate::capture::claim();
     encoder.resolve_mask = resolve_mask;
     encoder.depth_resolve = key.depth_resolve;
@@ -1537,6 +1594,7 @@ impl AttachmentSlot {
             texture: std::ptr::null_mut(),
             level: 0,
             slice: 0,
+            depth_plane: 0,
             load_action,
             store_action,
             clear_color: [0.0, 0.0, 0.0, 1.0],
@@ -1686,7 +1744,7 @@ pub(super) unsafe extern "C" fn set_attachment_number(receiver: Id, sel: Sel, va
         b"setDepthResolveFilter:" | b"setStencilResolveFilter:" => {
             attachment.resolve_filter = value
         }
-        b"setDepthPlane:" => (),
+        b"setDepthPlane:" => attachment.depth_plane = value,
         _ => (),
     }
 }
@@ -1797,6 +1855,7 @@ pub(super) unsafe extern "C" fn attachment_number(receiver: Id, sel: Sel) -> u64
     match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
         b"level" => attachment.level,
         b"slice" => attachment.slice,
+        b"depthPlane" => attachment.depth_plane,
         b"loadAction" => attachment.load_action,
         b"storeAction" => attachment.store_action,
         b"clearStencil" => u64::from(attachment.clear_stencil),
@@ -1863,11 +1922,11 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
         return std::ptr::null_mut();
     }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
-    let described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    let mut described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    described.odometer = crate::latewarp::delivered_odometer();
     // SAFETY: a command buffer of this crate's.
     EncoderHandle::vend(receiver, Op::BeginRender(Box::new(described)))
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -14,6 +14,8 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
+pub mod motion;
+
 /// What a pointer did that SDL may not report.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerEvent {
@@ -47,9 +49,16 @@ struct Client {
     wl_proxy_destroy: unsafe extern "C" fn(*mut c_void),
     wl_display_create_queue: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     wl_display_roundtrip_queue: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    wl_display_dispatch_queue_pending: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    wl_display_prepare_read_queue: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    wl_display_read_events: unsafe extern "C" fn(*mut c_void) -> c_int,
+    wl_display_cancel_read: unsafe extern "C" fn(*mut c_void),
+    wl_display_flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    wl_display_get_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
     wl_registry_interface: *const c_void,
     wl_seat_interface: *const c_void,
     wl_pointer_interface: *const c_void,
+    wl_keyboard_interface: *const c_void,
     wl_compositor_interface: *const c_void,
     wl_region_interface: *const c_void,
 }
@@ -340,9 +349,38 @@ fn client() -> Option<&'static Client> {
                     >(symbol(
                         c"wl_display_roundtrip_queue",
                     )?),
+                    wl_display_dispatch_queue_pending: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+                    >(symbol(
+                        c"wl_display_dispatch_queue_pending",
+                    )?),
+                    wl_display_prepare_read_queue: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+                    >(symbol(
+                        c"wl_display_prepare_read_queue",
+                    )?),
+                    wl_display_read_events: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void) -> c_int,
+                    >(symbol(c"wl_display_read_events")?),
+                    wl_display_cancel_read: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void),
+                    >(symbol(c"wl_display_cancel_read")?),
+                    wl_display_flush: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void) -> c_int,
+                    >(symbol(c"wl_display_flush")?),
+                    wl_display_get_fd: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*mut c_void) -> c_int,
+                    >(symbol(c"wl_display_get_fd")?),
                     wl_registry_interface: symbol(c"wl_registry_interface")?,
                     wl_seat_interface: symbol(c"wl_seat_interface")?,
                     wl_pointer_interface: symbol(c"wl_pointer_interface")?,
+                    wl_keyboard_interface: symbol(c"wl_keyboard_interface")?,
                     wl_compositor_interface: symbol(c"wl_compositor_interface")?,
                     wl_region_interface: symbol(c"wl_region_interface")?,
                 })
@@ -354,6 +392,7 @@ fn client() -> Option<&'static Client> {
 const WL_DISPLAY_GET_REGISTRY: u32 = 1;
 const WL_REGISTRY_BIND: u32 = 0;
 const WL_SEAT_GET_POINTER: u32 = 0;
+const WL_SEAT_GET_KEYBOARD: u32 = 1;
 const WL_COMPOSITOR_CREATE_REGION: u32 = 1;
 const WL_REGION_DESTROY: u32 = 0;
 const WL_REGION_ADD: u32 = 1;
@@ -368,6 +407,7 @@ const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT: u32 = 1;
 const ZWP_LOCKED_POINTER_V1_DESTROY: u32 = 0;
 const ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT: u32 = 1;
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const BTN_LEFT: u32 = 0x110;
 const PRESSED: u32 = 1;
 

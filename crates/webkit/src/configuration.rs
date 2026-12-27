@@ -103,17 +103,96 @@ unsafe extern "C" fn script_message_received(manager: Ptr, value: Ptr, data: Ptr
     }) else {
         return;
     };
-    // SAFETY: the signal's value, live for its duration.
-    let body = unsafe { crate::web_view::bridge(engine.api, value) };
+    let api = engine.api;
+    // SAFETY: the signal's value, live for its duration; the marker's members
+    // are plain data, and a body taken out of it is this function's to release.
+    let (address, body) = unsafe {
+        match marked_address(api, value) {
+            Some(_) if (api.jsc_value_object_has_property)(value, c"body".as_ptr()) == 0 => return,
+            Some(address) => {
+                let inner = (api.jsc_value_object_get_property)(value, c"body".as_ptr());
+                let body = crate::web_view::bridge(api, inner);
+                (api.g_object_unref)(inner);
+                (Some(address), body)
+            }
+            None => (None, crate::web_view::bridge(api, value)),
+        }
+    };
     if engine::tracing() {
-        eprintln!("rosemary: webkit: script message to '{name}'");
+        eprintln!("rosemary: webkit: script message to '{name}' from {address:?}");
     }
-    let message = crate::web_view::script_message(manager as usize, &name, body);
+    let message =
+        crate::web_view::script_message(manager as usize, address.as_deref(), &name, body);
     // SAFETY: a handler answers the `WKScriptMessageHandler` method.
     unsafe {
         send!(handler, "userContentController:didReceiveScriptMessage:",
             object => Id, message => Id; ())
     };
+}
+
+/// The secret [`frame_marker`] shows it by.
+pub fn marker_key() -> &'static str {
+    static KEY: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(
+            || corefoundation::uuid::format(&corefoundation::uuid::generate()),
+        );
+    &KEY
+}
+
+/// The script that makes the main frame's messages carry the frame's address,
+/// since WPE WebKit does not say which frame posted one: `{key, url, body}`.
+///
+/// It runs in the top frame alone and before the page, so everything it calls
+/// is still WebKit's. No page can reach the key: the envelope has no prototype
+/// for a getter to be put on, and only WebKit is ever handed it.
+pub fn frame_marker() -> Script {
+    let source = format!(
+        r#"(() => {{
+  "use strict";
+  if (typeof UserMessageHandler !== "function") return;
+  const key = {}, page = window.location, {{ apply }} = Reflect;
+  const prototype = UserMessageHandler.prototype, post = prototype.postMessage;
+  prototype.postMessage = function postMessage(body) {{
+    const sent = {{ __proto__: null, key, url: page.href, body }};
+    return apply(post, this, arguments.length ? [sent] : []);
+  }};
+}})();"#,
+        crate::js::quote(marker_key())
+    );
+    Script {
+        source,
+        at_document_start: true,
+        main_frame_only: true,
+    }
+}
+
+/// The address in a message [`frame_marker`] wrapped, or `None` for one from
+/// a frame it does not run in.
+///
+/// # Safety
+///
+/// `value` must be a live `JSCValue`.
+unsafe fn marked_address(api: &wpe::Api, value: Ptr) -> Option<String> {
+    // SAFETY: the caller's obligation; each member and its text are owned here.
+    unsafe {
+        if (api.jsc_value_is_object)(value) == 0 {
+            return None;
+        }
+        let member = |name: &std::ffi::CStr| {
+            let member = (api.jsc_value_object_get_property)(value, name.as_ptr());
+            let found = ((api.jsc_value_is_string)(member) != 0).then(|| {
+                let text = (api.jsc_value_to_string)(member);
+                let owned = wpe::text(text);
+                (api.g_free)(text.cast());
+                owned
+            });
+            (api.g_object_unref)(member);
+            found
+        };
+        (member(c"key")? == marker_key())
+            .then(|| member(c"url"))
+            .flatten()
+    }
 }
 
 /// Expose the handler `name` to pages as `window.webkit.messageHandlers`
@@ -334,6 +413,16 @@ pub unsafe fn media_requiring_user_action_of(object: Id) -> usize {
     })
 }
 
+/// The data store a view made with this configuration keeps its cookies in, or
+/// null when the guest has neither set nor asked for one.
+///
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated.
+pub unsafe fn data_store_of(object: Id) -> Id {
+    unsafe { configuration(object) }.map_or(std::ptr::null_mut(), |c| c.data_store as Id)
+}
+
 /// The configuration's content controller, for a view being made with it.
 ///
 /// # Safety
@@ -415,6 +504,7 @@ fn rebuild_scripts(engine: &Engine, controller: &Controller) {
     let manager = controller.manager as Ptr;
     // SAFETY: the controller's own manager.
     unsafe { (engine.api.webkit_user_content_manager_remove_all_scripts)(manager) };
+    add_to_manager(engine, manager, &frame_marker());
     if let Some(agent) = &controller.page_user_agent {
         add_to_manager(engine, manager, &user_agent_override(agent));
     }

@@ -103,7 +103,11 @@ struct Open {
 static ENTRIES: Mutex<Option<HashMap<usize, Open>>> = Mutex::new(None);
 
 fn entries<T>(with: impl FnOnce(&mut HashMap<usize, Open>) -> T) -> T {
+    // Waiting for the lock changes `errno`, which says whether a null
+    // `readdir` was the end or a failure.
+    let errno = crate::errno::get();
     let mut guard = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    crate::errno::set(errno);
     with(guard.get_or_insert_with(HashMap::new))
 }
 
@@ -188,10 +192,10 @@ pub(crate) unsafe fn next_listed(dir: *mut libc::DIR) -> Result<Option<Dirent>, 
 /// `host` is a live `struct dirent` this process's libc returned.
 unsafe fn convert(host: *const libc::dirent) -> Dirent {
     let host = unsafe { &*host };
-    // FreeBSD spells the inode number `d_fileno`; Darwin and Linux spell it `d_ino`.
-    #[cfg(target_os = "freebsd")]
+    // The BSDs spell the inode number `d_fileno`; Darwin and Linux spell it `d_ino`.
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     let ino = host.d_fileno;
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     let ino = host.d_ino;
     #[cfg(target_os = "macos")]
     let seekoff = host.d_seekoff;
@@ -343,7 +347,11 @@ pub unsafe extern "C" fn closedir(dir: *mut libc::DIR) -> c_int {
         return -1;
     }
     entries(|open| open.remove(&(dir as usize)));
-    unsafe { libc::closedir(dir) }
+    unsafe {
+        // As `close` does, while the number still names the directory.
+        let _closing = crate::kqueue::forget(libc::dirfd(dir));
+        libc::closedir(dir)
+    }
 }
 
 /// `DIR *opendir(const char *)`, with the case-insensitive fallback.

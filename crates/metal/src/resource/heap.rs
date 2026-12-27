@@ -89,6 +89,20 @@ fn buffer_quote(length: u64) -> SizeAndAlign {
     }
 }
 
+/// What `images` images of this size and these levels hold.
+pub(super) fn image_bytes(format: vk::Format, extent: [u64; 3], levels: u64, images: u64) -> u64 {
+    let (block_width, block_height) = gpu::block_extent(format);
+    let block = u64::from(gpu::texel_size(format)).max(1);
+    let level_bytes = |level: u64| {
+        let [width, height, depth] = extent.map(|axis| (axis >> level).max(1));
+        width.div_ceil(u64::from(block_width))
+            * height.div_ceil(u64::from(block_height))
+            * depth
+            * block
+    };
+    (0..levels.max(1)).map(level_bytes).sum::<u64>() * images
+}
+
 /// Every level of every slice, at the format's block size.
 fn texture_quote(descriptor: &TextureDescriptor) -> Option<SizeAndAlign> {
     let format = gpu::pixel_format(descriptor.pixel_format);
@@ -96,23 +110,16 @@ fn texture_quote(descriptor: &TextureDescriptor) -> Option<SizeAndAlign> {
         return None;
     }
     let (_, _, layers, _) = descriptor.shape();
-    let (block_width, block_height) = gpu::block_extent(format);
-    let block = u64::from(gpu::texel_size(format)).max(1);
     let depth = match descriptor.texture_type {
         7 => descriptor.depth.max(1),
         _ => 1,
     };
-    let mut size = 0;
-    for level in 0..descriptor.mipmap_level_count.max(1) {
-        let width = (descriptor.width.max(1) >> level).max(1);
-        let height = (descriptor.height.max(1) >> level).max(1);
-        let depth = (depth >> level).max(1);
-        size += width.div_ceil(u64::from(block_width))
-            * height.div_ceil(u64::from(block_height))
-            * depth
-            * block;
-    }
-    size *= u64::from(layers) * descriptor.sample_count.max(1);
+    let size = image_bytes(
+        format,
+        [descriptor.width, descriptor.height, depth],
+        descriptor.mipmap_level_count,
+        u64::from(layers) * descriptor.sample_count.max(1),
+    );
     Some(SizeAndAlign {
         size: round_up(size, TEXTURE_ALIGNMENT),
         align: TEXTURE_ALIGNMENT,

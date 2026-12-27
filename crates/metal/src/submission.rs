@@ -117,7 +117,7 @@ fn worker(gpu: &'static Gpu) {
         // Queue execution is ordered. Once the oldest fence wakes, avoid a
         // blocking driver call for every contiguous submission already done.
         while let Some(submission) = gpu.submissions.pop_signalled(gpu) {
-            submission.finish(Ok(()));
+            submission.complete();
         }
         // A copy queued before the work that just completed is done too.
         crate::swapchain::retire_copied_on(gpu);

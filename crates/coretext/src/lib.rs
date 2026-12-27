@@ -1329,15 +1329,16 @@ pub unsafe extern "C" fn CTFontManagerRegisterFontURLs(
 /// Write a font held in memory where the face database can read it, named by
 /// its contents so the same font is written once. The path, or `None` when it
 /// cannot be written.
+///
+/// The directory is this user's alone, since a file already there is trusted.
 pub fn spill_font(bytes: &[u8]) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
-    let directory = std::env::temp_dir().join("rosemary-fonts");
-    let _ = std::fs::create_dir_all(&directory);
+    let directory = server::location::private_runtime_directory("fonts").ok()?;
     let path = directory.join(format!("{:016x}.ttf", hasher.finish()));
-    if !path.exists() && std::fs::write(&path, bytes).is_err() {
-        return None;
+    if !path.exists() {
+        foundation::filemanager::replace_file(&path, bytes, Some(0o600), false).ok()?;
     }
     Some(path.to_string_lossy().into_owned())
 }
@@ -1444,6 +1445,21 @@ mod tests {
         // SAFETY: a null language is documented.
         let font = unsafe { CTFontCreateUIFontForLanguage(0, size, std::ptr::null()) };
         loaded(font).is_some().then_some(font)
+    }
+
+    #[test]
+    fn a_spilled_font_is_in_a_directory_only_its_owner_can_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let bytes = format!("not a font, from test process {}", std::process::id());
+        let path = spill_font(bytes.as_bytes()).expect("a path");
+        assert_eq!(spill_font(bytes.as_bytes()).as_ref(), Some(&path));
+        let path = std::path::Path::new(&path);
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+        for private in [path.parent().unwrap(), path] {
+            let mode = std::fs::metadata(private).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}", private.display());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
