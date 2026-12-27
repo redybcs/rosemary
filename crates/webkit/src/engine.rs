@@ -101,7 +101,11 @@ fn start() -> Result<Engine, String> {
         .join("WebKit");
     let session = persistent_session(api, &data_directory(), &cache)?;
     let context = unsafe { (api.webkit_web_context_get_default)() };
-    for path in DRIVER_REGISTRIES {
+    // WebKit refuses, and warns of, one that is not there.
+    for path in DRIVER_REGISTRIES
+        .iter()
+        .filter(|path| Path::new(path).exists())
+    {
         let path = wpe::c_string(path);
         unsafe { (api.webkit_web_context_add_path_to_sandbox)(context, path.as_ptr(), 1) };
     }
@@ -239,7 +243,8 @@ const SOFTWARE_RENDERING: &str = "LIBGL_ALWAYS_SOFTWARE";
 /// Where the host's EGL driver (glvnd) and its GBM platform are registered. The web
 /// process's sandbox reaches them only through `/usr/share`, which a relocated WPE (an
 /// AppImage's) replaces with its own; without them NVIDIA's driver is never loaded.
-const DRIVER_REGISTRIES: [&str; 2] = ["/usr/share/glvnd", "/usr/share/egl"];
+/// In an FHS environment of Nix's, what is in `/etc` are links into the last of these.
+const DRIVER_REGISTRIES: [&str; 3] = ["/usr/share/glvnd", "/usr/share/egl", "/.host-etc"];
 
 /// Gives `LIBGL_ALWAYS_SOFTWARE` a value meaning off (WPE and Mesa both read "0" so), so
 /// `start` only ever replaces a value. Adding a variable while other threads read the
