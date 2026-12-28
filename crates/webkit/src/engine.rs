@@ -911,7 +911,9 @@ mod tests {
 
     #[test]
     fn a_cookie_file_is_the_users_alone_and_is_not_emptied() {
-        let root = std::env::temp_dir().join(format!("rosemary-webkit-{}", std::process::id()));
+        // Not the compositor's socket name, which a test in this process may hold.
+        let root =
+            std::env::temp_dir().join(format!("rosemary-webkit-cookies-{}", std::process::id()));
         let file = root.join("data/cookies.sqlite");
         create_private(&file).unwrap();
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
