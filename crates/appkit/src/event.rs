@@ -34,6 +34,13 @@ pub fn has_focus() -> bool {
     FOCUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static PUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the main thread has come for events.
+pub fn pumps() -> u64 {
+    PUMPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `ROSEMARY_BACKGROUND_FPS` as the time between frames while no window has
 /// focus, or `None` where no limit is set.
 pub fn background_interval() -> Option<f64> {
@@ -113,6 +120,7 @@ fn release_held_keys() -> bool {
 
 pub fn pump(app: Id) -> bool {
     let _ = app;
+    PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Before anything else: a thread waiting for a GL context this one holds is
     // a thread that is not drawing, and reaching here is what says this one has
     // finished with it. See `opengl::release_for_other_threads`.
@@ -443,6 +451,8 @@ fn trace_views() {
 }
 
 pub(crate) fn deliver(event: sdl3::video::Event) {
+    #[cfg(target_os = "linux")]
+    crate::health::event(&event);
     if !crate::dialog::deliver_modal(&event) {
         deliver_past_modal(event);
     }
@@ -814,6 +824,7 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
             // repair affects only cursor position, not the SDL raw deltas.
             crate::screen::repair_relative_pointer(id);
             if take_warp_echo(x, y) {
+                window::forget_warp();
                 return;
             }
             // The first real motion after a warp is the one that reports it.
@@ -2491,8 +2502,6 @@ fn delegate_selector(name: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    /// Closing a dialog from its own key handler drops the view and the window
-    /// the key is still being delivered through.
     #[test]
     fn a_wheel_steps_by_a_hundred_and_twentieth_and_a_touchpad_does_not() {
         for notch in [0.0, 1.0, -3.0, 0.125, -0.25, 7.0 / 120.0] {
@@ -2503,6 +2512,8 @@ mod tests {
         }
     }
 
+    /// Closing a dialog from its own key handler drops the view and the window
+    /// the key is still being delivered through.
     #[test]
     fn a_view_and_window_dropped_by_their_key_handler_live_until_the_pool_drains() {
         use objc::sel::Sel;

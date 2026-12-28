@@ -1924,7 +1924,6 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
     let mut described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
     described.odometer = crate::latewarp::delivered_odometer();
-    // SAFETY: a command buffer of this crate's.
     EncoderHandle::vend(receiver, Op::BeginRender(Box::new(described)))
 }
 

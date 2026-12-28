@@ -547,6 +547,28 @@ pub(crate) fn polled_mouse_state() -> Option<(f32, f32, u32)> {
     *held
 }
 
+/// A warp made on Wayland and not yet reported back: where SDL still has the
+/// pointer, in its own coordinates, and the desktop point it was put at.
+static WARPED: std::sync::Mutex<Option<((f32, f32), (f32, f32))>> = std::sync::Mutex::new(None);
+
+fn warped() -> std::sync::MutexGuard<'static, Option<((f32, f32), (f32, f32))>> {
+    WARPED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The pointer was put at the desktop point `to`. The compositor reports it as
+/// motion some time later, and until then SDL answers with the point it left:
+/// a guest that locks the pointer right after warping it froze it there.
+pub(crate) fn note_warp(to: (f32, f32)) {
+    if sdl3::video::is_wayland() {
+        *warped() = sdl3::video::mouse_state().map(|(x, y, _)| ((x, y), to));
+    }
+}
+
+/// The pointer moved, so SDL's answer is the newer one.
+pub(crate) fn forget_warp() {
+    *warped() = None;
+}
+
 /// Measured from the window the pointer is in rather than asked of SDL, whose
 /// global answer on Wayland adds its own placeholder origin instead of the one
 /// [`global_position`] reports.
@@ -555,6 +577,11 @@ pub(crate) fn desktop_mouse_state() -> Option<(f32, f32, u32)> {
         return sdl3::video::global_mouse_state();
     }
     let (x, y, buttons) = sdl3::video::mouse_state()?;
+    if let Some((seen, to)) = *warped()
+        && seen == (x, y)
+    {
+        return Some((to.0, to.1, buttons));
+    }
     // SDL may already have pumped a focus change that our event loop has not
     // delivered yet. Its cached position belongs to its current mouse window.
     let origin = sdl3::video::mouse_focus()
@@ -1240,6 +1267,13 @@ fn covers_display(sdl: sdl3::Window) -> bool {
         return false;
     };
     sdl3::video::display_bounds(display).is_some_and(|b| (b.x, b.y, b.w, b.h) == (x, y, w, h))
+}
+
+/// Whether gamescope is the desktop, whose window manager advertises the
+/// full-screen state and never applies it.
+fn in_gamescope() -> bool {
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.eq_ignore_ascii_case("gamescope"))
 }
 
 /// Whether a shown fullscreen window covers `display`. Hidden and minimized
@@ -4457,7 +4491,9 @@ unsafe extern "C" fn toggle_full_screen(receiver: Id, _sel: Sel, _sender: Id) {
     let live = window_of(receiver).sdl;
     let cancelled = live.is_null() || (was_shown && window_of(receiver).shown == 0);
     let covering = window_of(receiver).covering_fullscreen != 0;
-    if !cancelled && (wanted && !is_fullscreen(live) && covers_display(live) || !wanted && covering)
+    if !cancelled
+        && (wanted && in_gamescope() && !is_fullscreen(live) && covers_display(live)
+            || !wanted && covering)
     {
         let window = window_of(receiver);
         window.covering_fullscreen = wanted as usize;

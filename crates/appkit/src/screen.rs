@@ -1236,12 +1236,15 @@ pub unsafe extern "C" fn CGDisplayGammaTableCapacity(_display: u32) -> u32 {
 
 /// `io_service_t CGDisplayIOServicePort(CGDirectDisplayID)`.
 ///
-/// `MACH_PORT_NULL`, which is what a Mac answers for a display with no IOKit
-/// service behind it. There is no IORegistry here, and a fabricated port number
-/// would be one a caller went on to send a message to.
+/// The registry's display service for a display there is, and
+/// `MACH_PORT_NULL`, a Mac's answer where no service stands behind it, for any
+/// other.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn CGDisplayIOServicePort(_display: u32) -> u32 {
-    0
+pub unsafe extern "C" fn CGDisplayIOServicePort(display: u32) -> u32 {
+    match sdl3::video::displays().contains(&display) {
+        true => iokit::registry::DISPLAY_SERVICE,
+        false => 0,
+    }
 }
 
 /// The display id a screen stands for, for `CVDisplayLink` and its relatives.
@@ -1709,11 +1712,13 @@ unsafe fn warp_mouse_cursor(point: foundation::geometry::NSPoint) -> i32 {
     if relative.is_empty() {
         forget_relative_warp();
         if warp_physical(target, point, local) {
+            crate::window::note_warp(point);
             crate::event::expect_warp_echo(from, local);
         }
         return 0;
     }
     // A relative-mode window reports deltas, never the warp: no echo.
+    crate::window::forget_warp();
     let repeated = known_relative_warp() == Some(point);
     for window in &relative {
         let origin = crate::window::global_position(*window).unwrap_or((0, 0));

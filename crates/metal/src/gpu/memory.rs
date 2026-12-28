@@ -38,9 +38,7 @@ impl Gpu {
         })
     }
 
-    /// Device-local memory the host cannot see where there is some, which on
-    /// a discrete adapter is video memory rather than the small mappable
-    /// window into it; otherwise any device-local type, otherwise any.
+    /// Memory outside the GPU's own, for a texture which no longer fits there.
     fn system_memory_type(&self, bits: u32) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             let kind = self.memory.memory_types[*index as usize];
@@ -51,6 +49,9 @@ impl Gpu {
         })
     }
 
+    /// Device-local memory the host cannot see where there is some, which on
+    /// a discrete adapter is video memory rather than the small mappable
+    /// window into it; otherwise any device-local type, otherwise any.
     pub(crate) fn private_memory_type(&self, bits: u32) -> Option<u32> {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         (0..self.memory.memory_type_count)
@@ -313,6 +314,35 @@ impl Gpu {
         let limit =
             budget.heap_budget[heap] - budget.heap_budget[heap] / OPTIONAL_COPY_RESERVE_DIVISOR;
         budget.heap_usage[heap].saturating_add(length) <= limit
+    }
+
+    /// Has the health log say how much of the device's own memory is in use.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn log_memory_use(&self) {
+        if !self.memory_budget {
+            return;
+        }
+        let physical = self.physical;
+        appkit::health::video_memory_from(move || {
+            let Some(instance) = crate::vulkan::instance() else {
+                return (0, 0);
+            };
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut properties =
+                vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            // SAFETY: the extension is enabled on this device, and both
+            // structures live across the call.
+            unsafe { instance.get_physical_device_memory_properties2(physical, &mut properties) };
+            let memory = properties.memory_properties;
+            (0..memory.memory_heap_count as usize)
+                .filter(|&heap| {
+                    let flags = memory.memory_heaps[heap].flags;
+                    flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                })
+                .fold((0, 0), |(used, most), heap| {
+                    (used + budget.heap_usage[heap], most + budget.heap_budget[heap])
+                })
+        });
     }
 
     /// The heap private buffers are cut from, of `private_memory_type`.

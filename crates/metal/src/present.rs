@@ -697,6 +697,8 @@ pub(crate) fn submit(drawable: Id) -> bool {
         .expect("the entry holds the drawable");
     #[cfg(target_os = "linux")]
     darwin::placement::frame();
+    #[cfg(target_os = "linux")]
+    appkit::health::frame();
     if !slot.submit() {
         return false;
     }

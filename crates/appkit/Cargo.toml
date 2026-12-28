@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
 exports.workspace = true
 darwin.workspace = true
 objc.workspace = true
@@ -18,6 +19,7 @@ foundation.workspace = true
 sdl3.workspace = true
 chrome.workspace = true
 gamecontroller.workspace = true
+iokit.workspace = true
 iosurface.workspace = true
 static_init.workspace = true
 owned_ttf_parser.workspace = true
@@ -27,7 +29,6 @@ zbus.workspace = true
 
 [dev-dependencies]
 sdl3 = { workspace = true, features = ["test-support"] }
-libc.workspace = true
 
 [lints]
 workspace = true

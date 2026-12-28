@@ -7,7 +7,6 @@
 //! queries need no context and live here.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use static_init::dynamic;
 
@@ -219,27 +218,13 @@ pub unsafe extern "C" fn CGLDescribeRenderer(
 
 /// The GPU's memory in bytes.
 ///
-/// There is no portable GL query for this - Apple answers it from the kernel's
-/// own device tree - so it comes from, in order: `ROSEMARY_VIDEO_MEMORY_MB`, a
-/// vendor extension of the current context, the DRM driver's sysfs, and last
-/// the share of system memory a GPU without dedicated memory can use. Asking a
-/// driver needs a context current: `glGetIntegerv` without one is undefined.
+/// `ROSEMARY_VIDEO_MEMORY_MB` first, for a driver that cannot say, then what
+/// the driver or the system reports, and last the share of system memory a GPU
+/// without dedicated memory can use.
 fn memory_bytes() -> u64 {
-    // The last driver answer, since the question is often asked before any
-    // context exists - a launcher checking the hardware before the game makes
-    // one - and a GPU's memory does not change between contexts.
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    if let Some(bytes) = memory_from_environment() {
-        return bytes;
-    }
-    if let Some(bytes) = memory_from_driver() {
-        LAST.store(bytes, Ordering::Relaxed);
-        return bytes;
-    }
-    match LAST.load(Ordering::Relaxed) {
-        0 => memory_from_sysfs().unwrap_or_else(memory_shared_with_system),
-        bytes => bytes,
-    }
+    memory_from_environment()
+        .or_else(sdl3::gpu_memory::total_bytes)
+        .unwrap_or_else(memory_shared_with_system)
 }
 
 /// `ROSEMARY_VIDEO_MEMORY_MB`: what the user says the GPU has, for a driver
@@ -257,22 +242,6 @@ fn megabytes_to_bytes(text: &str) -> Option<u64> {
     megabytes.checked_mul(BYTES_PER_MEGABYTE)
 }
 
-/// With no context: the largest dedicated memory a DRM driver reports, which
-/// amdgpu and xe publish as `mem_info_vram_total`, in bytes.
-fn memory_from_sysfs() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let cards = std::fs::read_dir("/sys/class/drm").ok()?;
-    cards
-        .filter_map(Result::ok)
-        .filter_map(|card| {
-            std::fs::read_to_string(card.path().join("device/mem_info_vram_total")).ok()
-        })
-        .filter_map(|text| text.trim().parse::<u64>().ok())
-        .max()
-}
-
 /// A GPU with no memory of its own - an integrated one, which i915 is - draws
 /// from system memory, so its video memory is the part of that it may take.
 ///
@@ -280,38 +249,6 @@ fn memory_from_sysfs() -> Option<u64> {
 /// what the driver would actually grant.
 fn memory_shared_with_system() -> u64 {
     starnix::system::physical_memory() / 2
-}
-
-/// The current context's driver, through a vendor extension.
-fn memory_from_driver() -> Option<u64> {
-    /// `GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX`, in kilobytes.
-    const NVX_DEDICATED_VIDMEM: u32 = 0x9047;
-    /// `GL_TEXTURE_FREE_MEMORY_ATI`, whose first word is the free pool in
-    /// kilobytes. Free rather than total, which is the only thing this
-    /// extension reports.
-    const ATI_TEXTURE_FREE_MEMORY: u32 = 0x87FC;
-
-    sdl3::video::gl_current_version()?;
-    let f = sdl3::video::gl_proc_address(c"glGetIntegerv")?;
-    // SAFETY: `void glGetIntegerv(GLenum, GLint *)`.
-    let get: unsafe extern "C" fn(u32, *mut i32) = unsafe { std::mem::transmute(f) };
-    let read = |name| {
-        let mut value = [-1_i32; 4];
-        // SAFETY: four writable words, which is more than either name writes.
-        unsafe { get(name, value.as_mut_ptr()) };
-        value[0]
-    };
-    let kilobytes = if sdl3::video::gl_extension_supported(c"GL_NVX_gpu_memory_info") {
-        read(NVX_DEDICATED_VIDMEM)
-    } else if sdl3::video::gl_extension_supported(c"GL_ATI_meminfo") {
-        read(ATI_TEXTURE_FREE_MEMORY)
-    } else {
-        return None;
-    };
-    u64::try_from(kilobytes)
-        .ok()
-        .filter(|&kilobytes| kilobytes > 0)
-        .map(|kilobytes| kilobytes * 1024)
 }
 
 /// `CGLError CGLDestroyRendererInfo(CGLRendererInfoObj rend)`

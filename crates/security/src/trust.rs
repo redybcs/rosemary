@@ -862,9 +862,7 @@ fn evaluate<'a>(
                     chain: built,
                 };
             }
-            Err(webpki::Error::CertExpired { not_after, .. })
-                if options & ALLOW_EXPIRED != 0 =>
-            {
+            Err(webpki::Error::CertExpired { not_after, .. }) if options & ALLOW_EXPIRED != 0 => {
                 time = not_after;
             }
             Err(webpki::Error::CertExpired { .. } | webpki::Error::CertNotValidYet { .. }) => {
