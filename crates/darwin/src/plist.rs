@@ -905,10 +905,10 @@ mod tests {
     }
 
     #[test]
-    fn xml_nests_as_deep_as_a_property_list_may() {
+    fn xml_nests_as_deep_as_a_binary_plist_may() {
         let nested = |n: usize| ["<array>".repeat(n), "</array>".repeat(n)].concat();
-        assert!(parse(nested(513).as_bytes()).is_ok());
-        assert!(parse(nested(514).as_bytes()).is_err());
+        assert!(parse(nested(MAX_DEPTH + 1).as_bytes()).is_ok());
+        assert!(parse(nested(MAX_DEPTH + 2).as_bytes()).is_err());
     }
 
     #[test]
