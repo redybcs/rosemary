@@ -2,6 +2,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 /// No call reaches this process's memory through the kernel more directly
 /// than a pipe does.
 pub mod affinity {
@@ -45,13 +47,13 @@ pub mod memory {
 
     pub(crate) use crate::memory::no_dma_buf as dma_buf;
 
-    pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
-        use std::os::fd::FromRawFd;
+    pub fn object() -> std::io::Result<libc::os::fd::OwnedFd> {
+        use libc::os::fd::FromRawFd;
         // SAFETY: a NUL-terminated name, which only labels the object.
         match unsafe { libc::memfd_create(c"rosemary-memory-object".as_ptr(), libc::MFD_CLOEXEC) } {
             -1 => Err(std::io::Error::last_os_error()),
             // SAFETY: a descriptor the call just opened.
-            fd => Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }),
+            fd => Ok(unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) }),
         }
     }
 
@@ -64,6 +66,8 @@ pub mod memory {
         }
     }
 }
+
+pub(crate) use crate::files::unsupported as files;
 
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::io;
@@ -185,6 +189,15 @@ fn boot_time() -> Option<libc::timeval> {
     sysctl::by_name::<libc::timeval>(c"kern.boottime")
 }
 
+/// [`Footprint::phys_footprint`], as far as `kinfo_proc` tells.
+// FIXME (ACCURACY): clean file pages are charged and swapped-out memory is not,
+// because `ki_rssize` is one total. `KERN_PROC_VMMAP` counts resident pages per
+// mapping, but names a private file mapping's dirty pages after the file, and is
+// the walk `REGION_COUNT_REUSE_ENV` exists to avoid.
+fn footprint_from(resident_size: u64) -> u64 {
+    resident_size
+}
+
 pub fn footprint(pid: i32) -> Option<Footprint> {
     let proc = kinfo_proc(pid)?;
     let resident_size = (proc.ki_rssize.max(0) as u64).saturating_mul(page_size());
@@ -192,7 +205,7 @@ pub fn footprint(pid: i32) -> Option<Footprint> {
         virtual_size: proc.ki_size as u64,
         resident_size,
         resident_peak: (proc.ki_rusage.ru_maxrss.max(0) as u64 * 1024).max(resident_size),
-        shared_size: 0,
+        phys_footprint: footprint_from(resident_size),
     })
 }
 
@@ -210,9 +223,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         virtual_size: proc.ki_size as u64,
         resident_size,
         resident_peak: (usage.ru_maxrss.max(0) as u64 * 1024).max(resident_size),
-        // Neither the share of resident memory nor bytes moved is counted;
-        // `ru_inblock` and `ru_oublock` are operations, not bytes.
-        shared_size: 0,
+        phys_footprint: footprint_from(resident_size),
         user_ns: timeval_ns(usage.ru_utime),
         system_ns: timeval_ns(usage.ru_stime),
         minor_faults: usage.ru_minflt.max(0) as u64,
@@ -225,6 +236,8 @@ pub fn usage(pid: i32) -> Option<Usage> {
             .filter(|thread| thread.state == State::Running)
             .count() as u32,
         regions,
+        // Bytes moved are not counted; `ru_inblock` and `ru_oublock` are
+        // operations, not bytes.
         read_bytes: 0,
         write_bytes: 0,
         start_ns,
@@ -282,9 +295,18 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     sysctl::bytes(&proc_mib(libc::KERN_PROC_ARGS, pid)).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, crate::process::me()))?;
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))?;
     kinfo::descriptors(&bytes)
+}
+
+/// FIXME (ACCURACY): `KERN_PROC_FILEDESC` holds the endpoints, unread here.
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
+    None
 }
 
 /// The files `KERN_PROC_VMMAP` shows mapped.
@@ -420,6 +442,11 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+/// FIXME (ACCURACY): `kern.cp_times` has them, but is not read.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    None
+}
+
 pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<libc::c_int>(c"kern.smp.cores")
         .filter(|&cores| cores > 0)
@@ -542,8 +569,16 @@ pub fn rename_exclusive(_from: &std::ffi::CStr, _to: &std::ffi::CStr) -> io::Res
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 // `posix_fallocate` is all there is, and it grows the file.
 pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn reflink(_: &std::path::Path, _: &std::path::Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -571,7 +606,7 @@ fn xattr_name(name: &CStr) -> io::Result<&CStr> {
         Some(rest) if rest.len() > 1 => {
             Ok(CStr::from_bytes_with_nul(rest).map_err(|_| io::ErrorKind::InvalidInput)?)
         }
-        _ => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        _ => Err(libc::os::error::from_errno(libc::EOPNOTSUPP)),
     }
 }
 
@@ -611,7 +646,7 @@ fn xattr_get(file: XattrFile<'_>, name: &CStr, buf: &mut [u8]) -> io::Result<usi
         return Ok(length);
     }
     if length > buf.len() {
-        return Err(io::Error::from_raw_os_error(libc::ERANGE));
+        return Err(libc::os::error::from_errno(libc::ERANGE));
     }
     // SAFETY: a buffer of its own length.
     xattr_result(unsafe { xattr_read(file, name, buf.as_mut_ptr().cast(), buf.len()) })

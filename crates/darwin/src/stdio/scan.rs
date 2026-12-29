@@ -16,6 +16,10 @@ use crate::vararg::VaListTag;
 use super::backend::{mbrtowc, wcrtomb};
 use super::{EOF, File, Locked, STDINP, engine};
 
+#[cfg(windows)]
+use libc::{iswspace, wctob};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     fn iswspace(wc: u32) -> c_int;
     fn wctob(wc: u32) -> c_int;

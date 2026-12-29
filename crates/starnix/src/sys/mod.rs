@@ -21,6 +21,10 @@ pub use macos::*;
 mod openbsd;
 #[cfg(target_os = "openbsd")]
 pub use openbsd::*;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{CAN_FORK, detach, roots, start_detached};
 
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod sysctl;
@@ -28,10 +32,18 @@ mod sysctl;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod ifmedia;
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-pub use ifmedia::link_medium;
+pub use ifmedia::{hardware_address, link_medium};
 
 #[cfg(target_os = "linux")]
 mod procmap;
+
+#[cfg(any(target_os = "linux", windows))]
+mod ucontext;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
 
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 mod kinfo;
@@ -40,13 +52,15 @@ mod kinfo;
     target_os = "linux",
     target_os = "freebsd",
     target_os = "macos",
-    target_os = "openbsd"
+    target_os = "openbsd",
+    windows
 )))]
 mod other;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "freebsd",
     target_os = "macos",
-    target_os = "openbsd"
+    target_os = "openbsd",
+    windows
 )))]
 pub use other::*;

@@ -9,7 +9,7 @@ use crate::wire_struct;
 //
 // A server refuses every other version, so an addition the other side may fail
 // to read without harm, such as `Reply::ShuttingDown`, does not change it.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 7;
 
 /// What a process tells the server about itself.
 ///
@@ -212,7 +212,7 @@ wire_struct!(Usage {
     virtual_size,
     resident_size,
     resident_peak,
-    shared_size,
+    phys_footprint,
     user_ns,
     system_ns,
     minor_faults,

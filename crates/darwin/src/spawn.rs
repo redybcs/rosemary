@@ -7,7 +7,16 @@ use crate::vararg::VaList;
 use crate::signal::signal_to_host;
 
 // All supported hosts export these; `libc` omits declarations on some of them.
+#[cfg(windows)]
+use libc::{posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_addfchdir_np};
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn posix_spawnattr_set_csm_np(attr: *const libc::posix_spawnattr_t, flags: u32) -> c_int;
+}
+
 // OpenBSD has them only under the names POSIX gave them later.
+#[cfg(not(windows))]
 unsafe extern "C" {
     #[cfg_attr(target_os = "openbsd", link_name = "posix_spawn_file_actions_addchdir")]
     fn posix_spawn_file_actions_addchdir_np(
@@ -91,6 +100,9 @@ struct Attributes {
     /// guest's word and widened only when a host object is built.
     sigdefault: u32,
     sigmask: u32,
+    /// The mitigations against a hostile sibling thread the child asked for.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    csm: Option<u32>,
 }
 
 /// Read the pointer a guest's `posix_spawn*_t` holds.
@@ -194,7 +206,7 @@ unsafe fn runtime_environ(envp: *const *const c_char) -> Vec<CString> {
 /// This process's environment, without the hand-off it may itself have been
 /// given, which is its parent guest's and not the child's.
 fn host_environ() -> Vec<CString> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     std::env::vars_os()
         .filter(|(name, _)| !crate::env::is_hand_off(name.as_bytes()))
         .filter_map(|(name, value)| {
@@ -213,7 +225,7 @@ fn host_environ() -> Vec<CString> {
 /// knows nothing of who its parent was, so a `sudo`'d command would run as the
 /// user again. What the guest set itself, it keeps.
 fn keep_runtime_settings(out: &mut Vec<CString>) {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     for (name, value) in std::env::vars_os() {
         let name = name.as_bytes();
         // A hand-off this process was given is its parent's, not the child's.
@@ -512,21 +524,25 @@ pub fn interpreter(on_disk: &CStr) -> Option<(CString, Option<CString>)> {
 
 /// Plan the exec of `path` with `argv`: this runtime for a Mach-O, the
 /// translated interpreter for a script, the translated file otherwise.
-fn launch(path: &CStr, argv: &[CString]) -> Launch {
+///
+/// The kernel sees this runtime start and not the guest's program, so whether
+/// a sandbox lets the program run is asked here. The errno when it does not.
+fn launch(path: &CStr, argv: &[CString]) -> Result<Launch, c_int> {
     let on_disk = exec_path(path);
+    crate::sandbox::may_execute(c"process-exec*", &on_disk)?;
     if let Some((runtime, rewritten)) = rewrite(path, &on_disk, argv) {
-        return Launch {
+        return Ok(Launch {
             program: runtime,
             argv: Some(rewritten),
             runtime: true,
-        };
+        });
     }
     let Some((program, argument)) = interpreter(&on_disk) else {
-        return Launch {
+        return Ok(Launch {
             program: on_disk,
             argv: None,
             runtime: false,
-        };
+        });
     };
     // `interpreter [argument] script args...`, with the script named the way
     // the guest named it, so an interpreter that is a guest translates it itself.
@@ -536,20 +552,21 @@ fn launch(path: &CStr, argv: &[CString]) -> Launch {
     script_argv.push(path.to_owned());
     script_argv.extend(argv.iter().skip(1).cloned());
     let program_on_disk = exec_path(&program);
+    crate::sandbox::may_execute(c"process-exec-interpreter", &program_on_disk)?;
     if let Some((runtime, rewritten)) = rewrite(&program, &program_on_disk, &script_argv) {
-        return Launch {
+        return Ok(Launch {
             program: runtime,
             argv: Some(rewritten),
             runtime: true,
-        };
+        });
     }
     // A host interpreter reads the script from this host's filesystem.
     script_argv[script_at] = on_disk;
-    Launch {
+    Ok(Launch {
         program: program_on_disk,
         argv: Some(script_argv),
         runtime: false,
-    }
+    })
 }
 
 /// What `execvp` retries a file the kernel will not execute with:
@@ -582,7 +599,13 @@ pub unsafe extern "C" fn execve(
         return -1;
     }
     let (given, arguments) = unsafe { (CStr::from_ptr(path), argv_of(argv)) };
-    let plan = launch(given, &arguments);
+    let plan = match launch(given, &arguments) {
+        Ok(plan) => plan,
+        Err(errno) => {
+            crate::errno::set(errno);
+            return -1;
+        }
+    };
     let raw = plan.argv.as_deref().map(as_argv);
     let argv = raw.as_ref().map_or(argv, |raw| raw.as_ptr());
     let environment = match plan.runtime {
@@ -738,7 +761,7 @@ fn guest_path_variable() -> String {
 /// of it reports: `ENOENT` for nothing there, `EACCES` for something there
 /// that may not be executed. A name with a slash in it is its own answer.
 fn search_path(name: &CStr) -> Result<CString, c_int> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let bytes = name.to_bytes();
     if bytes.is_empty() {
         return Err(libc::ENOENT);
@@ -933,6 +956,14 @@ impl Attributes {
                     return Err(rc);
                 }
             }
+            // FIXME (ACCURACY): other hosts start the child without them.
+            #[cfg(target_os = "macos")]
+            if let Some(flags) = self.csm {
+                let rc = posix_spawnattr_set_csm_np(&host.0, flags);
+                if rc != 0 {
+                    return Err(rc);
+                }
+            }
         }
         Ok(host)
     }
@@ -1015,7 +1046,10 @@ unsafe fn spawn_host(
     actions: Option<&HostActions>,
     attributes: Option<&HostAttr>,
 ) -> c_int {
-    let plan = launch(path, arguments);
+    let plan = match launch(path, arguments) {
+        Ok(plan) => plan,
+        Err(errno) => return errno,
+    };
     let argv = as_argv(plan.argv.as_deref().unwrap_or(arguments));
     let environment = match plan.runtime {
         // SAFETY: the caller's obligation for `envp`.
@@ -1090,7 +1124,7 @@ pub unsafe extern "C" fn posix_spawnp(
 ///
 /// `command` is null or a NUL-terminated string.
 pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
 
     let shell = exec_path(BSHELL);
     // SAFETY: the translated path is a NUL-terminated string.
@@ -1384,6 +1418,42 @@ pub unsafe extern "C" fn attr_getsigdefault(at: *mut c_void, out: *mut u32) -> c
     }
 }
 
+/// `int posix_spawnattr_set_csm_np(const posix_spawnattr_t *, uint32_t)`
+///
+/// # Safety
+///
+/// `at` holds this module's attribute object.
+pub unsafe extern "C" fn attr_set_csm_np(at: *mut c_void, flags: u32) -> c_int {
+    match unsafe { object::<Attributes>(at) } {
+        Some(attributes) => {
+            attributes.csm = Some(flags);
+            0
+        }
+        None => libc::EINVAL,
+    }
+}
+
+/// `int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *, int)`
+///
+/// Whether the child answers for itself when it asks for a privacy permission.
+/// Nothing in a prefix grants those, so there is nobody to tell.
+///
+/// # Safety
+///
+/// `at` holds this module's attribute object.
+pub unsafe extern "C" fn attr_setdisclaim(at: *mut c_void, _disclaim: c_int) -> c_int {
+    match unsafe { object::<Attributes>(at) } {
+        Some(_) => 0,
+        None => libc::EINVAL,
+    }
+}
+
+/// `pid_t responsibility_get_pid_responsible_for_pid(pid_t)`: every process
+/// answers for itself, as one with no app above it does on a Mac.
+pub extern "C" fn responsible_pid(pid: libc::pid_t) -> libc::pid_t {
+    pid
+}
+
 /// `int posix_spawnattr_setbinpref_np(posix_spawnattr_t *, size_t, cpu_type_t *,
 /// size_t *)`.
 ///
@@ -1548,8 +1618,8 @@ exports::exports! {
         "posix_spawn_file_actions_adddup2" => file_actions_adddup2,
         "posix_spawn_file_actions_addclose" => file_actions_addclose,
         "posix_spawn_file_actions_addinherit_np" => file_actions_addinherit_np,
-        "posix_spawn_file_actions_addchdir_np" => file_actions_addchdir_np,
-        "posix_spawn_file_actions_addfchdir_np" => file_actions_addfchdir_np,
+        "posix_spawn_file_actions_addchdir" | "posix_spawn_file_actions_addchdir_np" => file_actions_addchdir_np,
+        "posix_spawn_file_actions_addfchdir" | "posix_spawn_file_actions_addfchdir_np" => file_actions_addfchdir_np,
         "posix_spawnattr_init" => attr_init,
         "posix_spawnattr_destroy" => attr_destroy,
         "posix_spawnattr_setflags" => attr_setflags,
@@ -1560,8 +1630,13 @@ exports::exports! {
         "posix_spawnattr_setpgroup" => attr_setpgroup,
         "posix_spawnattr_setsigmask" => attr_setsigmask,
         "posix_spawnattr_setsigdefault" => attr_setsigdefault,
+        "posix_spawnattr_set_csm_np" => attr_set_csm_np,
         "posix_spawnattr_setbinpref_np" => attr_setbinpref_np,
         "posix_spawnattr_setarchpref_np" => attr_setarchpref_np,
+    }
+    functions in crate::library::QUARANTINE {
+        "responsibility_spawnattrs_setdisclaim" => attr_setdisclaim,
+        "responsibility_get_pid_responsible_for_pid" => responsible_pid,
     }
 }
 
@@ -1573,7 +1648,7 @@ mod tests {
     /// and the host's own binaries are not.
     #[test]
     fn a_mach_o_is_told_from_an_elf() {
-        let dir = std::env::temp_dir().join(format!("rosemary-spawn-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-spawn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
 
         let mach_o = dir.join("thin");
@@ -1595,7 +1670,7 @@ mod tests {
     /// guest's `argv[0]` - which this runtime derives from the image instead.
     #[test]
     fn a_mach_o_spawn_is_repointed_at_this_runtime() {
-        let dir = std::env::temp_dir().join(format!("rosemary-rewrite-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-rewrite-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let helper = dir.join("ExampleAppCrashHandler");
         std::fs::write(&helper, 0xfeed_facfu32.to_le_bytes()).expect("write");
@@ -1663,7 +1738,7 @@ mod tests {
     }
 
     fn scratch(test: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rosemary-{test}-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         dir
     }
@@ -1705,7 +1780,7 @@ mod tests {
         std::fs::write(&script, format!("#!{} -e\ntrue\n", host_shell.display())).unwrap();
         let argv = [c"script".to_owned(), c"one".to_owned()];
 
-        let plan = launch(&c_path(&script), &argv);
+        let plan = launch(&c_path(&script), &argv).unwrap();
         assert!(!plan.runtime);
         assert_eq!(plan.program, c_path(&host_shell));
         assert_eq!(
@@ -1722,7 +1797,7 @@ mod tests {
         std::fs::write(&shell, 0xfeed_facfu32.to_le_bytes()).unwrap();
         let guest_script = dir.join("guest-script");
         std::fs::write(&guest_script, format!("#!{}\n", shell.display())).unwrap();
-        let plan = launch(&c_path(&guest_script), &argv);
+        let plan = launch(&c_path(&guest_script), &argv).unwrap();
         assert!(
             plan.runtime,
             "a Mach-O interpreter runs through this runtime"
@@ -1736,6 +1811,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn path_search_answers_with_the_guest_spelling_or_an_error() {
         let found = search_path(c"sh").expect("a shell on PATH");
         assert!(found.to_bytes().ends_with(b"/sh"));
@@ -1779,7 +1855,7 @@ mod tests {
 
     /// The flags that collide are the reason this translation exists: Darwin's
     /// `SETEXEC` is Linux's `USEVFORK`, so the word must never be passed through.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn only_the_agreeing_flags_are_forwarded() {
         let attributes = Attributes {

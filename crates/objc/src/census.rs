@@ -21,11 +21,19 @@ fn adjust(class: &'static crate::class::Class, delta: i64) {
 }
 
 /// One instance of `class` was allocated.
+#[inline]
 pub fn allocated(class: &'static crate::class::Class) {
     if enabled() {
-        adjust(class, 1);
-        report();
+        count_allocated(class);
     }
+}
+
+// Out of line, so that every allocation pays only for the check above.
+#[cold]
+#[inline(never)]
+fn count_allocated(class: &'static crate::class::Class) {
+    adjust(class, 1);
+    report();
 }
 
 /// One instance of `class` was freed.

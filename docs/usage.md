@@ -142,13 +142,13 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_LINK_ROWS` | `65536` | Rows in each guest thread's block-link table, rounded up to a power of two (at least 256). A row lets translated code continue straight into the next region instead of exiting to the run loop, so a working set larger than the table shows up as `window miss(es)` and `indirect call` / `ret out of region` exits under `ROSEMARY_STATS`. 32 bytes a row, committed only where rows are written. |
 | `ROSEMARY_LINK_WAYS` | `4` | How many rows of the block-link table one guest address may occupy: `1`, `2` or `4`. Fewer ways let hot addresses that share a row evict each other on every transfer, which Mono's densely packed JIT code does as soon as ASLR overlaps it with another image modulo the table's span. Measure with `tools/unitybench`. |
 | `ROSEMARY_STRICT_IMPORTS` | `0` | Refuse to run a program that has unbound imports, rather than announcing them on stderr and running anyway. Unbound imports are always announced; this only decides whether they are fatal. |
-| `ROSEMARY_DISABLE_SANDBOX_SUPPORT_WARNING_THIS_IS_UNSAFE` | unset | **Unsafe.** Make `sandbox_init` and `sandbox_init_with_parameters` report success without confining anything, with a warning on stderr each time. By default they refuse with an error, since Rosemary cannot yet enforce a Seatbelt profile. For getting a program that insists on a sandbox (Firefox's child processes) running, for hosts without seccomp, and for debugging sandboxed processes with Rosemary's own tools. Never set it while opening untrusted content. |
+| `ROSEMARY_DISABLE_SANDBOX_SUPPORT_WARNING_THIS_IS_UNSAFE` | unset | **Unsafe.** Make `sandbox_init`, `sandbox_init_with_parameters` and `sandbox_apply` report success without confining anything, with a warning on stderr each time. By default a macOS host enforces the profile (see [Sandboxed programs](#sandboxed-programs)), and any other host refuses it with an error, since Rosemary cannot enforce one there. For running a program that insists on a sandbox on such a host, and for debugging sandboxed processes. Never set it while opening untrusted content. |
 | `ROSEMARY_NO_PASSTHROUGH` | `0` | (non-macOS) Never answer a guest import with a host library's symbol. Only what Rosemary implements (Darwin, the frameworks, the Objective-C runtime, the OpenGL bridge and other explicit shims) binds; everything else is reported unbound. Covers the program's link, `dlopen`ed images, `dlsym`, and `dlopen` of host libraries, which is refused. Use it to catch a guest silently bound to a coincidentally-named host function, such as the host's `libstdc++` in place of `libc++`. Combine with `ROSEMARY_STRICT_IMPORTS=1` to make any gap fatal. |
 | `ROSEMARY_SYSCALL_INTERPOSE` | `0` | (native mode, x86-64 Linux with glibc) Set to `1` to trap the raw `syscall` instructions guest code makes itself, rather than through a libc function, before they reach the host kernel under Darwin's numbering. Uses the kernel's syscall user dispatch (Linux 5.11 or later). A trapped call Rosemary does not translate fails with `ENOSYS`. Experimental and off by default: host code that makes raw syscalls outside libc while a guest thread is running can be trapped by mistake, until Rosemary switches the trap off at every guest-to-host boundary. Elsewhere, and in emulated mode, it has no effect. |
 | `ROSEMARY_SYSCALL_TRACE` | unset | (native mode, x86-64 Linux with glibc) The mode for which to trace system calls in. `unknown` logs only unknown syscalls, `all` logs every system call made. |
 | `ROSEMARY_UNBOUND_DETAIL` | `40` | How many unbound imports are named one by one before the rest are only counted. Set to `all` for the whole list. A large application has hundreds, so the default keeps the interesting output - what comes *after* the list - on screen; raise it when a fault at address zero has to be matched against a symbol. |
 | `ROSEMARY_NO_FOREIGN` | `0` | (macOS only - unsafe) Assume that we have reimplemented every framework this app asks of us, disabling foreign Objective-C support in the reimplementations for a slight performance boost. Assumed to be always on with non-macOS systems, since there are no native Objective C frameworks to conflict with. |
-| `ROSEMARY_STEAM` | `1` | Bridge a guest's Steamworks calls to the host's own Steam client, and publish the Mach service `libsteam_api` asks where Steam is. Set to `0` to turn both off, so that a guest asking for Steam is told there is none. Has no effect unless a generated `steamclient.dylib` exists. |
+| `ROSEMARY_STEAM` | `1` | Bridge a guest's Steamworks calls to the host's own Steam client, and answer the Mach service `libsteam_api` asks where Steam is. Stands down for a macOS Steam client, and for games while one runs in the prefix. Set to `0` to turn both off, so that a guest asking for Steam is told there is none. Has no effect unless a generated `steamclient.dylib` exists. |
 | `ROSEMARY_STEAM_CLIENT` | (found) | The generated guest-facing `steamclient.dylib`. Looked for beside the `rosemary` binary, and then in `tools/steamclient/generated/` above it, which is where a checkout leaves it. |
 | `ROSEMARY_STEAM_HOST_CLIENT` | (found) | The host's own `steamclient.so`. Looked for under `$STEAM_COMPAT_CLIENT_INSTALL_PATH`, `~/.steam/sdk64`, `~/.steam/root`, `~/.steam/steam` and `~/.local/share/Steam`. |
 | `ROSEMARY_STEAM_TRACE` | unset | Report every bridged Steamworks call on stderr: the dispatch id, the host interface, and the vtable slot it landed on. |
@@ -174,7 +174,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_TRACE_PREFIX` | unset | Report every guest-to-host path translation on stderr, as the pair of spellings. The namespace sits underneath every file call a guest makes, so this is the first thing to reach for when a program behaves differently inside a prefix. |
 | `ROSEMARY_SERVER` | `on` | Whether guests join their prefix's process server, which is how one guest sees another: `top`, `ps`, `task_for_pid`, `proc_listpids`. The first guest starts the server as `rosemary server` and it exits a few seconds after the last guest. Set to `off` to keep every guest to itself, as if it were the only process on the system. |
 | `ROSEMARY_SERVER_LINGER` | `5` | Seconds a process server stays up with no guest connected, so a shell running one short guest after another keeps one server rather than starting a new one each time. Fractions are accepted; `0` exits as soon as the last guest leaves. |
-| `ROSEMARY_AUDIO_INPUT` | unset | Part of the name of the host recording device that guests record from, ignoring case, in place of SDL's default (for example `internal`). SDL's PipeWire backend lists no virtual source, so when the host's default is one, such as an EasyEffects or noise filter source, SDL records from the first device it lists, which can be a webcam's microphone. Choosing the physical device the filter reads from lets PipeWire's session manager route the guest through the filter again. A value that names no device keeps the default and prints one line. |
+| `ROSEMARY_AUDIO_INPUT` | unset | Prefer a recording device by its exact SDL display name for CoreAudio. Other inputs remain selectable. If the name matches zero or multiple devices, CoreAudio reports no default input. Start the audio source before launching the guest. |
 | `ROSEMARY_WEBKIT_BRIDGE` | unset | Path of a Unix socket whose listener shows `WKWebView`s in place of the embedded WebKitGTK, for example in a window of its own. The two exchange one JSON object per line (`crates/webkit/src/bridge.rs`). If it cannot be reached within five seconds, web views are embedded as usual. WebKit1 `WebView`s are always embedded. |
 | `ROSEMARY_DECORATIONS` | `client` | Who draws a titled window's titlebar. `client` draws a Mac-style titlebar (window buttons, title, and the application's menus) in the window itself, and keeps SDL from loading libdecor, whose GTK 3 plugin cannot share a process with the GTK 4 that WebKit loads. `server` leaves the titlebar to the host's window manager. Applies to the `builtin` AppKit on every host, including macOS with `ROSEMARY_OBJC=builtin`. |
 | `ROSEMARY_MENU` | `global` | Where the application's main menu is shown. `global` (the default) puts it on the desktop's global menu bar when there is one - KDE Plasma's Global Menu widget, or another menu bar that imports `com.canonical.dbusmenu` (on Wayland only through KWin's appmenu protocol) - and takes it out of the windows, except a full-screen window's titlebar reveal, since the window covers that bar; while there is none, the menus are in the windows as with `titlebar`, and they move between the two as the global menu comes and goes. `titlebar` puts them in the titlebar after the window buttons; `strip` puts them in a row of their own under the titlebar, which is the only in-window placement under `server` decorations; `none` shows no menus. A window whose content fills its frame (`NSWindowStyleMaskFullSizeContentView`, as Firefox's does) shows only the window buttons over its content, so under `titlebar` its menus go in a strip above it instead. Key equivalents work whichever is chosen. |
@@ -254,6 +254,43 @@ To run a guest in a prefix of its own for separate saves/preferences:
 ROSEMARY_PREFIX=~/prefixes/game rosemary run ~/games/Foo.app/Contents/MacOS/Foo
 ```
 
+### Sandboxed programs
+
+On a macOS host, a program that confines itself with a Seatbelt profile
+(`sandbox_init` and its relatives, as browsers do for the processes that handle
+web content) is confined by the host's kernel. Rosemary rewrites the profile
+first, so that its rules name what the guest means by them:
+
+* a path is the prefix's file, whichever mount it is in, for `literal`,
+  `subpath`, `prefix` and `regex` filters alike;
+* a Mach service is one registered in the prefix, a preferences domain is the
+  prefix's property list, and a POSIX shared memory object is the guest's own;
+* programs the guest starts stay confined, and one that the profile does not
+  allow fails to start with `EPERM`.
+
+It adds the few things the runtime itself needs, such as its own libraries and
+the sockets that carry Mach messages, and denies the rest of the directory that
+Rosemary's processes share. A filter with no translation makes the call fail with an error
+that names it. What differs from a Mac:
+
+* A profile that allows reading every file also allows reading the host's, which
+  the prefix has at `/Volumes/Host`.
+* The runtime can read the host's system libraries, fonts, time zones and package
+  manager libraries, and some facts about the processor, so a guest can too.
+* The process list and preferences that the process server answers with are not
+  checked against the profile. The server does not let a confined program
+  shut it down, start applications its profile forbids, or read another
+  process's memory map.
+* A profile that lists the system calls it allows has to list those the runtime
+  makes. The kernel stops the program otherwise.
+* Compiled Metal shaders are not saved to the cache from inside a sandbox.
+
+To see what a profile denied, look in the host's log:
+
+```sh
+log stream --style compact --predicate 'sender == "Sandbox"'
+```
+
 ### The Darwin base
 
 A prefix also holds a **base**: the [MiniDarwin](https://github.com/V3L0C1T13S/minidarwin)
@@ -282,6 +319,10 @@ without consent: `rosemary run` asks with a dialog or on the terminal, and
 `ROSEMARY_PREFIX_SETUP` answers in advance. The download (about 2 MB) is
 checked against hashes compiled into this build of Rosemary, and kept in a
 cache so that every other prefix, and every repair, works offline.
+
+When a build ships with a newer MiniDarwin release, `rosemary run` offers to
+update prefixes created from an official release, including those selected
+with `ROSEMARY_PREFIX`. Prefixes created with `--spec` are updated manually.
 
 ```sh
 rosemary prefix create                        # shape, then base for this host's architecture

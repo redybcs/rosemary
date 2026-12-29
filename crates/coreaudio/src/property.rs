@@ -46,6 +46,8 @@ fn matrix_dimensions(unit: &crate::Unit) -> (u32, u32) {
     (inputs, unit.format.channels_per_frame)
 }
 
+/// `kAudioUnitProperty_Latency`, in seconds from a unit's input to its output.
+const LATENCY: u32 = 12;
 /// `kAudioUnitProperty_MaximumFramesPerSlice`, which a guest reads to size its
 /// own mixing buffer.
 const MAXIMUM_FRAMES_PER_SLICE: u32 = 14;
@@ -65,6 +67,14 @@ mod scope {
     pub const OUTPUT: u32 = 2;
 }
 
+fn current_device(unit: &crate::Unit) -> u32 {
+    if unit.recording && !unit.playback && unit.device == crate::hal::OUTPUT_DEVICE {
+        crate::hal::default_input()
+    } else {
+        unit.device
+    }
+}
+
 fn buffer_device(
     unit: &crate::Unit,
     scope: u32,
@@ -79,7 +89,7 @@ fn buffer_device(
     if element != 0 {
         return Err(INVALID_ELEMENT);
     }
-    crate::hal::device(unit.device).ok_or(INVALID_PROPERTY_VALUE)
+    crate::hal::device(current_device(unit)).ok_or(INVALID_PROPERTY_VALUE)
 }
 
 /// The most input elements a mixer may have.
@@ -149,9 +159,12 @@ pub unsafe extern "C" fn AudioUnitSetProperty(
     };
     let status = unsafe { set(&unit, id, scope, element, data, size) };
     // A callback just replaced may still be running, and the guest frees what
-    // it was using next.
-    let calls = std::sync::Arc::clone(&unit.lock().unwrap_or_else(|e| e.into_inner()).calls);
-    calls.wait();
+    // it was using next. Other properties do not wait: a callback in flight
+    // may itself be waiting for the thread that sets them.
+    if carries_a_callback(id) || id == OUTPUT_SET_INPUT_CALLBACK {
+        let calls = std::sync::Arc::clone(&unit.lock().unwrap_or_else(|e| e.into_inner()).calls);
+        calls.wait();
+    }
     crate::trace::say(
         format_args!("set property {id} scope {scope} element {element}"),
         status,
@@ -221,7 +234,7 @@ fn format_of(unit: &crate::Unit, scope: u32, element: u32) -> Format {
         (crate::Kind::Converter, scope::INPUT) => unit.input_format,
         // Element 1 records: its input scope is the device's side.
         (crate::Kind::Output, scope::INPUT) if element == crate::capture::ELEMENT => {
-            crate::hal::input_format().unwrap_or_default()
+            crate::hal::input_format(unit.device).unwrap_or_default()
         }
         (crate::Kind::Output, scope::OUTPUT) if element == crate::capture::ELEMENT => {
             crate::capture::format(unit)
@@ -329,7 +342,7 @@ unsafe fn set(
                         SUCCESS
                     }
                     // The device's own format can be set back, not changed.
-                    scope::INPUT => match crate::hal::input_format() == Some(format) {
+                    scope::INPUT => match crate::hal::input_format(unit.device) == Some(format) {
                         true => SUCCESS,
                         false => FORMAT_NOT_SUPPORTED,
                     },
@@ -475,15 +488,15 @@ unsafe fn set(
                 return INVALID_PROPERTY_VALUE;
             }
             let device = unsafe { *(data as *const u32) };
-            let known = device == crate::hal::OUTPUT_DEVICE
-                || (device == crate::hal::INPUT_DEVICE && crate::hal::has_input());
-            match known {
-                true => {
-                    unit.device = device;
-                    SUCCESS
-                }
-                false => INVALID_PROPERTY_VALUE,
+            if device != crate::hal::OUTPUT_DEVICE && crate::hal::device(device).is_none() {
+                return INVALID_PROPERTY_VALUE;
             }
+            // An initialized recording stream is bound to the source it opened.
+            if unit.capture.is_some() && device != current_device(&unit) {
+                return CANNOT_DO_IN_CURRENT_CONTEXT;
+            }
+            unit.device = device;
+            SUCCESS
         }
         _ => INVALID_PROPERTY,
     }
@@ -569,6 +582,20 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
             unsafe { *(out as *mut u32) = MAXIMUM_FRAMES };
             SUCCESS
         }
+        // No unit here holds frames back.
+        LATENCY if scope == scope::GLOBAL => {
+            // SAFETY: the caller's out-parameters, as this function's.
+            unsafe { answer(&0f64.to_ne_bytes(), capacity, out, size) }
+        }
+        // A unit's output scope has the layout of the device it plays through.
+        AUDIO_CHANNEL_LAYOUT if unit.kind == crate::Kind::Output && scope == scope::OUTPUT => {
+            let Some(device) = crate::hal::device(current_device(&unit)) else {
+                return INVALID_PROPERTY_VALUE;
+            };
+            let layout = crate::hal::preferred_channel_layout(device);
+            // SAFETY: as above.
+            unsafe { answer(&layout, capacity, out, size) }
+        }
         // Read back so that a program can confirm what it set.
         ENABLE_IO | CURRENT_DEVICE | HAS_IO | BUFFER_FRAME_SIZE => {
             let value = match (id, scope) {
@@ -576,7 +603,7 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
                     Ok(device) => device.buffer_frames(),
                     Err(status) => return status,
                 },
-                (CURRENT_DEVICE, _) => unit.device,
+                (CURRENT_DEVICE, _) => current_device(&unit),
                 (ENABLE_IO, scope::INPUT) => u32::from(unit.recording),
                 (ENABLE_IO, _) => u32::from(unit.playback),
                 (_, scope::INPUT) => u32::from(crate::hal::has_input()),
@@ -595,6 +622,27 @@ pub unsafe extern "C" fn AudioUnitGetProperty(
         }
         _ => INVALID_PROPERTY,
     }
+}
+
+/// Answer a property read with `bytes`, or only their size for a null `out`.
+///
+/// # Safety
+///
+/// `size` is writable, and `out` is null or writable for `capacity` bytes.
+unsafe fn answer(bytes: &[u8], capacity: u32, out: *mut c_void, size: *mut u32) -> i32 {
+    // SAFETY: the caller's obligation, with the capacity checked before the
+    // bytes are written.
+    unsafe {
+        *size = bytes.len() as u32;
+        if out.is_null() {
+            return SUCCESS;
+        }
+        if (capacity as usize) < bytes.len() {
+            return INVALID_PROPERTY_VALUE;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), bytes.len());
+    }
+    SUCCESS
 }
 
 /// Whether `AudioUnitSetProperty` takes `id` on `unit` at all.
@@ -748,6 +796,39 @@ mod tests {
             assert_eq!(read, wanted);
             crate::AudioComponentInstanceDispose(handle);
         }
+    }
+
+    #[test]
+    fn an_output_unit_reports_its_latency_and_channel_layout() {
+        let handle = unit();
+        // The header, then a 20-byte description of each of two speakers.
+        let mut layout = [0u32; 3 + 2 * 5];
+        let mut latency = f64::NAN;
+        // SAFETY: a unit this test made, and locals of the sizes given.
+        unsafe {
+            let mut size = size_of::<f64>() as u32;
+            let out = (&raw mut latency).cast();
+            assert_eq!(
+                AudioUnitGetProperty(handle, LATENCY, scope::GLOBAL, 0, out, &mut size),
+                SUCCESS
+            );
+            let mut size = size_of_val(&layout) as u32;
+            let out = layout.as_mut_ptr().cast();
+            assert_eq!(
+                AudioUnitGetProperty(
+                    handle,
+                    AUDIO_CHANNEL_LAYOUT,
+                    scope::OUTPUT,
+                    0,
+                    out,
+                    &mut size
+                ),
+                SUCCESS
+            );
+            assert_eq!(size as usize, 12 + 20 * layout[2] as usize);
+            crate::AudioComponentInstanceDispose(handle);
+        }
+        assert_eq!(latency, 0.0);
     }
 
     /// A format the device cannot be opened for is refused *here*, where the

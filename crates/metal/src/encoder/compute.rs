@@ -1,11 +1,11 @@
 use super::*;
 
-/// What a dispatch's grid size counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Grid {
-    Threadgroups,
-    /// Metal rounds the thread count up to whole threadgroups.
-    Threads,
+/// How many threadgroups a dispatch runs.
+#[derive(Clone, Copy)]
+enum Groups {
+    Counted([u32; 3]),
+    /// Three words the device reads from a buffer at an offset.
+    Indirect(vk::Buffer, u64),
 }
 
 pub(super) unsafe extern "C" fn dispatch_threadgroups(
@@ -14,29 +14,53 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups(
     groups: MtlSize,
     per_group: MtlSize,
 ) {
-    // SAFETY: the runtime sends this only to encoders of this crate's.
-    unsafe { dispatch(receiver, groups, per_group, Grid::Threadgroups) };
+    let counts = [groups.width, groups.height, groups.depth].map(|count| count as u32);
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }
+        .call(move |encoder| dispatch(encoder, per_group, Groups::Counted(counts)));
 }
 
+/// `-dispatchThreads:threadsPerThreadgroup:`, whose grid counts threads. Metal
+/// rounds it up to whole threadgroups.
 pub(super) unsafe extern "C" fn dispatch_threads(
     receiver: Id,
     _sel: Sel,
     threads: MtlSize,
     per_group: MtlSize,
 ) {
-    // SAFETY: the runtime sends this only to encoders of this crate's.
-    unsafe { dispatch(receiver, threads, per_group, Grid::Threads) };
-}
-
-/// # Safety
-/// `receiver` is an encoder of this crate's.
-unsafe fn dispatch(receiver: Id, extent: MtlSize, per_group: MtlSize, grid: Grid) {
+    let counts = [
+        threads.width.div_ceil(per_group.width.max(1)),
+        threads.height.div_ceil(per_group.height.max(1)),
+        threads.depth.div_ceil(per_group.depth.max(1)),
+    ]
+    .map(|count| count as u32);
     // SAFETY: an encoder of this crate's.
     unsafe { EncoderHandle::of(receiver) }
-        .call(move |encoder| record_dispatch(encoder, extent, per_group, grid));
+        .call(move |encoder| dispatch(encoder, per_group, Groups::Counted(counts)));
 }
 
-fn record_dispatch(encoder: &mut Encoder, extent: MtlSize, per_group: MtlSize, grid: Grid) {
+/// `-dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`.
+///
+/// `MTLDispatchThreadgroupsIndirectArguments` is `VkDispatchIndirectCommand`.
+pub(super) unsafe extern "C" fn dispatch_threadgroups_indirect(
+    receiver: Id,
+    _sel: Sel,
+    indirect: Id,
+    offset: u64,
+    per_group: MtlSize,
+) {
+    if indirect.is_null() {
+        return;
+    }
+    // SAFETY: an encoder of this crate's.
+    unsafe { EncoderHandle::of(receiver) }.call(move |encoder| {
+        // SAFETY: only a buffer of this crate's is ever passed.
+        let buffer = unsafe { object::body::<Buffer>(indirect) }.device_buffer();
+        dispatch(encoder, per_group, Groups::Indirect(buffer, offset));
+    });
+}
+
+fn dispatch(encoder: &mut Encoder, per_group: MtlSize, groups: Groups) {
     if encoder.kind != Kind::Compute || encoder.compute_pipeline.is_null() {
         return;
     }
@@ -63,19 +87,6 @@ fn record_dispatch(encoder: &mut Encoder, extent: MtlSize, per_group: MtlSize, g
             }
         },
     };
-    let counts = if grid == Grid::Threads {
-        [
-            (extent.width.div_ceil(per_group.width.max(1))) as u32,
-            (extent.height.div_ceil(per_group.height.max(1))) as u32,
-            (extent.depth.div_ceil(per_group.depth.max(1))) as u32,
-        ]
-    } else {
-        [
-            extent.width as u32,
-            extent.height as u32,
-            extent.depth as u32,
-        ]
-    };
     encoder.bind_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
     if !encoder.bind_resources(
         &state.resources,
@@ -90,18 +101,22 @@ fn record_dispatch(encoder: &mut Encoder, extent: MtlSize, per_group: MtlSize, g
     let command = encoder.command();
     // SAFETY: recording into this command buffer.
     let label = state.profile_label.as_ref().map(|label| {
-        format!(
-            "{label} [{}x{}x{} groups of {}x{}x{}]",
-            counts[0], counts[1], counts[2], size[0], size[1], size[2]
-        )
-        .into()
+        let count = match groups {
+            Groups::Counted([x, y, z]) => format!("{x}x{y}x{z}"),
+            Groups::Indirect(..) => "indirect".to_owned(),
+        };
+        let [x, y, z] = size;
+        format!("{label} [{count} groups of {x}x{y}x{z}]").into()
     });
     encoder.order_dispatches();
     encoder.record_as(label, || unsafe {
-        command
-            .gpu
-            .device
-            .cmd_dispatch(command.command_buffer, counts[0], counts[1], counts[2])
+        let device = &command.gpu.device;
+        match groups {
+            Groups::Counted([x, y, z]) => device.cmd_dispatch(command.command_buffer, x, y, z),
+            Groups::Indirect(buffer, offset) => {
+                device.cmd_dispatch_indirect(command.command_buffer, buffer, offset)
+            }
+        }
     });
     // A serial encoder's next dispatch sees everything this one wrote.
     if !encoder.concurrent {
@@ -141,7 +156,7 @@ impl Encoder {
             command.gpu.device.cmd_pipeline_barrier(
                 command.command_buffer,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
                 vk::DependencyFlags::empty(),
                 &[memory],
                 &[],

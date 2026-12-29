@@ -8545,11 +8545,11 @@ fn real_gbm_picture_with_pixels(
     };
     // Pick the exact render node used by the presenter, not a buffer owned by
     // another physical GPU which would fail cross-device import.
-    use std::os::fd::FromRawFd;
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fd::FromRawFd;
+    use libc::os::fs::MetadataExt;
     let node = ["/dev/dri/renderD128", "/dev/dri/renderD129"]
         .into_iter()
-        .find(|path| std::fs::metadata(path).is_ok_and(|meta| meta.rdev() == importer.device))
+        .find(|path| libc::os::fs::metadata(path).is_ok_and(|meta| meta.rdev() == importer.device))
         .expect("no matching DRM render node for the Vulkan importer");
     // Resolve GBM dynamically to keep portable builds independent of the
     // distribution's libgbm development package.
@@ -8642,7 +8642,7 @@ fn real_gbm_picture_with_pixels(
             fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
             modifier,
             planes: vec![appkit::backing::DmabufPlane {
-                fd: std::os::fd::OwnedFd::from_raw_fd(exported),
+                fd: libc::os::fd::OwnedFd::from_raw_fd(exported),
                 offset: 0,
                 stride,
             }],
@@ -9223,7 +9223,7 @@ fn oversized_external_dma_buff_composes_actual_source_pixels() {
 #[test]
 #[cfg(target_os = "linux")]
 fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
-    use std::os::fd::FromRawFd;
+    use libc::os::fd::FromRawFd;
     let fd = unsafe {
         libc::memfd_create(
             c"rosemary-linear-crop".as_ptr(),
@@ -9284,7 +9284,7 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
                 fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
                 modifier: 0,
                 planes: vec![appkit::backing::DmabufPlane {
-                    fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+                    fd: unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
                     offset: 0,
                     stride: 4096,
                 }],
@@ -9361,7 +9361,7 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
     ) {
         return;
     }
-    use std::os::fd::FromRawFd;
+    use libc::os::fd::FromRawFd;
     let Some((window, gpu, mut state, metal, whole)) = v10_fifo_fixture() else {
         return;
     };
@@ -9408,7 +9408,7 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
         fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 0,
         planes: vec![appkit::backing::DmabufPlane {
-            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            fd: unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
             offset: 0,
             stride,
         }],
@@ -16519,7 +16519,7 @@ fn rejected_linear_dma_worker_commits_original_publication() {
     if isolate_vulkan_graphical_test("rejected_linear_dma_worker_commits_original_publication") {
         return;
     }
-    use std::os::fd::FromRawFd;
+    use libc::os::fd::FromRawFd;
     let retirement = AwaitTestWindowRetirements;
     let gpu = crate::vulkan::adapters()
         .unwrap()
@@ -16584,7 +16584,7 @@ fn rejected_linear_dma_worker_commits_original_publication() {
         fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 0,
         planes: vec![appkit::backing::DmabufPlane {
-            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            fd: unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
             offset: 0,
             stride,
         }],

@@ -8,14 +8,14 @@ use corefoundation::base::CFTypeRef;
 use prefix::shared_file::{Edit, SharedFile};
 
 /// `OSStatus`, in the values these calls answer with.
-type OSStatus = i32;
-const SUCCESS: OSStatus = 0;
+pub(crate) type OSStatus = i32;
+pub(crate) const SUCCESS: OSStatus = 0;
 /// `errSecItemNotFound`.
-const ITEM_NOT_FOUND: OSStatus = -25300;
+pub(crate) const ITEM_NOT_FOUND: OSStatus = -25300;
 /// `errSecDuplicateItem`.
-const DUPLICATE_ITEM: OSStatus = -25299;
+pub(crate) const DUPLICATE_ITEM: OSStatus = -25299;
 /// `errSecParam`.
-const PARAM: OSStatus = -50;
+pub(crate) const PARAM: OSStatus = -50;
 /// `errSecIO`: the store could not be read or written.
 const IO: OSStatus = -36;
 
@@ -51,11 +51,101 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_kSecMatchLimitOne", "m_LimitOne"),
     ("_kSecMatchLimitAll", "m_LimitAll"),
     ("_kSecReturnRef", "r_Ref"),
-    ("_kSecReturnPersistentRef", "r_PersistentRef"),
     ("_kSecAttrComment", "icmt"),
     ("_kSecAttrDescription", "desc"),
     ("_kSecKeyAlgorithmRSAEncryptionRaw", "algid:encrypt:RSA:raw"),
     ("_kSecTransformInputAttributeName", "INPUT"),
+    // Item, key and code-signing dictionary keys.
+    ("_kSecAttrAccessControl", "accc"),
+    ("_kSecAttrAccessGroup", "agrp"),
+    ("_kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly", "cku"),
+    ("_kSecAttrAccessibleWhenUnlockedThisDeviceOnly", "aku"),
+    ("_kSecAttrApplicationLabel", "klbl"),
+    ("_kSecAttrApplicationTag", "atag"),
+    ("_kSecAttrCanSign", "sign"),
+    ("_kSecAttrCreationDate", "cdat"),
+    ("_kSecAttrIsPermanent", "perm"),
+    ("_kSecAttrKeySizeInBits", "bsiz"),
+    ("_kSecAttrKeyType", "type"),
+    ("_kSecAttrKeyTypeECSECPrimeRandom", "73"),
+    ("_kSecAttrModificationDate", "mdat"),
+    ("_kSecAttrSynchronizable", "sync"),
+    ("_kSecAttrTokenID", "tkid"),
+    ("_kSecAttrTokenIDSecureEnclave", "com.apple.setoken"),
+    ("_kSecAttrType", "type"),
+    ("_kSecCFErrorResourceAltered", "SecCSResourceAltered"),
+    ("_kSecCFErrorResourceMissing", "SecCSResourceMissing"),
+    ("_kSecClassCertificate", "cert"),
+    ("_kSecClassIdentity", "idnt"),
+    ("_kSecClassKey", "keys"),
+    ("_kSecCodeInfoCertificates", "certificates"),
+    ("_kSecCodeInfoMainExecutable", "main-executable"),
+    ("_kSecCodeInfoPList", "info-plist"),
+    ("_kSecCodeInfoUnique", "unique"),
+    ("_kSecCodeSignerEntitlements", "entitlements"),
+    ("_kSecCodeSignerFlags", "flags"),
+    ("_kSecCodeSignerIdentity", "signer"),
+    ("_kSecGuestAttributeAudit", "audit"),
+    ("_kSecGuestAttributeDynamicCode", "dynamicCode"),
+    (
+        "_kSecGuestAttributeDynamicCodeInfoPlist",
+        "dynamicCodeInfoPlist",
+    ),
+    ("_kSecGuestAttributePid", "pid"),
+    (
+        "_kSecKeyAlgorithmECDSASignatureDigestX962SHA1",
+        "algid:sign:ECDSA:digest-X962:SHA1",
+    ),
+    (
+        "_kSecKeyAlgorithmECDSASignatureDigestX962SHA256",
+        "algid:sign:ECDSA:digest-X962:SHA256",
+    ),
+    (
+        "_kSecKeyAlgorithmECDSASignatureDigestX962SHA384",
+        "algid:sign:ECDSA:digest-X962:SHA384",
+    ),
+    (
+        "_kSecKeyAlgorithmECDSASignatureDigestX962SHA512",
+        "algid:sign:ECDSA:digest-X962:SHA512",
+    ),
+    (
+        "_kSecKeyAlgorithmECDSASignatureMessageX962SHA256",
+        "algid:sign:ECDSA:message-X962:SHA256",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA1",
+        "algid:sign:RSA:digest-PKCS1v15:SHA1",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256",
+        "algid:sign:RSA:digest-PKCS1v15:SHA256",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384",
+        "algid:sign:RSA:digest-PKCS1v15:SHA384",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512",
+        "algid:sign:RSA:digest-PKCS1v15:SHA512",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPSSSHA256",
+        "algid:sign:RSA:digest-PSS:SHA256:SHA256:32",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPSSSHA384",
+        "algid:sign:RSA:digest-PSS:SHA384:SHA384:48",
+    ),
+    (
+        "_kSecKeyAlgorithmRSASignatureDigestPSSSHA512",
+        "algid:sign:RSA:digest-PSS:SHA512:SHA512:64",
+    ),
+    ("_kSecKeyAlgorithmRSASignatureRaw", "algid:sign:RSA:raw"),
+    ("_kSecPrivateKeyAttrs", "private"),
+    ("_kSecReturnPersistentRef", "r_PersistentRef"),
+    ("_kSecUseAuthenticationContext", "u_AuthCtx"),
+    ("_kSecUseDataProtectionKeychain", "nleg"),
+    ("_kSecValueRef", "v_Ref"),
 ];
 
 const INTERNET_PASSWORD: &str = "inet";
@@ -70,12 +160,23 @@ const PLACE: [&str; 4] = ["srvr", "ptcl", "port", "path"];
 /// matched on more would be one a caller could never find again after storing
 /// it with a label it did not repeat.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct Identity {
+pub(crate) struct Identity {
     class: String,
-    service: String,
-    account: String,
+    pub(crate) service: String,
+    pub(crate) account: String,
     /// Empty text for what the item was stored without.
     place: [String; PLACE.len()],
+}
+
+impl Identity {
+    pub(crate) fn generic(service: String, account: String) -> Self {
+        Self {
+            class: "genp".to_string(),
+            service,
+            account,
+            place: Default::default(),
+        }
+    }
 }
 
 /// The items a dictionary names. A part of the identity it leaves out matches
@@ -133,6 +234,41 @@ static ITEMS: Mutex<Store> = Mutex::new(new_store());
 
 fn items() -> std::sync::MutexGuard<'static, Store> {
     ITEMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The first generic password matching the names given; `None` matches any.
+pub(crate) fn find_generic(
+    service: Option<&str>,
+    account: Option<&str>,
+) -> Option<(Identity, Vec<u8>)> {
+    let mut store = items();
+    store.refresh(&store_path(), true);
+    store
+        .contents
+        .iter()
+        .find(|(identity, _)| {
+            identity.class == "genp"
+                && service.is_none_or(|service| identity.service == service)
+                && account.is_none_or(|account| identity.account == account)
+        })
+        .map(|(identity, value)| (identity.clone(), value.clone()))
+}
+
+/// Store `value`, or `false` if there is an item of that identity or the store
+/// could not be written.
+pub(crate) fn add(identity: Identity, value: Vec<u8>) -> bool {
+    insert(&mut items(), &store_path(), identity, value) == SUCCESS
+}
+
+/// Delete the item, or `false` if there is none.
+pub(crate) fn remove(identity: &Identity) -> bool {
+    let status = change(&mut items(), &store_path(), |items| {
+        match items.remove(identity) {
+            Some(_) => SUCCESS,
+            None => ITEM_NOT_FOUND,
+        }
+    });
+    status == SUCCESS
 }
 
 fn store_path() -> PathBuf {
@@ -242,7 +378,7 @@ fn change(store: &mut Store, path: &Path, change: impl FnOnce(&mut Items) -> OSS
     }
 }
 
-fn add(store: &mut Store, path: &Path, identity: Identity, data: Vec<u8>) -> OSStatus {
+fn insert(store: &mut Store, path: &Path, identity: Identity, data: Vec<u8>) -> OSStatus {
     change(store, path, |items| {
         if items.contains_key(&identity) {
             return DUPLICATE_ITEM;
@@ -562,7 +698,7 @@ pub unsafe extern "C" fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRe
     let Some(data) = (unsafe { value_data(attributes) }) else {
         return PARAM;
     };
-    add(&mut items(), &store_path(), identity, data)
+    insert(&mut items(), &store_path(), identity, data)
 }
 
 /// `OSStatus SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)`.
@@ -745,11 +881,11 @@ mod tests {
         let (mut a, mut b) = (new_store(), new_store());
         assert_eq!(find(&mut a, &path, &generic("b")), Err(ITEM_NOT_FOUND));
         assert_eq!(
-            add(&mut b, &path, generic("b").identity(), vec![2]),
+            insert(&mut b, &path, generic("b").identity(), vec![2]),
             SUCCESS
         );
         assert_eq!(
-            add(&mut a, &path, generic("a").identity(), vec![1]),
+            insert(&mut a, &path, generic("a").identity(), vec![1]),
             SUCCESS
         );
         for store in [&mut a, &mut b, &mut new_store()] {
@@ -767,7 +903,10 @@ mod tests {
             std::fs::write(&path, damaged).unwrap();
             let mut store = new_store();
             assert_eq!(find(&mut store, &path, &generic("a")), Err(IO));
-            assert_eq!(add(&mut store, &path, generic("b").identity(), vec![1]), IO);
+            assert_eq!(
+                insert(&mut store, &path, generic("b").identity(), vec![1]),
+                IO
+            );
             assert_eq!(update(&mut store, &path, &generic("a"), &[1]), IO);
             assert_eq!(delete(&mut store, &path, &generic("a")), IO);
             assert_eq!(std::fs::read(&path).unwrap(), damaged);
@@ -800,7 +939,7 @@ mod tests {
         let mut store = new_store();
         for (server, value) in [("a.test", 1), ("b.test", 2)] {
             let identity = internet(Some(server)).identity();
-            assert_eq!(add(&mut store, &path, identity, vec![value]), SUCCESS);
+            assert_eq!(insert(&mut store, &path, identity, vec![value]), SUCCESS);
         }
         let b = internet(Some("b.test"));
         assert_eq!(update(&mut store, &path, &b, &[3]), SUCCESS);
@@ -871,7 +1010,7 @@ mod tests {
         let named = |account| query(&[service, ("acct", account)]);
         for (account, value) in [("access", 1), ("refresh", 2)] {
             let identity = named(data(account.as_bytes())).identity();
-            assert_eq!(add(&mut store, &path, identity, vec![value]), SUCCESS);
+            assert_eq!(insert(&mut store, &path, identity, vec![value]), SUCCESS);
         }
         let mut reloaded = new_store();
         let mut read = |account| find(&mut reloaded, &path, &named(account));
@@ -908,7 +1047,10 @@ mod tests {
         let mut other = generic("c");
         other.service = Some("other".to_string());
         for (item, value) in [(generic("a"), 1), (generic("b"), 2), (other, 3)] {
-            assert_eq!(add(&mut store, path, item.identity(), vec![value]), SUCCESS);
+            assert_eq!(
+                insert(&mut store, path, item.identity(), vec![value]),
+                SUCCESS
+            );
         }
         store
     }

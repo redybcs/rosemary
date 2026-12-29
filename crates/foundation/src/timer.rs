@@ -709,6 +709,28 @@ unsafe extern "C" fn run_until_date(receiver: Id, sel: Sel, limit: Id) {
     {}
 }
 
+/// `-run`: the calling thread's loop, until it has nothing left in it.
+unsafe extern "C" fn run(receiver: Id, _sel: Sel) {
+    // SAFETY: the receiver of a message.
+    let Some(run_loop) = (unsafe { run_loop_of(receiver) })
+        .filter(|l| Arc::ptr_eq(l, &crate::thread::current_run_loop()))
+    else {
+        return;
+    };
+    while run_loop.run_in_mode(runloop::DEFAULT_MODE, f64::INFINITY, false)
+        != runloop::result::FINISHED
+    {}
+}
+
+/// `-performBlock:`, in the default mode.
+unsafe extern "C" fn perform_block(receiver: Id, _sel: Sel, block: Id) {
+    // SAFETY: the receiver of a message.
+    if let Some(run_loop) = unsafe { run_loop_of(receiver) } {
+        let modes = [runloop::DEFAULT_MODE.to_string()];
+        run_loop.perform_block(&modes, objc::block::copy(block) as usize);
+    }
+}
+
 pub(crate) fn install() {
     let nsobject = objc::class::lookup(c"NSObject").expect("the runtime's own NSObject");
     methods!(nsobject, {
@@ -776,6 +798,8 @@ pub(crate) fn install() {
         "addTimer:forMode:" => add_timer_for_mode, c"v32@0:8@16@24";
         "runMode:beforeDate:" => run_mode_before_date, c"B32@0:8@16@24";
         "runUntilDate:" => run_until_date, c"v24@0:8@16";
+        "run" => run, c"v16@0:8";
+        "performBlock:" => perform_block, c"v24@0:8@?16";
         "getCFRunLoop" => get_cf_run_loop, c"^v16@0:8";
         "currentMode" => current_mode, c"@16@0:8";
     });
@@ -849,6 +873,29 @@ mod tests {
             "tick:" => imp, c"v24@0:8@16";
         });
         objc::object::create_instance(class, 0)
+    }
+
+    /// A thread that runs its `NSRunLoop` services its own timers, not the main
+    /// thread's.
+    #[test]
+    fn each_thread_has_a_run_loop_of_its_own() {
+        crate::bootstrap();
+        let current = || {
+            let sel = objc::sel::get("currentRunLoop");
+            // SAFETY: the class method's prototype; the class goes unread.
+            let object = unsafe { current_run_loop(std::ptr::null_mut(), sel) };
+            object as usize
+        };
+        let mine = current();
+        assert_eq!(mine, current());
+        let theirs = std::thread::spawn(move || {
+            let theirs = current();
+            // SAFETY: an `NSRunLoop`.
+            let own = unsafe { run_loop_of(theirs as Id) }.expect("a run loop");
+            assert!(Arc::ptr_eq(own, &corefoundation::runloop::current()));
+            theirs
+        });
+        assert_ne!(mine, theirs.join().unwrap());
     }
 
     /// A scheduled repeating timer fires from the run loop, and stops when it is

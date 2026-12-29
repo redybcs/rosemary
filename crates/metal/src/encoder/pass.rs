@@ -1213,6 +1213,28 @@ pub(super) fn record_pass_defaults(
     }
 }
 
+/// The depth attachment to draw in the layout for one, where the device gains
+/// by it and nothing else can reach the image's memory.
+fn pass_depth(gpu: &Gpu, attachment: &AttachmentDescriptor) -> Option<PassDepth> {
+    if !gpu.depth_attachment_layout || attachment.texture.is_null() {
+        return None;
+    }
+    let image = hazards::tracked_image(attachment.texture)?;
+    // SAFETY: only a texture of this crate's is attached.
+    let texture = unsafe { object::body_ref::<Texture>(attachment.texture) };
+    Some(PassDepth {
+        image,
+        range: vk::ImageSubresourceRange {
+            aspect_mask: gpu::aspect_of(texture.image.format),
+            base_mip_level: attachment.level as u32 + texture.image.base_level,
+            level_count: 1,
+            base_array_layer: attachment.slice as u32 + texture.image.base_layer,
+            layer_count: 1,
+        },
+        attached: false,
+    })
+}
+
 /// Begin the pass `descriptor` describes on `encoder`'s command
 /// buffer. A parallel encoder's pass is begun for secondary command buffers,
 /// so nothing else is recorded into it here.
@@ -1334,6 +1356,7 @@ pub(crate) fn begin_render_pass(
             .push((image.image, gpu::aspect_of(image.format)));
         // Memory another resource may share is not ordered by its image.
         encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
+        command.note_surface_write(texture);
     }
     for texture in owned_textures {
         objc::arc::release(texture);
@@ -1399,6 +1422,7 @@ pub(crate) fn begin_render_pass(
             works_undrawn,
             reads: Vec::new(),
             read_hazard: false,
+            depth: pass_depth(gpu, &descriptor.depth),
         });
         encoder.pending_copies = copies;
         encoder.capture_targets = capture_targets;
@@ -1763,6 +1787,12 @@ pub(super) unsafe extern "C" fn set_attachment_number(receiver: Id, sel: Sel, va
             attachment.resolve_filter = value
         }
         b"setDepthPlane:" => attachment.depth_plane = value,
+        b"setResolveDepthPlane:" if value != 0 => {
+            gpu::trace(format!("setResolveDepthPlane: {value} is not supported"))
+        }
+        // Its only option keeps custom sample positions, which the device
+        // says it does not support.
+        b"setStoreActionOptions:" => (),
         _ => (),
     }
 }
@@ -1923,6 +1953,60 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
             concurrent: dispatch_type == DISPATCH_CONCURRENT,
         },
     )
+}
+
+/// `MTLComputePassDescriptor`.
+///
+/// Counter sampling is the rest of one, and the device says it samples none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ComputePassDescriptor {
+    dispatch_type: u64,
+}
+
+pub(super) unsafe extern "C" fn new_compute_pass_descriptor(_class: Id, _sel: Sel) -> Id {
+    objc::arc::autorelease(object::make(
+        c"MTLComputePassDescriptor",
+        ComputePassDescriptor::default(),
+    ))
+}
+
+pub(super) unsafe extern "C" fn copy_compute_pass_descriptor(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a compute pass descriptor of this crate's.
+    let copied = *unsafe { object::body::<ComputePassDescriptor>(receiver) };
+    object::make(c"MTLComputePassDescriptor", copied)
+}
+
+pub(super) unsafe extern "C" fn compute_pass_dispatch_type(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type
+}
+
+pub(super) unsafe extern "C" fn set_compute_pass_dispatch_type(
+    receiver: Id,
+    _sel: Sel,
+    dispatch_type: u64,
+) {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type = dispatch_type;
+}
+
+pub(super) unsafe extern "C" fn new_compute_encoder_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    descriptor: Id,
+) -> Id {
+    if descriptor.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: a command buffer and a descriptor of this crate's.
+    unsafe {
+        let dispatch_type = compute_pass_dispatch_type(descriptor, sel);
+        new_compute_encoder_with_dispatch_type(receiver, sel, dispatch_type)
+    }
 }
 
 pub(super) unsafe extern "C" fn new_blit_encoder(receiver: Id, _sel: Sel) -> Id {

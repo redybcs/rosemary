@@ -731,15 +731,15 @@ mod tests {
         let spec = format!(
             "format: 1\nidentity:\n  arch: \"x86_64\"\n  project: \"minidarwin\"\n\
              release:\n  sequence: 1\n\
-             artifact:\n  format: \"tar+gzip\"\n  size: {}\n  sha256: \"{}\"\n  sources:\n    - \"file://{}\"\n\
-             manifest:\n  size: {}\n  sha256: \"{}\"\n  tree: \"{}\"\n  sources:\n    - \"file://{}\"\n",
+             artifact:\n  format: \"tar+gzip\"\n  size: {}\n  sha256: \"{}\"\n  sources:\n    - \"{}\"\n\
+             manifest:\n  size: {}\n  sha256: \"{}\"\n  tree: \"{}\"\n  sources:\n    - \"{}\"\n",
             artifact.len(),
             crate::format::sha256_hex(&artifact),
-            files.join("a.tar.gz").display(),
+            crate::fetch::tests::file_url(&files.join("a.tar.gz")),
             manifest_text.len(),
             crate::format::sha256_hex(manifest_text.as_bytes()),
             manifest.tree,
-            files.join("m.yaml").display(),
+            crate::fetch::tests::file_url(&files.join("m.yaml")),
         );
         let spec_path = files.join("spec.yaml");
         std::fs::write(&spec_path, spec).unwrap();
@@ -969,7 +969,7 @@ mod tests {
     /// guest that may now write one cannot reach the shared cache through it.
     #[test]
     fn leaving_immutable_unshares_every_file() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let at = scratch("provision-unshare");
         let (chosen, _) = fixture(&at);
         let cache = Cache::at(at.join("cache"));

@@ -205,7 +205,7 @@ fn frontmost() -> Option<Id> {
         .into_iter()
         .filter_map(|window| {
             let facts = crate::window::facts(window)?;
-            (facts.shown && facts.titled && !facts.panel).then_some((window, facts.key))
+            (facts.shown && facts.titled && !facts.menuless).then_some((window, facts.key))
         })
         .collect();
     shown
@@ -336,7 +336,7 @@ impl Showing {
         let titlebar = crate::decor::inset_for(
             crate::decor::config(),
             facts.titled,
-            facts.panel,
+            facts.menuless,
             facts.fullscreen,
             false,
         ) as f32;

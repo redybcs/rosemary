@@ -8,6 +8,7 @@ pub mod claim;
 mod cocoa;
 pub mod compositor;
 pub mod desktop;
+#[cfg(not(windows))]
 mod glx;
 pub mod gpu_memory;
 #[cfg(any(test, feature = "test-support"))]
@@ -28,6 +29,8 @@ pub mod wayland_mask;
 pub mod wayland_present;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_overlay;
+#[cfg(windows)]
+mod wgl;
 pub mod x11_mask;
 
 pub mod init {
@@ -446,6 +449,8 @@ fn library() -> Option<*mut c_void> {
     static HANDLE: OnceLock<usize> = OnceLock::new();
     let handle = *HANDLE.get_or_init(|| {
         for name in [
+            #[cfg(windows)]
+            c"SDL3.dll",
             c"libSDL3.so.0",
             c"libSDL3.so",
             c"libSDL3.0.dylib",
@@ -694,7 +699,10 @@ pub fn available() -> bool {
 }
 
 pub fn refusal() -> &'static str {
-    "this host has no SDL3: install it from your package manager"
+    match cfg!(windows) {
+        true => "this host has no SDL3: put SDL3.dll beside rosemary.exe",
+        false => "this host has no SDL3: install it from your package manager",
+    }
 }
 
 /// SDL's last error, for a diagnostic.
@@ -2081,6 +2089,7 @@ pub mod video {
         pub const ACCELERATED_VISUAL: i32 = 15;
         pub const CONTEXT_MAJOR_VERSION: i32 = 17;
         pub const CONTEXT_MINOR_VERSION: i32 = 18;
+        pub const CONTEXT_FLAGS: i32 = 19;
         pub const CONTEXT_PROFILE_MASK: i32 = 20;
         pub const SHARE_WITH_CURRENT_CONTEXT: i32 = 21;
     }
@@ -2090,6 +2099,9 @@ pub mod video {
         pub const CORE: i32 = 0x0001;
         pub const COMPATIBILITY: i32 = 0x0002;
     }
+
+    /// The `SDL_GLContextFlag` this tree asks for.
+    pub const FORWARD_COMPATIBLE_CONTEXT: i32 = 0x0002;
 
     /// The `SDL_EventType` values this tree acts on.
     pub mod event_type {
@@ -5063,6 +5075,9 @@ pub mod video {
         share: GlContext,
         version: Option<(i32, i32, i32)>,
     ) -> Result<GlContext, String> {
+        #[cfg(windows)]
+        return crate::wgl::create_shared(window, share, version);
+        #[cfg(not(windows))]
         match host_is_x11() && !egl::in_use() {
             true => crate::glx::create_shared(window, share, version),
             false => egl::create_shared_for(window, share, version),
@@ -5393,8 +5408,8 @@ pub mod video {
                 let path = (devices.query_device)(device as *mut c_void, DRM_RENDER_NODE_FILE);
                 (!path.is_null()).then(|| CStr::from_ptr(path))
             }?;
-            let node = std::fs::metadata(path.to_str().ok()?).ok()?;
-            Some(std::os::unix::fs::MetadataExt::rdev(&node))
+            let node = libc::os::fs::metadata(path.to_str().ok()?).ok()?;
+            Some(libc::os::fs::MetadataExt::rdev(&node))
         }
 
         /// The modifiers a dma-buf of `fourcc` can have for GL to draw into
@@ -5442,7 +5457,7 @@ pub mod video {
 
         /// One plane of a dma-buf.
         pub struct Plane<'a> {
-            pub fd: std::os::fd::BorrowedFd<'a>,
+            pub fd: libc::os::fd::BorrowedFd<'a>,
             pub offset: u32,
             pub stride: u32,
         }
@@ -5460,7 +5475,7 @@ pub mod video {
                 modifier: u64,
                 planes: &[Plane<'_>],
             ) -> Result<Image, String> {
-                use std::os::fd::AsRawFd;
+                use libc::os::fd::AsRawFd;
                 let (Some(egl), Some(images), Some((display, _))) =
                     (egl(), dmabuf_images(), display_and_config())
                 else {
@@ -5534,6 +5549,7 @@ pub mod video {
             (!display.is_null()).then_some((display, config))
         }
 
+        #[cfg(not(windows))]
         /// Whether SDL's GL is EGL-backed, once it has made a GL window.
         pub(super) fn in_use() -> bool {
             display_and_config().is_some()
@@ -5648,6 +5664,9 @@ pub mod video {
     /// A GL entry point by name, which is how the `gl*` imports are satisfied.
     pub fn gl_proc_address(name: &CStr) -> Option<*mut c_void> {
         let f = api()?.SDL_GL_GetProcAddress?;
+        #[cfg(windows)]
+        let found = crate::wgl::proc_address(f, name);
+        #[cfg(not(windows))]
         // SAFETY: a NUL-terminated name.
         let found = unsafe { f(name.as_ptr()) };
         (!found.is_null()).then_some(found)
@@ -6549,7 +6568,7 @@ pub mod video {
             (f64::from(hot_x) / scale.0) as i32,
             (f64::from(hot_y) / scale.1) as i32,
         );
-        let (width, height, mut pixels, cropped_hot) =
+        let (width, height, pixels, cropped_hot) =
             crop_cursor(width as usize, height as usize, pixels, bitmap_hot);
         let shown = (
             ((f64::from(width) * scale.0).round() as i32).max(1),
@@ -6559,6 +6578,10 @@ pub mod video {
             (f64::from(cropped_hot.0) * scale.0) as i32,
             (f64::from(cropped_hot.1) * scale.1) as i32,
         );
+        let mut drawn = pixels.clone();
+        if host_is_wayland() {
+            undo_linear_premultiply(&mut drawn);
+        }
         // SAFETY: the buffer is `width * height * 4` bytes, which is what the
         // format and pitch describe, and it outlives the surface.
         let surface = unsafe {
@@ -6566,7 +6589,7 @@ pub mod video {
                 width,
                 height,
                 PIXELFORMAT_RGBA,
-                pixels.as_mut_ptr().cast(),
+                drawn.as_mut_ptr().cast(),
                 width * 4,
             )
         };
@@ -6594,6 +6617,48 @@ pub mod video {
         }
         crate::desktop::colour_cursor_made(cursor, (width, height), &pixels, cropped_hot);
         Some(cursor)
+    }
+
+    /// Make RGBA `pixels` come out of SDL's Wayland cursor with their colour
+    /// times their alpha, as a compositor blends them. SDL multiplies them in
+    /// linear light there (not on X11), which brightens every pixel that is
+    /// partly clear: white at alpha 1 becomes 13, a dot around Roblox's arrow.
+    fn undo_linear_premultiply(pixels: &mut [u8]) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = f32::from(pixel[3]) / 255.0;
+            if alpha == 0.0 || alpha == 1.0 {
+                continue;
+            }
+            for channel in &mut pixel[..3] {
+                let wanted = srgb_to_linear(f32::from(*channel) / 255.0 * alpha);
+                *channel = (linear_to_srgb(wanted / alpha) * 255.0).round() as u8;
+            }
+        }
+    }
+
+    fn srgb_to_linear(v: f32) -> f32 {
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+
+    fn linear_to_srgb(v: f32) -> f32 {
+        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_wayland_cursors_faint_pixels_keep_their_brightness() {
+        for alpha in 0..=255u8 {
+            for colour in 0..=255u8 {
+                let mut pixel = [colour, colour, colour, alpha];
+                undo_linear_premultiply(&mut pixel);
+                assert_eq!(pixel[3], alpha);
+                // What SDL's Wayland cursor does with it.
+                let a = f32::from(alpha) / 255.0;
+                let shown = linear_to_srgb(srgb_to_linear(f32::from(pixel[0]) / 255.0) * a) * 255.0;
+                let wanted = f32::from(colour) * a;
+                assert!((shown - wanted).abs() < 1.0, "{colour} at {alpha}: {shown}, not {wanted}");
+            }
+        }
     }
 
     /// The smallest part of a `width * height` RGBA cursor that holds every
@@ -7152,6 +7217,15 @@ pub fn set_cursor(cursor: Cursor) -> bool {
         }
     }
 
+    /// Have the host animate `window` in and out by `behavior`, an
+    /// `NSWindowAnimationBehavior`. Does nothing where the host is not AppKit.
+    pub fn set_animation_behavior(window: Window, behavior: isize) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_animation_behavior(window, behavior);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, behavior);
+    }
+
     /// `SDL_SystemTheme`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SystemTheme {
@@ -7343,7 +7417,7 @@ pub mod audio {
     /// `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK`.
     const DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
     /// `SDL_AUDIO_DEVICE_DEFAULT_RECORDING`.
-    const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
+    pub const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
 
     /// Start the audio subsystem, once - see `video::init_video` for why this is
     /// not done at load.
@@ -7383,6 +7457,7 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording_sized(
+        device: u32,
         spec: AudioSpec,
         frames: u32,
         callback: AudioStreamCallback,
@@ -7394,7 +7469,7 @@ pub mod audio {
         let value = std::ffi::CString::new(frames.to_string()).ok()?;
         super::video::set_hint(HINT_SAMPLE_FRAMES, &value);
         // SAFETY: the caller's obligation.
-        let stream = unsafe { open_recording(spec, callback, userdata) };
+        let stream = unsafe { open_recording(device, spec, callback, userdata) };
         if let Some(reset) = api().and_then(|a| a.SDL_ResetHint) {
             // SAFETY: a NUL-terminated name.
             unsafe { reset(HINT_SAMPLE_FRAMES.as_ptr()) };
@@ -7402,8 +7477,8 @@ pub mod audio {
         stream
     }
 
-    /// Open the default recording device, converting from whatever it runs at
-    /// to `spec`. Paused, as [`open_playback`]'s is.
+    /// Open [`DEFAULT_RECORDING`] or a device from [`recording_devices`],
+    /// converting to `spec`. Paused, as [`open_playback`]'s is.
     ///
     /// The callback is told when captured bytes have arrived in the stream,
     /// rather than asked for more.
@@ -7412,76 +7487,13 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording(
+        device: u32,
         spec: AudioSpec,
         callback: AudioStreamCallback,
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
         // SAFETY: the caller's obligation.
-        unsafe { open_device(recording_device(), spec, callback, userdata) }
-    }
-
-    /// Part of the name of the recording device to use in place of SDL's
-    /// default. SDL's PipeWire backend lists no virtual source, so when the
-    /// host's default is one (a filter such as EasyEffects) it falls back to
-    /// the first device it has, which can be a webcam's microphone.
-    const INPUT_CHOICE_VARIABLE: &str = "ROSEMARY_AUDIO_INPUT";
-
-    /// The first recording device whose name contains `ROSEMARY_AUDIO_INPUT`,
-    /// ignoring case, or SDL's default.
-    fn recording_device() -> u32 {
-        let Some(choice) = std::env::var(INPUT_CHOICE_VARIABLE)
-            .ok()
-            .filter(|choice| !choice.trim().is_empty())
-        else {
-            return DEFAULT_RECORDING;
-        };
-        match pick(&choice, &recording_devices()) {
-            Some(id) => id,
-            None => {
-                static TOLD: std::sync::Once = std::sync::Once::new();
-                TOLD.call_once(|| {
-                    eprintln!(
-                        "rosemary: no recording device's name contains {INPUT_CHOICE_VARIABLE}={choice:?}; using the default"
-                    )
-                });
-                DEFAULT_RECORDING
-            }
-        }
-    }
-
-    fn pick(choice: &str, devices: &[(u32, String)]) -> Option<u32> {
-        let choice = choice.trim().to_lowercase();
-        devices
-            .iter()
-            .find(|(_, name)| name.to_lowercase().contains(&choice))
-            .map(|&(id, _)| id)
-    }
-
-    fn recording_devices() -> Vec<(u32, String)> {
-        if !init_audio() {
-            return Vec::new();
-        }
-        let Some(api) = api() else {
-            return Vec::new();
-        };
-        let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
-            return Vec::new();
-        };
-        let mut count: c_int = 0;
-        // SAFETY: SDL writes the count and returns an array of that many ids
-        // from its own allocator, freed after they are copied.
-        let ids = unsafe {
-            let ids = get(&mut count);
-            if ids.is_null() {
-                return Vec::new();
-            }
-            let copied = std::slice::from_raw_parts(ids, count.max(0) as usize).to_vec();
-            free(ids.cast());
-            copied
-        };
-        ids.into_iter()
-            .filter_map(|id| Some((id, name_of(id)?)))
-            .collect()
+        unsafe { open_device(device, spec, callback, userdata) }
     }
 
     /// # Safety
@@ -7528,7 +7540,7 @@ pub mod audio {
 
     /// What the default recording device is actually running at.
     pub fn recording_format() -> Option<AudioSpec> {
-        format_of(recording_device())
+        format_of(DEFAULT_RECORDING)
     }
 
     fn format_of(device: u32) -> Option<AudioSpec> {
@@ -7545,28 +7557,41 @@ pub mod audio {
         unsafe { f(device, &mut spec, std::ptr::null_mut()) }.then_some(spec)
     }
 
-    /// Whether the host has anything to record from. The default recording
-    /// device opens whichever one that is, so only whether there is one matters.
-    pub fn has_recording_device() -> bool {
+    /// A physical or virtual input and the SDL id that opens that exact source.
+    pub struct RecordingDevice {
+        pub id: u32,
+        pub name: String,
+        pub spec: Option<AudioSpec>,
+    }
+
+    /// Enumerate without opening any recording streams.
+    pub fn recording_devices() -> Vec<RecordingDevice> {
         if !init_audio() {
-            return false;
+            return Vec::new();
         }
         let Some(api) = api() else {
-            return false;
+            return Vec::new();
         };
         let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
-            return false;
+            return Vec::new();
         };
         let mut count: c_int = 0;
-        // SAFETY: SDL writes the count and returns an array from its own
-        // allocator, freed below.
-        unsafe {
-            let ids = get(&mut count);
-            if !ids.is_null() {
-                free(ids.cast());
-            }
+        // SAFETY: a writable count and SDL's array of that many device ids.
+        let ids = unsafe { get(&mut count) };
+        if ids.is_null() {
+            return Vec::new();
         }
-        count > 0
+        let devices = unsafe { std::slice::from_raw_parts(ids, count.max(0) as usize) }
+            .iter()
+            .map(|&id| RecordingDevice {
+                id,
+                name: name_of(id).unwrap_or_else(|| format!("Input {id}")),
+                spec: format_of(id),
+            })
+            .collect();
+        // SAFETY: returned by SDL, and no references to its array remain.
+        unsafe { free(ids.cast()) };
+        devices
     }
 
     /// # Safety
@@ -7626,7 +7651,7 @@ pub mod audio {
 
     /// The default recording device's name.
     pub fn recording_name() -> Option<String> {
-        name_of(recording_device())
+        name_of(DEFAULT_RECORDING)
     }
 
     fn name_of(device: u32) -> Option<String> {
@@ -7724,22 +7749,6 @@ pub mod audio {
             return 0;
         };
         unsafe { f(stream) }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn a_recording_device_is_picked_by_part_of_its_name_ignoring_case() {
-            let devices = [
-                (22, "USB PHY 2.0 Mono".to_string()),
-                (30, "Áudio interno Estéreo analógico".to_string()),
-            ];
-            assert_eq!(pick("ÁUDIO INTERNO", &devices), Some(30));
-            assert_eq!(pick(" usb ", &devices), Some(22));
-            assert_eq!(pick("HyperX", &devices), None);
-        }
     }
 }
 
