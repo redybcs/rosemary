@@ -904,7 +904,10 @@ mod tests {
             std::fs::write(&path, damaged).unwrap();
             let mut store = new_store();
             assert_eq!(find(&mut store, &path, &generic("a")), Err(IO));
-            assert_eq!(insert(&mut store, &path, generic("b").identity(), vec![1]), IO);
+            assert_eq!(
+                insert(&mut store, &path, generic("b").identity(), vec![1]),
+                IO
+            );
             assert_eq!(update(&mut store, &path, &generic("a"), &[1]), IO);
             assert_eq!(delete(&mut store, &path, &generic("a")), IO);
             assert_eq!(std::fs::read(&path).unwrap(), damaged);
@@ -1045,7 +1048,10 @@ mod tests {
         let mut other = generic("c");
         other.service = Some("other".to_string());
         for (item, value) in [(generic("a"), 1), (generic("b"), 2), (other, 3)] {
-            assert_eq!(insert(&mut store, path, item.identity(), vec![value]), SUCCESS);
+            assert_eq!(
+                insert(&mut store, path, item.identity(), vec![value]),
+                SUCCESS
+            );
         }
         store
     }

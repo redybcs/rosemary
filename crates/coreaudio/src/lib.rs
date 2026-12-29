@@ -445,6 +445,13 @@ pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
     );
     if status == SUCCESS && state.recording {
         status = capture::open(&mut state, handle);
+        if status != SUCCESS {
+            // A retry must reopen both streams. The playback stream goes after
+            // the lock is released, as [`Stream`] asks.
+            let playback = state.stream.take();
+            drop(state);
+            drop(playback);
+        }
     }
     status
 }

@@ -488,11 +488,7 @@ unsafe fn park_u32(
     target_os = "freebsd",
     target_os = "openbsd"
 )))]
-pub unsafe fn wake_u32(
-    _word: &AtomicU32,
-    _count: WakeCount,
-    _scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(_word: &AtomicU32, _count: WakeCount, _scope: Scope) -> Result<usize, i32> {
     // Polling waiters need no notification. Report a possible waiter, because this
     // cannot tell whether there was one and a caller that skips work on "nobody was
     // waiting" must not be told that wrongly.

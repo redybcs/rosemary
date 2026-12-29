@@ -34,9 +34,9 @@ use visibility::*;
 
 use objc::address::AddressSet;
 
+use crate::resource::surface::{self, SurfaceImage};
 #[cfg(test)]
 pub(crate) use command_buffer::{CAMERA_SHOWN, runs_and_copies_for_test};
-use crate::resource::surface::{self, SurfaceImage};
 
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
@@ -46,6 +46,8 @@ pub(crate) use recorder::Recorder;
 #[cfg(test)]
 pub(crate) use recorder::{record_for_test, settle_for_test};
 pub(crate) use retire::{Submission, timestamp_delta};
+#[cfg(test)]
+pub(crate) use visibility::queries_taken;
 
 use ash::vk;
 use metal_translate::ir::ResourceKind;
