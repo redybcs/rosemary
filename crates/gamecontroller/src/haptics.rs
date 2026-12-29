@@ -33,6 +33,15 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         INTENSITY_CONTROL,
     ),
     ("_CHHapticEventTypeHapticContinuous", CONTINUOUS),
+    // Named for programs that set them; the rumble has no sharpness to give.
+    (
+        "_CHHapticEventParameterIDHapticSharpness",
+        "HapticSharpness",
+    ),
+    (
+        "_CHHapticDynamicParameterIDHapticSharpnessControl",
+        "HapticSharpnessControl",
+    ),
 ];
 
 /// SDL stops a rumble by itself after 65 seconds at most.

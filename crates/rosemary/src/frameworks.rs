@@ -562,7 +562,6 @@ static FRAMEWORKS: &[Framework] = &[
     unavailable!("AVFAudio"),
     unavailable!("AuthenticationServices"),
     unavailable!("CoreBluetooth"),
-    unavailable!("CoreHaptics"),
     unavailable!("CoreImage"),
     unavailable!("CoreLocation"),
     unavailable!("IOBluetooth"),
