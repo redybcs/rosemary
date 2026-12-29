@@ -159,9 +159,12 @@ pub unsafe extern "C" fn AudioUnitSetProperty(
     };
     let status = unsafe { set(&unit, id, scope, element, data, size) };
     // A callback just replaced may still be running, and the guest frees what
-    // it was using next.
-    let calls = std::sync::Arc::clone(&unit.lock().unwrap_or_else(|e| e.into_inner()).calls);
-    calls.wait();
+    // it was using next. Other properties do not wait: a callback in flight
+    // may itself be waiting for the thread that sets them.
+    if carries_a_callback(id) || id == OUTPUT_SET_INPUT_CALLBACK {
+        let calls = std::sync::Arc::clone(&unit.lock().unwrap_or_else(|e| e.into_inner()).calls);
+        calls.wait();
+    }
     crate::trace::say(
         format_args!("set property {id} scope {scope} element {element}"),
         status,
