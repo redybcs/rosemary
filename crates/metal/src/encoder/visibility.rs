@@ -143,8 +143,10 @@ impl Occlusion {
 /// How many queries `command_buffer` has taken from its current pool.
 #[cfg(test)]
 pub(crate) fn queries_taken(command_buffer: Id) -> u32 {
-    // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(command_buffer) };
+    super::settle_for_test(command_buffer);
+    // SAFETY: a command buffer of this crate's, all of whose calls so far are
+    // recorded.
+    let command = unsafe { CommandBuffer::of(command_buffer) };
     command.occlusion.current.map_or(0, |(_, next)| next)
 }
 
