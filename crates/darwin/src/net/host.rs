@@ -1,6 +1,6 @@
 #[cfg(target_os = "freebsd")]
 use self::freebsd as imp;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use self::linux as imp;
 #[cfg(target_os = "macos")]
 use self::macos as imp;
@@ -10,7 +10,7 @@ use self::openbsd as imp;
 pub use imp::*;
 pub use libc::MSG_NOSIGNAL;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod linux {
     // Linux numbers these two differently from every BSD.
     pub const IP_OPTIONS: i32 = 4;
@@ -138,7 +138,7 @@ mod macos {
     pub const SOCK_NONBLOCK: i32 = 0x2000_0000;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod link {
     use super::super::ifaddrs::{Link, ift};
 
@@ -184,7 +184,7 @@ mod link {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 mod link {
     use super::super::ifaddrs::Link;
 
@@ -254,7 +254,7 @@ pub unsafe fn is_link(addr: *const libc::sockaddr) -> bool {
 /// # Safety
 ///
 /// `file` and `socket` are descriptors; the kernel validates them.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub unsafe fn sendfile(file: i32, socket: i32, offset: &mut libc::off_t, count: usize) -> isize {
     // SAFETY: a live offset slot.
     unsafe { libc::sendfile(socket, file, offset, count) }

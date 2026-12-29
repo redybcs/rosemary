@@ -3,6 +3,7 @@ mod common;
 mod depth_stencil;
 mod heap;
 pub(crate) mod sampler;
+pub(crate) mod surface;
 mod texture;
 mod vertex;
 
@@ -25,7 +26,8 @@ pub(crate) use buffer::leaking;
 #[cfg(test)]
 pub(crate) use buffer::none_modified_for_test;
 pub(crate) use buffer::{
-    Modified, forget_modified, mark_modified, new_buffer, settle_modified, take_modified,
+    Modified, forget_modified, mark_modified, new_borrowed_buffer, new_buffer, settle_modified,
+    take_modified,
 };
 pub(crate) use depth_stencil::{DepthStencilState, StencilState, new_depth_stencil_state};
 pub(crate) use heap::leave as leave_heap;
@@ -284,6 +286,7 @@ pub(crate) fn install() {
     let element = object::register::<VertexElement>(c"RosemaryMTLVertexElement");
     methods!(vertex, {
         "init" => vertex_descriptor_init, c"@16@0:8";
+        "reset" => vertex_descriptor_init, c"@16@0:8";
         "layouts" => vertex_layouts, c"@16@0:8";
         "attributes" => vertex_attributes, c"@16@0:8";
         "dealloc" => vertex_descriptor_dealloc, c"v16@0:8";

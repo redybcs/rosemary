@@ -44,9 +44,9 @@ unsafe extern "C" {
 }
 
 /// The `semctl` command names the `libc` crate declares on Linux and not on
-/// the BSDs. These are 4.4BSD's numbers and so Darwin's as well - they are
-/// *not* Linux's.
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+/// the BSDs, or for Windows, which has no such semaphores. These are 4.4BSD's
+/// numbers and so Darwin's as well - they are *not* Linux's.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", windows))]
 #[allow(dead_code)]
 mod sem {
     pub const GETNCNT: i32 = 3;
@@ -57,7 +57,7 @@ mod sem {
     pub const SETVAL: i32 = 8;
     pub const SETALL: i32 = 9;
 }
-#[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd", windows)))]
 use libc as sem;
 
 /// Whether `cmd` reads a fourth argument.
@@ -134,7 +134,8 @@ mod tests {
         }
         // Some sandboxes allow creating a set but refuse every semctl operation.
         if unsafe { host_semctl(id, 0, sem::SETVAL, 7) } < 0 {
-            let error = std::io::Error::last_os_error().raw_os_error();
+            use libc::os::error::ErrorExt;
+            let error = std::io::Error::last_os_error().errno();
             if matches!(error, Some(libc::EPERM | libc::EACCES)) {
                 return;
             }

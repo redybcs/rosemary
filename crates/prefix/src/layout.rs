@@ -164,7 +164,7 @@ pub fn create(directory: &Path) -> std::io::Result<bool> {
     for (path, target) in SYMLINKS {
         // `original` should not be absolute because that would make the prefix unmovable from folder to folder
         let at = drive.join(path.trim_start_matches('/'));
-        match std::os::unix::fs::symlink(target, &at) {
+        match libc::os::fs::symlink(target, &at) {
             // Made before an earlier creation was cut short.
             Err(e)
                 if e.kind() == std::io::ErrorKind::AlreadyExists
@@ -404,8 +404,8 @@ mod tests {
         crate::repair::apply(&prefix, &root, &expected, &base, &initial, false).unwrap();
 
         std::fs::remove_dir(root.join("Applications")).unwrap();
-        std::fs::remove_file(root.join("tmp")).unwrap();
-        std::os::unix::fs::symlink("elsewhere", root.join("tmp")).unwrap();
+        libc::os::fs::remove_file(root.join("tmp")).unwrap();
+        libc::os::fs::symlink("elsewhere", root.join("tmp")).unwrap();
         std::fs::write(root.join("Library/my-file"), b"user data").unwrap();
         let damage = compare(&root, &expected, true, &Scope::All).unwrap();
         assert!(
@@ -431,7 +431,7 @@ mod tests {
             b"user data"
         );
         assert_eq!(
-            std::fs::read_link(root.join("tmp")).unwrap(),
+            libc::os::fs::read_link(root.join("tmp")).unwrap(),
             Path::new("private/tmp")
         );
         let _ = std::fs::remove_dir_all(&at);

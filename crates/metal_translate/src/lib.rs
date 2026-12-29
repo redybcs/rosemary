@@ -27,8 +27,8 @@ pub use specialize::{
 };
 pub use spirv::{
     EntryArtifact, FunctionConstantInfo, FunctionReflection, RejectedEntry, RequiredFeatures,
-    ResourceBinding, StageVariable, TargetProfile, TranslatedLibrary, WORKGROUP_SIZE_SPEC_IDS,
-    emit_spirv,
+    ResourceBinding, SAMPLE_COUNT_SPEC_ID, StageVariable, TargetProfile, TranslatedLibrary,
+    WORKGROUP_SIZE_SPEC_IDS, emit_spirv,
 };
 
 /// One entry point declared by a parsed source library.
@@ -165,6 +165,7 @@ pub fn entry_function_constants(module: &ir::Module) -> Vec<Vec<FunctionConstant
                 .get(entry.function)
                 .into_iter()
                 .flat_map(function_globals)
+                .chain(entry.gates())
                 .flat_map(|index| dependencies[index].iter().copied())
                 .collect();
             module

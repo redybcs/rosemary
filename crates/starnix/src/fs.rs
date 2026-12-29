@@ -1,10 +1,10 @@
 //! Questions about the filesystem a path is on.
 
+use libc::os::fd::RawFd;
+use libc::os::ffi::OsStrExt;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::sys;
 
@@ -13,6 +13,26 @@ use crate::sys;
 /// [`Unsupported`](io::ErrorKind::Unsupported).
 pub fn reserve(fd: RawFd, offset: libc::off_t, length: libc::off_t) -> io::Result<()> {
     sys::reserve(fd, offset, length)
+}
+
+/// Make `dest`, which must not exist, a copy of the regular file `source` that
+/// shares its blocks until either is written. Nothing is left at `dest` where
+/// the host or filesystem cannot; the mode of a copy is the host's choice.
+pub fn reflink(source: &Path, dest: &Path) -> io::Result<()> {
+    sys::reflink(source, dest)
+}
+
+/// Where an absolute path can start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    /// What tells it from the host's others; empty for a host that has one.
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// `/`, or each drive of a host that has those.
+pub fn roots() -> Vec<Root> {
+    sys::roots()
 }
 
 /// Whether the filesystem holding `directory` looks names up without regard
@@ -29,8 +49,9 @@ pub fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     match sys::rename_exclusive(&host(from)?, &host(to)?) {
         // A filesystem without the operation calls its flag invalid.
         Err(cause)
-            if [libc::ENOSYS, libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP]
-                .contains(&cause.raw_os_error().unwrap_or(0)) =>
+            if cause.kind() == io::ErrorKind::Unsupported
+                || [libc::ENOSYS, libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP]
+                    .contains(&cause.raw_os_error().unwrap_or(0)) =>
         {
             rename_over_placeholder(from, to)
         }
@@ -60,6 +81,18 @@ fn rename_over_placeholder(from: &Path, to: &Path) -> io::Result<()> {
             false => std::fs::remove_file(to),
         };
     })
+}
+
+/// `path` made absolute with its symlinks followed, also where a sandbox lets
+/// this process look at the file but not read the directories above it, which a
+/// relative path is otherwise resolved through.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match libc::os::fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            sys::full_path(path).map_err(|_| error)
+        }
+        resolved => resolved,
+    }
 }
 
 #[cfg(test)]

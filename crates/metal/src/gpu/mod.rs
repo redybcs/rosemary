@@ -162,6 +162,9 @@ pub struct Gpu {
     /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
+    /// Whether an image in memory the driver has only just handed over reads as zeros,
+    /// as Metal promises and Vulkan does not.
+    fresh_images_are_zero: bool,
     /// Whether the device reports what each memory heap has left
     /// (`VK_EXT_memory_budget`).
     memory_budget: bool,
@@ -214,6 +217,10 @@ pub struct Gpu {
     /// pass and framebuffer, so a pipeline is independent of the pass's load,
     /// store and resolve actions.
     pub(crate) dynamic_rendering: bool,
+    /// Whether a pass draws to its depth attachment in the layout for one
+    /// rather than in `GENERAL`: Mesa's Intel driver gives up hierarchical
+    /// depth, which rejects hidden surfaces early, for the latter.
+    pub(crate) depth_attachment_layout: bool,
     /// `VK_EXT_extended_dynamic_state3`'s polygon mode and depth clamp, where
     /// the device has both: fill and depth clip mode are then set per draw too.
     pub(crate) dynamic_raster: Option<ash::ext::extended_dynamic_state3::Device>,
@@ -406,6 +413,11 @@ pub(crate) static TEST_WITHOUT_PUSH_DESCRIPTORS: AtomicBool = AtomicBool::new(fa
 /// dynamic rendering are tested on one which has it.
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next device draw to depth attachments in the layout for them, as
+/// on Mesa's Intel driver.
+#[cfg(test)]
+pub(crate) static TEST_DEPTH_ATTACHMENT_LAYOUT: AtomicBool = AtomicBool::new(false);
 
 /// Makes the next device report memory of its own, so the copies a managed
 /// buffer keeps on a discrete GPU are tested on an integrated one.
@@ -762,6 +774,9 @@ impl Gpu {
         if target.vulkan_version < (1, 2) && target.shader_output_viewport_index {
             enabled.push(ash::ext::shader_viewport_index_layer::NAME.as_ptr());
         }
+        if target.shader_stencil_export {
+            enabled.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+        }
         if target.vulkan_version < (1, 3) && target.demote_to_helper_invocation {
             enabled.push(ash::ext::shader_demote_to_helper_invocation::NAME.as_ptr());
         }
@@ -934,6 +949,18 @@ impl Gpu {
         #[cfg(test)]
         let dynamic_rendering = dynamic_rendering
             && !TEST_WITHOUT_DYNAMIC_RENDERING.load(std::sync::atomic::Ordering::Acquire);
+        let depth_attachment_layout = dynamic_rendering && {
+            let mut driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+            // SAFETY: driver properties are core in Vulkan 1.2, and both
+            // structures live across the query.
+            unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+            driver.driver_id == vk::DriverId::INTEL_OPEN_SOURCE_MESA
+        };
+        #[cfg(test)]
+        let depth_attachment_layout = depth_attachment_layout
+            || dynamic_rendering
+                && TEST_DEPTH_ATTACHMENT_LAYOUT.load(std::sync::atomic::Ordering::Acquire);
         let extended_dynamic_state =
             target.vulkan_version >= (1, 3) && has(ash::ext::extended_dynamic_state::NAME) && {
                 let mut extended = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
@@ -1019,6 +1046,14 @@ impl Gpu {
         let unified_memory = unified_memory
             && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
 
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut versions = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // A Vulkan older than the structure leaves it as it is.
+        // SAFETY: the physical device belongs to this live instance; the chain lives here.
+        unsafe { instance.get_physical_device_properties2(physical, &mut versions) };
+        // Apple's drivers fill a private texture with magenta.
+        let fresh_images_are_zero = driver.driver_id != vk::DriverId::MOLTENVK;
+
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
                 .then(|| ash::khr::create_renderpass2::Device::new(instance, &device)),
@@ -1092,6 +1127,7 @@ impl Gpu {
             memory,
             limits: properties.limits,
             unified_memory,
+            fresh_images_are_zero,
             memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
@@ -1118,6 +1154,7 @@ impl Gpu {
             },
             dynamic_render_state: extended_dynamic_state,
             dynamic_rendering,
+            depth_attachment_layout,
             dynamic_raster,
             host_query_reset,
             timeline_semaphores,
