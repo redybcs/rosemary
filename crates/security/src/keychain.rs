@@ -51,7 +51,6 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_kSecMatchLimitOne", "m_LimitOne"),
     ("_kSecMatchLimitAll", "m_LimitAll"),
     ("_kSecReturnRef", "r_Ref"),
-    ("_kSecReturnPersistentRef", "r_PersistentRef"),
     ("_kSecAttrComment", "icmt"),
     ("_kSecAttrDescription", "desc"),
     ("_kSecKeyAlgorithmRSAEncryptionRaw", "algid:encrypt:RSA:raw"),
