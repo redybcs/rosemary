@@ -94,8 +94,10 @@ const SUBSURFACE_SET_POSITION: u32 = 1;
 const SUBSURFACE_SET_DESYNC: u32 = 5;
 const SURFACE_ATTACH: u32 = 1;
 const SURFACE_DAMAGE: u32 = 2;
+const SURFACE_SET_OPAQUE_REGION: u32 = 4;
 const SURFACE_SET_INPUT_REGION: u32 = 5;
 const SURFACE_COMMIT: u32 = 6;
+const REGION_ADD: u32 = 1;
 const SHM_CREATE_POOL: u32 = 0;
 const POOL_CREATE_BUFFER: u32 = 0;
 const VIEWPORTER_GET_VIEWPORT: u32 = 1;
@@ -134,10 +136,7 @@ unsafe extern "C" fn global(data: *mut c_void, _: Proxy, name: u32, interface: *
 
 unsafe extern "C" fn global_remove(_: *mut c_void, _: Proxy, _: u32) {}
 
-static REGISTRY_LISTENER: RegistryListener = RegistryListener {
-    global,
-    global_remove,
-};
+static REGISTRY_LISTENER: RegistryListener = RegistryListener { global, global_remove };
 
 /// The globals this module binds, on an event queue of its own.
 #[derive(Clone, Copy)]
@@ -165,15 +164,25 @@ impl Runtime {
                 return None;
             }
             (c.set_queue)(wrapper, queue);
-            let registry = (c.marshal)(wrapper, 1, c.registry as *const c_void, 1, 0, std::ptr::null_mut::<c_void>());
+            let registry = (c.marshal)(
+                wrapper,
+                1,
+                c.registry as *const c_void,
+                1,
+                0,
+                std::ptr::null_mut::<c_void>(),
+            );
             (c.wrapper_destroy)(wrapper);
             if registry.is_null() {
                 (c.queue_destroy)(queue);
                 return None;
             }
             let mut globals = Globals::default();
-            let listened =
-                (c.add_listener)(registry, (&raw const REGISTRY_LISTENER).cast(), (&raw mut globals).cast()) == 0;
+            let listened = (c.add_listener)(
+                registry,
+                (&raw const REGISTRY_LISTENER).cast(),
+                (&raw mut globals).cast(),
+            ) == 0;
             let found = listened
                 && (c.roundtrip_queue)(display, queue) >= 0
                 && globals.compositor != 0
@@ -228,8 +237,10 @@ struct Present {
     viewport: usize,
     /// The transparent buffer on SDL's surface, and the size it was made for.
     parent_buffer: usize,
-    /// The logical and pixel size last applied, while the window is shown.
-    applied: Option<((i32, i32), (i32, i32))>,
+    /// Whether every pixel presented is solid; see [`set_opaque`].
+    opaque: bool,
+    /// The logical and pixel size, and `opaque`, last applied while the window is shown.
+    applied: Option<((i32, i32), (i32, i32), bool)>,
     /// The Vulkan surface made on it, which owns it.
     vulkan: u64,
     /// SDL's `xdg_toplevel`, whose configures commit the parent.
@@ -338,6 +349,7 @@ pub(crate) fn create(window: Window) -> Option<(*mut c_void, *mut c_void)> {
             subsurface: subsurface as usize,
             viewport: viewport as usize,
             parent_buffer: 0,
+            opaque: false,
             applied: None,
             vulkan: 0,
             toplevel: video::wayland_xdg(window).map_or(0, |(_, toplevel)| toplevel as usize),
@@ -365,7 +377,10 @@ pub(crate) fn create(window: Window) -> Option<(*mut c_void, *mut c_void)> {
 /// dies with it.
 pub(crate) fn adopt(window: Window, vulkan: u64) {
     let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(present) = locked.as_mut().and_then(|state| state.presents.get_mut(&(window as usize))) {
+    if let Some(present) = locked
+        .as_mut()
+        .and_then(|state| state.presents.get_mut(&(window as usize)))
+    {
         present.vulkan = vulkan;
     }
 }
@@ -420,12 +435,29 @@ pub fn presented(window: Window) {
         return;
     }
     let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(present) = locked.as_mut().and_then(|state| state.presents.get_mut(&(window as usize)))
+    if let Some(present) = locked
+        .as_mut()
+        .and_then(|state| state.presents.get_mut(&(window as usize)))
         && !present.framed
     {
         present.framed = true;
         UNFRAMED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether every pixel `window` presents is solid. The desktop then has nothing behind it to
+/// draw or blend, and may show the picture as it is. The next service applies it; returns
+/// whether the desktop treats the window as solid already, whatever its alpha.
+pub fn set_opaque(window: Window, opaque: bool) -> bool {
+    let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(present) = locked
+        .as_mut()
+        .and_then(|state| state.presents.get_mut(&(window as usize)))
+    else {
+        return false;
+    };
+    present.opaque = opaque;
+    opaque && present.applied.is_some_and(|(_, _, applied)| applied)
 }
 
 /// SDL acknowledged a configure of `toplevel`. SDL applies a new size only in the frame
@@ -478,7 +510,7 @@ fn service_window(window: Window) {
     // or was taken away by hiding it, is a protocol error.
     let shown = video::window_flags(window) & video::flags::HIDDEN == 0;
     let sizes = video::window_size(window).zip(video::window_size_in_pixels(window));
-    let (rt, viewport, child, parent, display, old_buffer, logical, pixels) = {
+    let (rt, viewport, child, parent, display, old_buffer, logical, pixels, opaque) = {
         let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = locked.as_mut() else {
             return;
@@ -500,10 +532,20 @@ fn service_window(window: Window) {
             return;
         };
         let valid = logical.0 > 0 && logical.1 > 0 && pixels.0 > 0 && pixels.1 > 0;
-        if !valid || present.applied == Some((logical, pixels)) {
+        if !valid || present.applied == Some((logical, pixels, present.opaque)) {
             return;
         }
-        (rt, present.viewport, present.surface, present.parent, present.display, present.parent_buffer, logical, pixels)
+        (
+            rt,
+            present.viewport,
+            present.surface,
+            present.parent,
+            present.display,
+            present.parent_buffer,
+            logical,
+            pixels,
+            present.opaque,
+        )
     };
     // SAFETY: requests on this module's live proxies.
     let Some(buffer) = (unsafe { transparent_buffer(&rt, pixels) }) else {
@@ -517,9 +559,27 @@ fn service_window(window: Window) {
             // resizes the window nothing is presented, and the child would hold the
             // window at its old size, which the desktop then puts it back to. The last
             // frame is stretched to the new size meanwhile.
-            (c.marshal)(viewport as Proxy, VIEWPORT_SET_DESTINATION, std::ptr::null(), 1, 0, logical.0, logical.1);
+            (c.marshal)(
+                viewport as Proxy,
+                VIEWPORT_SET_DESTINATION,
+                std::ptr::null(),
+                1,
+                0,
+                logical.0,
+                logical.1,
+            );
+            set_opaque_region(&rt, child as Proxy, opaque.then_some(logical));
             (c.marshal)(child as Proxy, SURFACE_COMMIT, std::ptr::null(), 1, 0);
-            (c.marshal)(parent as Proxy, SURFACE_ATTACH, std::ptr::null(), 1, 0, buffer, 0i32, 0i32);
+            (c.marshal)(
+                parent as Proxy,
+                SURFACE_ATTACH,
+                std::ptr::null(),
+                1,
+                0,
+                buffer,
+                0i32,
+                0i32,
+            );
             (c.marshal)(
                 parent as Proxy,
                 SURFACE_DAMAGE,
@@ -540,16 +600,48 @@ fn service_window(window: Window) {
         }
     }
     let mut locked = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(present) = locked.as_mut().and_then(|state| state.presents.get_mut(&(window as usize))) {
+    if let Some(present) = locked
+        .as_mut()
+        .and_then(|state| state.presents.get_mut(&(window as usize)))
+    {
         present.parent_buffer = buffer as usize;
-        present.applied = Some((logical, pixels));
+        present.applied = Some((logical, pixels, opaque));
+    }
+}
+
+/// Tell the desktop `surface` is solid over `size`, or nowhere. The next commit applies it.
+unsafe fn set_opaque_region(rt: &Runtime, surface: Proxy, size: Option<(i32, i32)>) {
+    let Some(c) = client() else {
+        return;
+    };
+    // SAFETY: requests on the caller's live proxies; the surface keeps a copy of the region.
+    unsafe {
+        let region = (c.marshal)(
+            rt.compositor as Proxy,
+            COMPOSITOR_CREATE_REGION,
+            c.region as *const c_void,
+            1,
+            0,
+            std::ptr::null_mut::<c_void>(),
+        );
+        if region.is_null() {
+            return;
+        }
+        if let Some((width, height)) = size {
+            (c.marshal)(region, REGION_ADD, std::ptr::null(), 1, 0, 0i32, 0i32, width, height);
+        }
+        (c.marshal)(surface, SURFACE_SET_OPAQUE_REGION, std::ptr::null(), 1, 0, region);
+        (c.marshal)(region, 0, std::ptr::null(), 1, DESTROY);
     }
 }
 
 /// A fully transparent ARGB buffer of `size` pixels.
 unsafe fn transparent_buffer(rt: &Runtime, size: (i32, i32)) -> Option<Proxy> {
     let c = client()?;
-    let bytes = usize::try_from(size.0).ok()?.checked_mul(usize::try_from(size.1).ok()?)?.checked_mul(4)?;
+    let bytes = usize::try_from(size.0)
+        .ok()?
+        .checked_mul(usize::try_from(size.1).ok()?)?
+        .checked_mul(4)?;
     // SAFETY: an anonymous memfd, sized and handed to the compositor; zeroed by ftruncate,
     // which is transparent black in premultiplied ARGB.
     unsafe {
@@ -603,7 +695,12 @@ fn destroy(present: Present) {
     let _commits = crate::compositor::guard();
     // SAFETY: this module's own live proxies, destroyed once each.
     unsafe {
-        for proxy in [present.viewport, present.subsurface, present.surface, present.parent_buffer] {
+        for proxy in [
+            present.viewport,
+            present.subsurface,
+            present.surface,
+            present.parent_buffer,
+        ] {
             if proxy != 0 {
                 (c.marshal)(proxy as Proxy, 0, std::ptr::null(), 1, DESTROY);
             }
