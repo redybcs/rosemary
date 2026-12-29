@@ -417,6 +417,24 @@ unsafe extern "C" fn sendto(
     half_close_if_asked(fd, flags, sent, len)
 }
 
+/// Told as the program is given each datagram that came over a network, on the
+/// thread that reads it.
+pub static HEARD: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// A read answered with the sender's address, which only a datagram's does.
+fn heard(from: &HostAddr) {
+    if let Some(heard) = HEARD.get()
+        && from.len() > 0
+        // SAFETY: a `sockaddr_storage`, whatever of it the kernel filled in.
+        && matches!(
+            i32::from(unsafe { (*from.as_ptr()).sa_family }),
+            libc::AF_INET | libc::AF_INET6
+        )
+    {
+        heard();
+    }
+}
+
 /// `ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *)`
 ///
 /// # Safety
@@ -450,6 +468,7 @@ unsafe extern "C" fn recvfrom(
     // SAFETY: the caller's buffer, and an address buffer this function owns.
     let rc = unsafe { libc::recvfrom(fd, buf, len, flags, host.as_mut_ptr(), host.len_mut()) };
     if rc >= 0 {
+        heard(&host);
         // SAFETY: the caller's address buffer and length slot.
         unsafe { addr::from_host(&host, address, addrlen) };
     }
@@ -648,6 +667,7 @@ unsafe extern "C" fn recvmsg(fd: i32, message: *mut c_void, flags: i32) -> isize
         // this buffer - so nothing is copied.
         // SAFETY: the length slot of a buffer this function owns.
         unsafe { *received.len_mut() = host.msg_namelen.min(addr::STORAGE as u32) };
+        heard(&received);
         // SAFETY: the caller's name buffer, with the length they reserved.
         unsafe { addr::from_host(&received, guest_name, &mut len) };
         // SAFETY: the caller's own `msghdr`.
