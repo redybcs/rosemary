@@ -310,6 +310,8 @@ struct Swapchain {
     /// WSI pacing. The presentation worker publishes the latest window image.
     composite_dirty: bool,
     composite_shape: Option<corners::Shape>,
+    /// The desktop ignores this window's alpha, which leaves the corners pass nothing to do.
+    known_solid: bool,
     composite_dirty_since: Option<Instant>,
     /// The compositor prepared a direct frame and is waiting, without the
     /// presenting lock, for WSI to hand back an image to copy it into. Until
@@ -1828,11 +1830,17 @@ fn present_impl(
         swapchain.compositor_batch_delay = compositor_batch_delay(swapchain.present_mode, rate);
         #[cfg(not(test))]
         ensure_layer_compositor_worker(window, &window_swapchain);
-        swapchain.composite_shape = Some(corners::Shape::of(
+        let shape = corners::Shape::of(
             frame.window,
             swapchain.extent.width,
             swapchain.extent.height,
-        ));
+        );
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            swapchain.known_solid =
+                sdl3::wayland_present::set_opaque(frame.window, shape.is_solid());
+        }
+        swapchain.composite_shape = Some(shape);
         // A single opaque Metal drawable can be copied straight into the WSI
         // image by the same window worker, without an offscreen full-frame copy.
         // The retained drawable also supplies the initial snapshot if a second
@@ -5309,6 +5317,7 @@ impl Swapchain {
             present_mode: vk::PresentModeKHR::FIFO,
             composite_dirty: false,
             composite_shape: None,
+            known_solid: false,
             composite_dirty_since: None,
             awaiting_image: false,
             compositor_batch_delay: Duration::from_millis(4),
@@ -5412,8 +5421,8 @@ impl Swapchain {
                 self.frames[slot].scene_reads.clear();
             }
         }
-        // DXVK requests the surface minimum for IMMEDIATE and min+1 for
-        // queued modes. Do not expand WSI's queue to hide extra host presents.
+        // Do not expand WSI's queue to hide extra host presents. MAILBOX queues
+        // none: the newest replaces the last.
         let count = desired_image_count(
             present_mode,
             capabilities.min_image_count,
@@ -5656,6 +5665,7 @@ impl Swapchain {
         self.present_mode = present_mode;
         self.composite_dirty = keep_fifo || keep_direct;
         self.composite_shape = None;
+        self.known_solid = false;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
         // Formats and extent may both change; present reserves what it needs.
@@ -6246,7 +6256,7 @@ impl Swapchain {
                         (composite, format),
                     )?;
                     let accumulated = self.composite.as_ref().expect("made above");
-                    let shown = match &self.corners {
+                    let shown = match self.corners.as_ref().filter(|_| !self.known_solid) {
                         Some(corners) => {
                             let shape = self.composite_shape.unwrap_or_else(|| {
                                 corners::Shape::of(

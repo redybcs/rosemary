@@ -8,7 +8,11 @@ use crate::gpu::{self, Gpu, GpuBuffer, GpuImage, ImageDescription};
 const EVERYTHING: vk::AccessFlags = vk::AccessFlags::from_raw(
     vk::AccessFlags::MEMORY_READ.as_raw() | vk::AccessFlags::MEMORY_WRITE.as_raw(),
 );
-const WHOLE_COLOR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+/// The stages push constants go to.
+pub(crate) const PUSHED: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+);
+pub(crate) const WHOLE_COLOR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
     base_mip_level: 0,
     level_count: 1,
@@ -20,6 +24,8 @@ const WHOLE_COLOR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
 pub(crate) enum Binding<'a> {
     Image(&'a GpuImage),
     Buffer(&'a GpuBuffer),
+    /// Only read, as a texture.
+    Texture(vk::ImageView),
 }
 
 impl Binding<'_> {
@@ -27,6 +33,7 @@ impl Binding<'_> {
         match self {
             Self::Image(_) => vk::DescriptorType::STORAGE_IMAGE,
             Self::Buffer(_) => vk::DescriptorType::STORAGE_BUFFER,
+            Self::Texture(_) => vk::DescriptorType::SAMPLED_IMAGE,
         }
     }
 }
@@ -61,7 +68,7 @@ impl<P: Copy> ComputePass<P> {
                     .binding(index as u32)
                     .descriptor_type(binding.kind())
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT)
             })
             .collect();
         // SAFETY: well-formed create infos on this live device, here and below.
@@ -73,7 +80,7 @@ impl<P: Copy> ComputePass<P> {
         }
         .map_err(|e| fail("descriptor set layout", e))?;
         let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .stage_flags(PUSHED)
             .size(pushed)];
         let set_layouts = [set_layout];
         let layout = unsafe {
@@ -99,7 +106,7 @@ impl<P: Copy> ComputePass<P> {
             .stage(stage)
             .layout(layout)];
         let pipeline =
-            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) }
+            unsafe { device.create_compute_pipelines(gpu.pipeline_cache(), &info, None) }
                 .map_err(|(_, e)| fail("pipeline", e))?[0];
         unsafe { device.destroy_shader_module(module, None) };
         let sizes: Vec<_> = slots
@@ -140,6 +147,12 @@ impl<P: Copy> ComputePass<P> {
                         .image_layout(vk::ImageLayout::GENERAL)];
                     write.image_info(&images)
                 }
+                Binding::Texture(view) => {
+                    images = [vk::DescriptorImageInfo::default()
+                        .image_view(*view)
+                        .image_layout(vk::ImageLayout::GENERAL)];
+                    write.image_info(&images)
+                }
                 Binding::Buffer(buffer) => {
                     buffers = [vk::DescriptorBufferInfo::default()
                         .buffer(buffer.buffer)
@@ -161,6 +174,24 @@ impl<P: Copy> ComputePass<P> {
         })
     }
 
+    /// Its layout and set, for another pipeline over the same bindings.
+    pub(crate) fn shared(&self) -> (vk::PipelineLayout, vk::DescriptorSet) {
+        (self.layout, self.set)
+    }
+
+    /// Push the constants for another pipeline over its layout.
+    pub(crate) fn push(&self, cb: vk::CommandBuffer, params: P) {
+        // SAFETY: `P` is plain old data of exactly the pushed size.
+        unsafe {
+            let push = std::slice::from_raw_parts(
+                (&raw const params).cast::<u8>(),
+                std::mem::size_of::<P>(),
+            );
+            self.device
+                .cmd_push_constants(cb, self.layout, PUSHED, 0, push);
+        }
+    }
+
     /// Run the shader over a `width` by `height` image in groups of 8 by 8.
     pub(crate) fn dispatch(&self, cb: vk::CommandBuffer, params: P, width: u32, height: u32) {
         let (device, stage) = (&self.device, vk::PipelineBindPoint::COMPUTE);
@@ -169,11 +200,7 @@ impl<P: Copy> ComputePass<P> {
         unsafe {
             device.cmd_bind_pipeline(cb, stage, self.pipeline);
             device.cmd_bind_descriptor_sets(cb, stage, self.layout, 0, &[self.set], &[]);
-            let push = std::slice::from_raw_parts(
-                (&raw const params).cast::<u8>(),
-                std::mem::size_of::<P>(),
-            );
-            device.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push);
+            self.push(cb, params);
             device.cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
         }
     }
@@ -200,6 +227,26 @@ pub(crate) fn image(
     width: u32,
     height: u32,
 ) -> Result<GpuImage, String> {
+    let usage = gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE;
+    made(gpu, format, (width, height), usage)
+}
+
+/// An image shaders only read, copied into.
+pub(crate) fn texture(
+    gpu: &Gpu,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> Result<GpuImage, String> {
+    made(gpu, format, (width, height), gpu::USAGE_SHADER_READ)
+}
+
+fn made(
+    gpu: &Gpu,
+    format: vk::Format,
+    (width, height): (u32, u32),
+    usage: u64,
+) -> Result<GpuImage, String> {
     gpu.create_image(&ImageDescription {
         image_type: vk::ImageType::TYPE_2D,
         view_type: vk::ImageViewType::TYPE_2D,
@@ -210,7 +257,7 @@ pub(crate) fn image(
         levels: 1,
         layers: 1,
         samples: 1,
-        usage: gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE,
+        usage,
         cube: false,
         components: vk::ComponentMapping::default(),
     })
@@ -367,14 +414,20 @@ pub(crate) mod testing {
                     levels: 1,
                     layers: 1,
                     samples: 1,
-                    usage: gpu::USAGE_RENDER_TARGET,
+                    usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
                     cube: false,
                     components: vk::ComponentMapping::default(),
                 })
                 .unwrap();
             Self {
                 gpu,
-                color: image(gpu, vk::Format::R16G16B16A16_SFLOAT, width, height).unwrap(),
+                color: made(
+                    gpu,
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    (width, height),
+                    gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE,
+                )
+                .unwrap(),
                 depth,
                 upload: gpu.create_buffer(texels * 8).unwrap(),
                 depths: gpu.create_buffer(texels * 4).unwrap(),
@@ -449,7 +502,12 @@ pub(crate) mod testing {
                     }
                     let scene = Scene {
                         color: self.color.image,
+                        color_view: self.color.view,
+                        color_format: self.color.format,
                         depth: self.depth.image,
+                        depth_format: self.depth.format,
+                        depth_texture: 0,
+                        samples_depth: true,
                         width,
                         height,
                         jitter: [0.0; 2],

@@ -1266,6 +1266,7 @@ pub(crate) fn begin_render_pass(
         }
         encoder.late_warp = crate::latewarp::candidate(descriptor);
         encoder.late_warp_buffer = std::ptr::null_mut();
+        encoder.lit = None;
     }
     let color = descriptor.colors[0].texture;
     encoder.overlay_buffers = (control::overlay::wanted()
@@ -1374,7 +1375,24 @@ pub(crate) fn begin_render_pass(
             || resolve_mask != 0
             || key.depth_resolve.is_some()
             || !copies.is_empty();
+        let label = command.profile.as_ref().map(|_| {
+            let again = match command.drawing.running {
+                true => "again",
+                false => "once",
+            };
+            format!(
+                "{width}x{height} x{} {:?} depth {:?} {again}",
+                key.samples.as_raw(),
+                key.colors
+                    .iter()
+                    .map(|color| (color.0, color.1))
+                    .collect::<Vec<_>>(),
+                key.depth.map(|depth| (depth.0, depth.1)),
+            )
+            .into()
+        });
         encoder.lazy = Some(LazyPass {
+            label,
             target,
             area,
             begun: false,

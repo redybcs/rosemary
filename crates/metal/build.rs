@@ -16,9 +16,15 @@ const SHADERS: [(&str, &str, &[&str]); 3] = [
 ];
 const HOOK: &str = "ravu-zoom-ar-r2-rgb.hook";
 /// Each in a module of its own, `<name>.rs`.
-const SCENE_SHADERS: [(&str, &str, &[&str]); 2] = [
+const SCENE_SHADERS: [(&str, &str, &[&str]); 8] = [
     ("late_warp.comp", "late_warp.spv", &[]),
     ("camera_motion.comp", "camera_motion.spv", &[]),
+    ("shade.comp", "shade.spv", &[]),
+    ("lamps.comp", "lamps.spv", &[]),
+    ("shade.vert", "shade_vert.spv", &["-fshader-stage=vertex"]),
+    ("shade.frag", "shade_frag.spv", &["-fshader-stage=fragment"]),
+    ("shine.frag", "shine_frag.spv", &["-fshader-stage=fragment"]),
+    ("smooth.frag", "smooth_frag.spv", &["-fshader-stage=fragment"]),
 ];
 /// Included by `sgsr.comp`, and by appkit's OpenGL presentation pass.
 const SGSR_CORE: &str = "sgsr.glsl";
@@ -32,6 +38,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", source.join(HOOK).display());
     println!("cargo:rerun-if-changed={}", source.join(SGSR_CORE).display());
+    println!("cargo:rerun-if-changed={}", source.join("lamp.glsl").display());
 
     let available = compile_shaders(&source, &out) && write_tables(&source.join(HOOK), &out);
     if !available {

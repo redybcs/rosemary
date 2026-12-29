@@ -281,6 +281,8 @@ pub(super) struct LazyPass {
     /// Whether a texture an earlier pass wrote has been bound since this
     /// pass was last ordered after the passes before it.
     pub read_hazard: bool,
+    /// `ROSEMARY_METAL_PROFILE`: what it is totalled under.
+    pub label: Option<std::sync::Arc<str>>,
 }
 
 /// The image a texture's memory is reached through, where no other image
@@ -335,6 +337,28 @@ const ATTACHMENT_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_r
     vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw()
         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS.as_raw()
         | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+);
+
+/// Every stage which can read or write an image. A buffer written since the
+/// last full barrier leaves one of its own, which waits for more.
+const IMAGE_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    ATTACHMENT_STAGES.as_raw()
+        | vk::PipelineStageFlags::VERTEX_SHADER.as_raw()
+        | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags::COMPUTE_SHADER.as_raw()
+        | vk::PipelineStageFlags::TRANSFER.as_raw(),
+);
+
+/// Every access to an image in those stages.
+const IMAGE_ACCESSES: vk::AccessFlags = vk::AccessFlags::from_raw(
+    vk::AccessFlags::SHADER_READ.as_raw()
+        | vk::AccessFlags::SHADER_WRITE.as_raw()
+        | vk::AccessFlags::TRANSFER_READ.as_raw()
+        | vk::AccessFlags::TRANSFER_WRITE.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
 );
 
 pub(super) fn count_barrier() {
@@ -393,10 +417,17 @@ impl CommandBuffer {
         if self.hazards.is_empty() {
             return false;
         }
-        let barriers = image_barriers(
-            &self.hazards.written,
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-        );
+        // Results go to a buffer, which anything may read. Images are only ever
+        // reached in these stages, and naming them made Roblox's frames 3.6% shorter
+        // on an RTX 5080 than ALL_COMMANDS did.
+        let (stages, access) = match self.hazards.results.is_empty() {
+            true => (IMAGE_STAGES, IMAGE_ACCESSES),
+            false => (
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            ),
+        };
+        let barriers = image_barriers(&self.hazards.written, access);
         let results = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
@@ -410,7 +441,7 @@ impl CommandBuffer {
             self.gpu.device.cmd_pipeline_barrier(
                 self.command_buffer,
                 vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                stages,
                 vk::DependencyFlags::empty(),
                 results,
                 &[],
@@ -571,6 +602,9 @@ impl Encoder {
         let lazy = self.lazy.as_mut().expect("a lazy pass");
         lazy.read_hazard = false;
         lazy.begun = true;
+        if let (Some(profile), Some(label)) = (&command.profile, &lazy.label) {
+            profile.begin_pass(&command.gpu.device, command.command_buffer, label);
+        }
         lazy.target
             .begin(command.gpu, command.command_buffer, lazy.area, false);
         true
@@ -594,6 +628,9 @@ impl Encoder {
         }
         let command = self.command();
         end_pass(command.gpu, command.command_buffer);
+        if let Some(profile) = &command.profile {
+            profile.end_pass(&command.gpu.device, command.command_buffer);
+        }
         true
     }
 

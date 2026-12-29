@@ -46,6 +46,8 @@ const MAX_AHEAD: f32 = 2.0;
 /// enough to span several reports, short enough to stop with the hand.
 const VELOCITY_WINDOW: std::time::Duration = std::time::Duration::from_millis(16);
 const MOTION_SAMPLES: usize = 512;
+/// Those of the program's last two frames, of a mouse that is quick to report.
+const READINGS: usize = 256;
 
 /// Recent odometer readings and when they were taken, for the mouse's speed.
 static MOTION: Mutex<std::collections::VecDeque<(std::time::Instant, [u32; 2])>> =
@@ -130,14 +132,14 @@ pub(crate) fn redraw_took_for_test() -> [f32; 2] {
         .map(|sum| sum / status.redraws_timed.max(1) as f32)
 }
 
-/// Radians of yaw and pitch per odometer step, once known and while the mouse
-/// turns the camera.
-pub(crate) fn turning() -> Option<[f32; 2]> {
+/// While the mouse turns the camera: radians of yaw and pitch per odometer step, once
+/// known.
+pub(crate) fn turning() -> Option<Option<[f32; 2]>> {
     if !appkit::screen::pointer_is_captured() {
         return None;
     }
-    let (yaw, pitch) = state().calibration.gains()?;
-    Some([yaw, pitch])
+    let gains = state().calibration.gains();
+    Some(gains.map(|(yaw, pitch)| [yaw, pitch]))
 }
 
 /// Move the captured mouse, and give the program the motion at once.
@@ -160,7 +162,7 @@ static MOUSE_SMOOTH: f32 = std::env::var("ROSEMARY_MOUSE_SMOOTH")
     .ok()
     .and_then(|value| value.trim().parse::<f32>().ok())
     .filter(|ms| ms.is_finite())
-    .unwrap_or(8.0)
+    .unwrap_or(3.0)
     .clamp(0.0, 50.0);
 
 /// Where the mouse is, and how many steps behind that it is on average over the
@@ -169,6 +171,13 @@ static MOUSE_SMOOTH: f32 = std::env::var("ROSEMARY_MOUSE_SMOOTH")
 pub(crate) struct Mouse {
     pub(crate) reading: [u32; 2],
     pub(crate) behind: [f32; 2],
+}
+
+/// How far the mouse was after each of its last motions, the newest last.
+pub(crate) fn readings() -> Vec<[u32; 2]> {
+    let motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    let recent = motion.len().saturating_sub(READINGS);
+    motion.iter().skip(recent).map(|(_, at)| *at).collect()
 }
 
 pub(crate) fn mouse() -> Mouse {
@@ -237,7 +246,11 @@ pub(crate) fn enabled() -> bool {
 /// Whether to look for scenes and their cameras: to warp them, to antialias
 /// them, or to tell a client of `ROSEMARY_CONTROL_SOCKET`.
 pub(crate) fn watching() -> bool {
-    enabled() || crate::dlss::requested() || control::requested() || crate::redraw::on()
+    enabled()
+        || crate::dlss::requested()
+        || control::requested()
+        || crate::redraw::on()
+        || crate::shade::on()
 }
 
 /// Odometer steps per unit of host relative motion: fixed point, so the
@@ -556,7 +569,13 @@ pub(crate) struct Sighting {
 #[derive(Clone, Copy)]
 pub(crate) struct Scene {
     pub(crate) color: vk::Image,
+    pub(crate) color_view: vk::ImageView,
+    pub(crate) color_format: vk::Format,
     pub(crate) depth: vk::Image,
+    pub(crate) depth_format: vk::Format,
+    /// The texture it is the image of, and whether shaders may read that.
+    pub(crate) depth_texture: usize,
+    pub(crate) samples_depth: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
     /// How far DLSS had the viewport moved, in pixels.
@@ -569,7 +588,12 @@ pub(crate) struct Candidate {
     /// How much motion the program had when it began the pass.
     odometer: [u32; 2],
     sighting: Option<Sighting>,
+    /// Whether its depth was cleared, so nothing of the scene came before it.
+    begins: bool,
 }
+
+/// `MTLLoadActionClear`.
+const LOAD_ACTION_CLEAR: u64 = 2;
 
 /// Formats every device can blit from and to.
 const COLOR_FORMATS: [vk::Format; 6] = [
@@ -638,13 +662,19 @@ pub(crate) fn candidate(descriptor: &crate::encoder::RenderPassDescriptor) -> Op
     shaped.then_some(Candidate {
         scene: Scene {
             color: c.image,
+            color_view: c.view,
+            color_format: c.format,
             depth: d.image,
+            depth_format: d.format,
+            depth_texture: depth.texture as usize,
+            samples_depth: d.usage.contains(vk::ImageUsageFlags::SAMPLED),
             width: c.width,
             height: c.height,
             jitter: [0.0; 2],
         },
         odometer: descriptor.odometer,
         sighting: None,
+        begins: depth.load_action == LOAD_ACTION_CLEAR,
     })
 }
 
@@ -664,6 +694,14 @@ impl Candidate {
             }
         }
         self.scene.jitter
+    }
+
+    /// The scene and its camera, if this was the first of its passes, of the size of
+    /// the frame: another draws something else, such as a thumbnail.
+    pub(crate) fn begins_a_frame(&self) -> Option<(Scene, Camera)> {
+        let size = (self.scene.width, self.scene.height);
+        let camera = self.sighting?.camera;
+        (self.begins && state().frame_size == Some(size)).then_some((self.scene, camera))
     }
 
     pub(crate) fn wants_camera(&self) -> bool {

@@ -270,7 +270,11 @@ fn pace() {
     let last = *PACED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, _)) = last {
         let soonest = others.max(crate::redraw::SOONEST);
-        crate::redraw::wait_until(at + interval, at + soonest);
+        let due = match others <= interval && crate::redraw::on() {
+            true => crate::redraw::in_step(at + interval, interval),
+            false => at + interval,
+        };
+        crate::redraw::wait_until(due, at + soonest);
     }
     *PACED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), interval));
 }

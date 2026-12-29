@@ -84,6 +84,7 @@ impl StaleRanges {
 }
 
 /// A range of a buffer the program changed, as it said so.
+#[derive(Clone, Copy)]
 pub(crate) struct Modified {
     gpu: usize,
     buffer: usize,
@@ -91,9 +92,114 @@ pub(crate) struct Modified {
     end: u64,
 }
 
-/// What the program changed since the last commit. Written on its rendering thread,
-/// which only notes the range: the buffer is looked at when the changes are carried.
+/// What the program changed since the last commit, but for what is in [`NOTES`].
 static MODIFIED: Mutex<Vec<Modified>> = Mutex::new(Vec::new());
+
+/// The ranges one thread noted, until they are moved to [`MODIFIED`].
+///
+/// A program may note thousands a frame. What it writes here was last read by
+/// another thread, so the write takes a while, and leaving a lock would wait for
+/// it: only the thread writes `end`, and only who holds [`MODIFIED`] `start`.
+struct Notes {
+    ranges: Box<[std::cell::UnsafeCell<std::mem::MaybeUninit<Modified>>; NOTES_HELD]>,
+    start: std::sync::atomic::AtomicUsize,
+    end: std::sync::atomic::AtomicUsize,
+    taken: std::sync::atomic::AtomicBool,
+}
+
+const NOTES_HELD: usize = 4096;
+
+// SAFETY: a range is written before `end` passes it, which its reader waits for,
+// and written again only once `start` has passed it.
+unsafe impl Sync for Notes {}
+unsafe impl Send for Notes {}
+
+/// Every thread's, those of threads that ended to be taken again.
+static NOTES: Mutex<Vec<&'static Notes>> = Mutex::new(Vec::new());
+
+struct Mine(&'static Notes);
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        self.0
+            .taken
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+std::thread_local! {
+    static MINE: Mine = Mine(Notes::take());
+}
+
+impl Notes {
+    fn take() -> &'static Self {
+        use std::sync::atomic::Ordering;
+        let mut all = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(left) = all.iter().find(|notes| {
+            notes
+                .taken
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        }) {
+            return left;
+        }
+        let ranges = (0..NOTES_HELD)
+            .map(|_| std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()))
+            .collect::<Box<[_]>>();
+        let notes = Box::leak(Box::new(Self {
+            ranges: ranges.try_into().expect("as many ranges"),
+            start: 0.into(),
+            end: 0.into(),
+            taken: true.into(),
+        }));
+        all.push(notes);
+        notes
+    }
+
+    /// `false` if there is no room. Only for the thread that took it.
+    fn note(&self, modified: Modified) -> bool {
+        use std::sync::atomic::Ordering;
+        let end = self.end.load(Ordering::Relaxed);
+        if end.wrapping_sub(self.start.load(Ordering::Acquire)) == NOTES_HELD {
+            return false;
+        }
+        // SAFETY: nobody reads it before `end` passes it.
+        unsafe { (*self.ranges[end % NOTES_HELD].get()).write(modified) };
+        self.end.store(end.wrapping_add(1), Ordering::Release);
+        true
+    }
+}
+
+/// Every change noted so far.
+fn all_modified() -> std::sync::MutexGuard<'static, Vec<Modified>> {
+    use std::sync::atomic::Ordering;
+    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    for notes in NOTES.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let end = notes.end.load(Ordering::Acquire);
+        let mut at = notes.start.load(Ordering::Relaxed);
+        while at != end {
+            // SAFETY: written before `end` passed it, and `start` has not.
+            let range = unsafe { (*notes.ranges[at % NOTES_HELD].get()).assume_init() };
+            add_modified(&mut modified, range);
+            at = at.wrapping_add(1);
+        }
+        notes.start.store(at, Ordering::Release);
+    }
+    modified
+}
+
+fn add_modified(to: &mut Vec<Modified>, range: Modified) {
+    if let Some(last) = to.last_mut()
+        && last.buffer == range.buffer
+        && range.start <= last.end
+        && last.start <= range.end
+    {
+        last.start = last.start.min(range.start);
+        last.end = last.end.max(range.end);
+        return;
+    }
+    to.push(range);
+}
 
 /// The device whose managed buffers have a copy of their own: none, one, or several.
 static MIRRORED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -118,30 +224,28 @@ pub(crate) fn mark_modified(receiver: Id, start: u64, end: u64) {
         SEVERAL => std::ptr::from_ref(unsafe { object::body_ref::<Buffer>(receiver) }.gpu) as usize,
         only => only,
     };
-    let buffer = receiver as usize;
-    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(last) = modified.last_mut()
-        && last.buffer == buffer
-        && start <= last.end
-        && last.start <= end
-    {
-        last.start = last.start.min(start);
-        last.end = last.end.max(end);
-        return;
-    }
-    modified.push(Modified {
+    let range = Modified {
         gpu,
-        buffer,
+        buffer: receiver as usize,
         start,
         end,
-    });
+    };
+    note_modified(range);
+}
+
+fn note_modified(range: Modified) {
+    // A thread that is ending may have none left.
+    let noted = MINE.try_with(|mine| mine.0.note(range)).unwrap_or(false);
+    if !noted {
+        add_modified(&mut all_modified(), range);
+    }
 }
 
 /// The changes to `gpu`'s buffers, and whether other devices' remain. The caller sees
 /// to it that the buffers outlive them.
 pub(crate) fn take_modified(gpu: &Gpu) -> (Vec<Modified>, bool) {
     let key = std::ptr::from_ref(gpu) as usize;
-    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut modified = all_modified();
     let room = modified.len();
     let all = std::mem::replace(&mut *modified, Vec::with_capacity(room));
     if all.iter().all(|change| change.gpu == key) {
@@ -158,7 +262,7 @@ pub(crate) fn forget_modified(freed: &[usize]) {
     if freed.is_empty() {
         return;
     }
-    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut modified = all_modified();
     if !modified.is_empty() {
         let freed: objc::address::AddressSet = freed.iter().copied().collect();
         modified.retain(|change| !freed.contains(&change.buffer));
@@ -190,7 +294,7 @@ pub(crate) fn settle_modified(changes: Vec<Modified>) -> Vec<Id> {
 /// Whether some commit has taken every marked buffer.
 #[cfg(test)]
 pub(crate) fn none_modified_for_test() -> bool {
-    MODIFIED.lock().unwrap().is_empty()
+    all_modified().is_empty()
 }
 
 /// `-[MTLBuffer didModifyRange:]`.
@@ -454,5 +558,65 @@ mod tests {
         let joined = ranges(&added);
         assert_eq!(joined.len(), STALE_RANGES);
         assert!(joined.contains(&(3000, 3030)));
+    }
+}
+
+#[cfg(test)]
+mod notes_tests {
+    use super::*;
+
+    /// None is lost, however many threads note them and whatever is taken
+    /// meanwhile, more of them than one thread's list holds.
+    #[test]
+    fn every_noted_range_is_found_once() {
+        const DEVICE: usize = 0x7e57;
+        const EACH: usize = NOTES_HELD * 2 + 7;
+        let mut found = Vec::new();
+        let mut take = || {
+            let mut all = all_modified();
+            found.extend(all.extract_if(.., |range| range.gpu == DEVICE));
+        };
+        std::thread::scope(|scope| {
+            let noting = [1, 2, 3].map(|buffer| {
+                scope.spawn(move || {
+                    for at in 0..EACH as u64 {
+                        note_modified(Modified {
+                            gpu: DEVICE,
+                            buffer,
+                            start: at * 8,
+                            end: at * 8 + 4,
+                        });
+                    }
+                })
+            });
+            while noting.iter().any(|thread| !thread.is_finished()) {
+                take();
+            }
+        });
+        take();
+        for buffer in [1, 2, 3] {
+            let mut starts: Vec<u64> = found
+                .iter()
+                .filter(|range| range.buffer == buffer)
+                .map(|range| range.start)
+                .collect();
+            starts.sort();
+            assert!(starts.into_iter().eq((0..EACH as u64).map(|at| at * 8)));
+        }
+        let threads = NOTES.lock().unwrap().len();
+        std::thread::spawn(|| {
+            MINE.with(|mine| mine.0.end.load(std::sync::atomic::Ordering::Relaxed))
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(|| {
+            MINE.with(|mine| mine.0.end.load(std::sync::atomic::Ordering::Relaxed))
+        })
+        .join()
+        .unwrap();
+        assert!(
+            NOTES.lock().unwrap().len() <= threads + 1,
+            "lists are taken again"
+        );
     }
 }

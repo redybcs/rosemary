@@ -77,13 +77,16 @@ pub(super) fn pick_present_mode(
 /// Match DXVK's Presenter::pickImageCount: IMMEDIATE uses the surface
 /// minimum, and queued modes request one more, subject to the WSI maximum.
 /// Rosemary does not expose DXVK's separate caller-requested image count.
+///
+/// MAILBOX has two more. A desktop that shows them as they are, without a copy,
+/// keeps some until the next refresh, and a program would be held to its rate: at
+/// 500 Hz, Roblox made 500 frames a second with one more, and 810 with three.
 pub(super) fn desired_image_count(mode: vk::PresentModeKHR, minimum: u32, maximum: u32) -> u32 {
-    // DXVK Presenter::pickImageCount: IMMEDIATE needs no extra queued image.
-    let requested = if mode == vk::PresentModeKHR::IMMEDIATE {
-        minimum
-    } else {
-        minimum.saturating_add(1)
-    };
+    let requested = minimum.saturating_add(match mode {
+        vk::PresentModeKHR::IMMEDIATE => 0,
+        vk::PresentModeKHR::MAILBOX => 3,
+        _ => 1,
+    });
     if maximum == 0 {
         requested
     } else {

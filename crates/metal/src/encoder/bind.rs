@@ -60,6 +60,7 @@ impl Encoder {
             capture_buffers: Vec::new(),
             late_warp: None,
             late_warp_buffer: std::ptr::null_mut(),
+            lit: None,
             redraw_buffers: [[std::ptr::null_mut(); 2]; STAGES],
             overlay_buffers: None,
             visibility: None,
@@ -189,6 +190,12 @@ impl Encoder {
             encoder.late_warp_buffer = std::ptr::null_mut();
             encoder.overlay_buffers = None;
             if let Some(candidate) = encoder.late_warp.take() {
+                if crate::shade::on()
+                    && let Some((scene, camera)) = candidate.begins_a_frame()
+                {
+                    let (gpu, cb) = (command.gpu, command.command_buffer);
+                    crate::shade::record(gpu, cb, scene, &camera, encoder.lit.take());
+                }
                 crate::latewarp::scene_ended(candidate);
             }
             if let Some(pass) = encoder.capture_pass.take() {
@@ -1150,6 +1157,60 @@ impl Encoder {
         Some((pipeline, wanted))
     }
 
+    /// What Roblox lights a draw with `state` by: the light of each four studs, and
+    /// lamps, if it does so lamp by lamp.
+    fn lit_by(&self, state: &RenderPipeline) -> Option<crate::shade::Lit> {
+        // Where its shaders are given them.
+        const GLOBALS: usize = 0;
+        const LAMPS: usize = 6;
+        const LIGHT: usize = 7;
+        const PARTS: usize = 12;
+        const LIST: usize = 13;
+        let texture = |index: usize, format: vk::Format, depth: u32| {
+            let texture = self.textures[FRAGMENT][index];
+            // SAFETY: only textures of this crate's are bound.
+            let image = &unsafe { object::body_ref::<Texture>(texture) }.image;
+            (image.format == format && image.depth >= depth).then_some(texture)
+        };
+        let bound = |index: usize| !self.textures[FRAGMENT][index].is_null();
+        let reads = |index: usize| {
+            state.resources.iter().any(|resource| {
+                resource.stage == metal_translate::ir::Stage::Fragment
+                    && resource.kind == ResourceKind::Texture
+                    && resource.metal_index as usize == index
+            })
+        };
+        let holds = |index: usize, length: u64| {
+            let binding = &self.buffers[FRAGMENT][index];
+            (binding.buffer != vk::Buffer::null()
+                && binding.end.saturating_sub(binding.offset) >= length)
+                .then_some((binding.buffer, binding.offset))
+        };
+        // Once it is known what lights the scene, only lamps are missing.
+        let by_lamp = bound(PARTS) && bound(LIST) && reads(PARTS);
+        if !bound(LIGHT) || self.lit.is_some() && !by_lamp {
+            return None;
+        }
+        let light = texture(LIGHT, vk::Format::R8G8_UNORM, 2)?;
+        let globals = holds(GLOBALS, crate::shade::GLOBALS_BYTES).filter(|_| reads(LIGHT))?;
+        let lamps = (by_lamp && reads(LIST))
+            .then(|| {
+                Some(crate::shade::Lamps {
+                    list: holds(LAMPS, crate::shade::LAMPS_BYTES)?,
+                    textures: [
+                        texture(PARTS, vk::Format::R32_SINT, 2)?,
+                        texture(LIST, vk::Format::R16_SINT, 1)?,
+                    ],
+                })
+            })
+            .flatten();
+        Some(crate::shade::Lit {
+            globals,
+            light,
+            lamps,
+        })
+    }
+
     /// Bind the pipeline variant and the resources one draw needs.
     pub(super) fn prepare_draw(
         &mut self,
@@ -1167,6 +1228,12 @@ impl Encoder {
                 "a draw with a vertex step rate greater than one and a non-zero base instance is unsupported by this Vulkan device",
             );
             return None;
+        }
+        if self.lit.is_none_or(|lit| lit.lamps.is_none())
+            && self.late_warp.is_some()
+            && crate::shade::wants_lamps()
+        {
+            self.lit = self.lit_by(state).or(self.lit);
         }
         let (pipeline, wanted) = self.choose_variant(state, primitive)?;
 

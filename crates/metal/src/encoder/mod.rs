@@ -383,6 +383,8 @@ pub(crate) struct Encoder {
     /// and the buffer at its vertex slot 0, where its camera would be.
     late_warp: Option<crate::latewarp::Candidate>,
     late_warp_buffer: Id,
+    /// `ROSEMARY_LAMP_SHADOWS`: what a draw of this pass was lit by.
+    lit: Option<crate::shade::Lit>,
     /// `ROSEMARY_TICK_FPS`: the buffers at slots 0, where cameras are, and 1,
     /// where the places of bodies are.
     redraw_buffers: [[Id; 2]; STAGES],

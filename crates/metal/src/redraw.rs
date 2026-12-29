@@ -5,8 +5,7 @@
 //! scene carried on as they moved between the program's last two frames.
 //!
 //! FIXME (ACCURACY): where things are carried to is a guess, up to one of the
-//! program's frames ahead. Bodies go on and turn, but their
-//! limbs do not swing. What the program left out as out of view stays left
+//! program's frames ahead. What the program left out as out of view stays left
 //! out, and what it computed for the frame, such as which lights reach which
 //! part of the picture, is not computed again.
 //!
@@ -57,25 +56,27 @@ pub(crate) fn on() -> bool {
     RATE.is_some()
 }
 
-/// The program answers a button or key in the frame after it came. So as not to
-/// have it wait for that, a frame is let begin early for each, up to so many: a
+/// The program answers a button or key only frames later: one may have begun before it
+/// was given that, and it may leave it for the one after. So as not to have it wait for
+/// those, they are let begin early for each, up to so many: a
 /// game that goes wrong at more frames than it is held to would with more.
 struct Early {
-    /// A button or key came, and no frame has begun since.
-    asked: bool,
+    /// How many frames are to begin early for the last button or key.
+    asked: u8,
     /// How many frames may begin early, as of when.
     left: f32,
     as_of: Option<Instant>,
 }
 
 const MOST_EARLY: f32 = 4.0;
+const TO_ANSWER: u8 = 3;
 const EARLY_PER_SECOND: f32 = 20.0;
 /// No frame begins sooner than this after the last.
 pub(crate) const SOONEST: Duration = Duration::from_millis(4);
 
 static EARLY: (Mutex<Early>, Condvar) = (
     Mutex::new(Early {
-        asked: false,
+        asked: 0,
         left: MOST_EARLY,
         as_of: None,
     }),
@@ -98,8 +99,89 @@ impl Early {
 /// A button or key went down or up.
 pub(crate) fn pressed() {
     if on() && *ON_INPUT {
-        EARLY.0.lock().unwrap_or_else(|e| e.into_inner()).asked = true;
+        EARLY.0.lock().unwrap_or_else(|e| e.into_inner()).asked = TO_ANSWER;
         EARLY.1.notify_all();
+    }
+}
+
+/// When in one of the program's frames the server is heard from.
+///
+/// A server sends as steadily as the program makes frames, and the program looks at
+/// what came once a frame: out of step, all of it would wait for half of one.
+struct Beat {
+    /// The middle of where on a circle, a frame round, datagrams came of late, and
+    /// how many that is of.
+    middle: [f64; 2],
+    heard: f64,
+}
+
+/// How much less one counts than the next.
+const BEAT_DECAY: f64 = 0.99;
+/// What came less together than this has no beat.
+const LEAST_BEAT: f64 = 0.5;
+/// A frame begins this long after the beat, for most to have come by then. The ping
+/// Roblox shows was least from 2 to 4 ms, and at most half as much again from 6 on.
+const BEAT_AFTER: Duration = Duration::from_micros(2500);
+/// A frame begins no more than this sooner or later for it.
+const BEAT_STEP: Duration = Duration::from_micros(500);
+
+static BEAT: Mutex<Beat> = Mutex::new(Beat {
+    middle: [0.0; 2],
+    heard: 0.0,
+});
+
+#[dynamic]
+static ON_SERVER: bool = std::env::var("ROSEMARY_TICK_ON_SERVER").as_deref() != Ok("0");
+
+impl Beat {
+    fn hear(&mut self, at: f64) {
+        let (sin, cos) = (at * std::f64::consts::TAU).sin_cos();
+        self.middle[0] = self.middle[0] * BEAT_DECAY + cos;
+        self.middle[1] = self.middle[1] * BEAT_DECAY + sin;
+        self.heard = self.heard * BEAT_DECAY + 1.0;
+    }
+
+    /// How much later than `at` is `after` the beat, in frames, or sooner.
+    fn off(&self, at: f64, after: f64) -> Option<f64> {
+        let [cos, sin] = self.middle;
+        let beats = self.heard > 40.0 && cos.hypot(sin) > LEAST_BEAT * self.heard;
+        let off = sin.atan2(cos) / std::f64::consts::TAU + after - at;
+        beats.then(|| off - off.round())
+    }
+}
+
+/// `at` in frames of `interval` since some time of old.
+fn in_frames(at: Instant, interval: Duration) -> f64 {
+    #[dynamic]
+    static ORIGIN: Instant = Instant::now();
+    at.saturating_duration_since(*ORIGIN).as_secs_f64() / interval.as_secs_f64()
+}
+
+/// When the program's next frame begins, `due` by itself, to be in step with the
+/// server.
+pub(crate) fn in_step(due: Instant, interval: Duration) -> Instant {
+    if !*ON_SERVER {
+        return due;
+    }
+    static LISTENING: std::sync::Once = std::sync::Once::new();
+    LISTENING.call_once(|| {
+        let _ = darwin::net::socket::HEARD.set(|| {
+            if let Some(interval) = self::interval() {
+                let at = in_frames(Instant::now(), interval);
+                BEAT.lock().unwrap_or_else(|e| e.into_inner()).hear(at);
+            }
+        });
+    });
+    let after = BEAT_AFTER.as_secs_f64() / interval.as_secs_f64();
+    let beat = BEAT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(off) = beat.off(in_frames(due, interval), after) else {
+        return due;
+    };
+    let most = BEAT_STEP.as_secs_f64();
+    let off = (off * interval.as_secs_f64()).clamp(-most, most);
+    match off < 0.0 {
+        true => due - Duration::from_secs_f64(-off),
+        false => due + Duration::from_secs_f64(off),
     }
 }
 
@@ -109,12 +191,17 @@ pub(crate) fn wait_until(due: Instant, soonest: Instant) {
     let mut early = EARLY.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let now = Instant::now();
-        let hurried = early.asked && early.affords(now);
+        let hurried = early.asked > 0 && early.affords(now);
         if now >= due {
+            // The program may have begun this before it was given what came.
+            if !hurried {
+                early.asked = 0;
+            }
             break;
         }
         if hurried && now >= soonest {
             early.left -= 1.0;
+            early.asked -= 1;
             crate::latewarp::note_early();
             break;
         }
@@ -125,7 +212,6 @@ pub(crate) fn wait_until(due: Instant, soonest: Instant) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    early.asked = false;
 }
 
 /// Queries of a command buffer's timestamps for a frame drawn again: when it
@@ -433,7 +519,7 @@ struct Motion {
     off: Vector,
     yaw_off: f32,
     /// How fast it went another way than this, with what makes up for that and
-    /// for `off` together: see [`Moment::glide`].
+    /// for `off` together: see [`Easing::glide`].
     off_rate: Vector,
     yaw_rate: f32,
     /// It is held before the camera, as a hand is in first person.
@@ -450,6 +536,7 @@ const HELD: f32 = 6.0;
 struct Then<'a> {
     places: &'a [Place],
     motions: &'a [Motion],
+    limbs: &'a [Limb],
     moment: Moment,
     /// [`SOON`] after that.
     soon: Moment,
@@ -465,6 +552,8 @@ struct Seen {
     /// The frame came too soon after the last to tell how things go.
     hurried: bool,
     yaw: f32,
+    /// The camera then.
+    was: Camera,
     moment: Moment,
     soon: Moment,
 }
@@ -636,15 +725,31 @@ fn way(now: &[Place], body: &[usize], before: &Sorted, went: &[Motion]) -> Optio
         .filter(|(_, (far, ..))| *far < 1.0)
         .map(|(part, (_, gone, then))| (part, gone, then))
         .collect();
+    // Like those that turned the least: more of who runs may be limbs than not.
+    let mut steady: Vec<(f32, Vector)> = same
+        .iter()
+        .map(|&(part, gone, then)| (spun(&now[part], &before.places[then]), gone))
+        .collect();
+    steady.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some(&(most, _)) = steady.get(steady.len() / 4) {
+        steady.retain(|(spun, _)| *spun <= most + 0.01);
+    }
     (!same.is_empty()).then(|| Way {
-        went: middle(same.iter().map(|(_, gone, _)| *gone)),
+        went: middle(steady.iter().map(|(_, gone)| *gone)),
         centre: middle(same.iter().map(|&(part, ..)| position(&now[part]))),
         same,
     })
 }
 
 /// How a body that went this `way` among `now` goes on.
-fn motion(now: &[Place], way: &Way, before: Then, camera: Seen, followed: bool) -> Motion {
+fn motion(
+    now: &[Place],
+    way: &Way,
+    before: Then,
+    sorted: &Sorted,
+    camera: Seen,
+    followed: bool,
+) -> Motion {
     let same: Vec<(&Place, usize)> = way
         .same
         .iter()
@@ -689,33 +794,58 @@ fn motion(now: &[Place], way: &Way, before: Then, camera: Seen, followed: bool) 
             let place = &before.places[*at];
             minus(from(place, now), from(place, then))
         }));
+        // Brought up to the eye it moves before the camera too, but no more than
+        // it does in the world.
+        let still_held =
+            before.motions[one].held && near && 0.5 * length(strayed) < length(way.went).max(0.1);
         motion.held = match length(left) > 0.02 {
-            true => length(strayed) < 0.5 * length(left) && (near || turns_too),
+            true => still_held || length(strayed) < 0.5 * length(left) && (near || turns_too),
             false => before.motions[one].held,
         };
     } else if !followed {
         motion.held = before.motions[one].held;
     }
-    // It goes on from where the frame before has it by now, and as fast.
-    let off = |motion: &Motion, then: Moment, now: Moment| {
-        let was = |at: usize| carried(&before.places[at], &before.motions[at], then);
-        let turns = same
+    // Its parts are told by how they are held, not by where they went in the world.
+    let same: Vec<(&Place, usize)> = match motion.held {
+        true => same
             .iter()
-            .map(|&(part, at)| turned_by(&was(at), &carried(part, motion, now)));
-        let off =
-            middle(same.iter().map(|&(part, at)| {
-                minus(position(&was(at)), position(&carried(part, motion, now)))
-            }));
+            .filter_map(|&(part, _)| {
+                let (then, _) = as_held(part, sorted, &camera.moment.from, &camera.was)?;
+                Some((part, then))
+            })
+            .collect(),
+        false => same,
+    };
+    if same.is_empty() {
+        return motion;
+    }
+    // It goes on from where the frame before has it by now, and as fast.
+    let swings: Vec<Swing> = same
+        .iter()
+        .map(|(part, _)| limb(part, way, &motion, camera, sorted, before.limbs).on)
+        .collect();
+    let off = |motion: &Motion, then: Moment, now: Moment| {
+        let both = same.iter().zip(&swings).map(|(&(part, at), swing)| {
+            let was = before.limbs[at].on.on(&before.places[at], then.ahead);
+            let is = swing.on(part, now.ahead);
+            (
+                carried(&was, &before.motions[at], then),
+                carried(&is, motion, now),
+            )
+        });
+        let turns = both.clone().map(|(was, is)| turned_by(&was, &is));
+        let off = middle(both.map(|(was, is)| minus(position(&was), position(&is))));
         (median(turns.collect()), off)
     };
     let (yaw_off, _) = off(&motion, before.moment, camera.moment);
     if yaw_off.abs() < MOST_TURN_EASED && !motion.held {
         let (soon, _) = off(&motion, before.soon, camera.soon);
-        (motion.yaw_off, motion.yaw_rate) = (yaw_off, glide(yaw_off, soon));
+        (motion.yaw_off, motion.yaw_rate) = (yaw_off, glide(yaw_off, soon, EASING));
     }
     let (_, is) = off(&motion, before.moment, camera.moment);
     let (_, soon) = off(&motion, before.soon, camera.soon);
-    (motion.off, motion.off_rate) = eased(is, soon);
+    let easing = if motion.held { QUICK_EASING } else { EASING };
+    (motion.off, motion.off_rate) = eased(is, soon, easing);
     motion
 }
 
@@ -724,27 +854,44 @@ fn middle(of: impl Iterator<Item = Vector> + Clone) -> Vector {
     std::array::from_fn(|axis| median(of.clone().map(|v| v[axis]).collect()))
 }
 
+/// `place` as it stands before the camera `to`, had it stood so before `from`.
+fn taken(place: &Place, from: &Camera, to: &Camera) -> Place {
+    let along = |v: Vector| before(to, seen_by(from, v));
+    let at = along(minus(position(place), from.position));
+    let mut out = *place;
+    for column in 0..3 {
+        let axis = along([place[column], place[4 + column], place[8 + column]]);
+        (0..3).for_each(|row| out[row * 4 + column] = axis[row]);
+    }
+    (0..3).for_each(|row| out[row * 4 + 3] = to.position[row] + at[row]);
+    out
+}
+
+/// What `part`, held before the camera `now`, was `before`, when that was `was`: which
+/// place, and where that would be now had it stayed as it was held.
+fn as_held(part: &Place, before: &Sorted, now: &Camera, was: &Camera) -> Option<(usize, Place)> {
+    before
+        .near(position(&taken(part, now, was)), 1.0)
+        .map(|then| (then, taken(&before.places[then], was, now)))
+        .filter(|(_, then)| spun(part, then) <= SPIN)
+        .map(|(then, place)| {
+            let far = length(minus(position(part), position(&place))) + spun(part, &place);
+            (far, then, place)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, then, place)| (then, place))
+}
+
 /// `place` carried on by its body's `motion` to `moment`.
 fn carried(place: &Place, motion: &Motion, moment: Moment) -> Place {
     if motion.held {
-        let (from, to) = (&moment.from, &moment.to);
-        let along = |v: Vector| before(to, seen_by(from, v));
-        let at = along(minus(position(place), from.position));
-        let mut out = *place;
-        for column in 0..3 {
-            let axis = along([place[column], place[4 + column], place[8 + column]]);
-            (0..3).for_each(|row| out[row * 4 + column] = axis[row]);
-        }
+        let mut out = taken(place, &moment.from, &moment.to);
         for row in 0..3 {
-            out[row * 4 + 3] = to.position[row]
-                + at[row]
-                + motion.off[row] * moment.off
-                + motion.off_rate[row] * moment.glide;
+            out[row * 4 + 3] += moment.quick.left(motion.off[row], motion.off_rate[row]);
         }
         return out;
     }
-    let yaw = motion.yaw_off * moment.off
-        + motion.yaw_rate * moment.glide
+    let yaw = moment.off.left(motion.yaw_off, motion.yaw_rate)
         + match motion.with_camera {
             true => moment.camera_yaw,
             false => motion.yaw * moment.ahead,
@@ -759,10 +906,143 @@ fn carried(place: &Place, motion: &Motion, moment: Moment) -> Place {
     }
     for row in 0..3 {
         out[row * 4 + 3] += motion.went[row] * moment.ahead
-            + motion.off[row] * moment.off
-            + motion.off_rate[row] * moment.glide;
+            + moment.off.left(motion.off[row], motion.off_rate[row]);
     }
     out
+}
+
+/// How a limb moves beside its body: what is left of how it went in a frame
+/// without how that did.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Swing {
+    /// What it turned about, as long as the radians it did.
+    turn: Vector,
+    went: Vector,
+}
+
+impl Swing {
+    /// By which `now` came from `was`, when its body turned by `yaw` and `went` to be
+    /// about `centre`.
+    fn between(now: &Place, was: &Place, (centre, went, yaw): (Vector, Vector, f32)) -> Self {
+        let from = minus(position(was), minus(centre, went));
+        let along = about_up(from, yaw);
+        let axis =
+            |place: &Place, column: usize| [place[column], place[4 + column], place[8 + column]];
+        let mut turn = [0.0; 3];
+        for column in 0..3 {
+            let (a, b) = (about_up(axis(was, column), yaw), axis(now, column));
+            for (i, turn) in turn.iter_mut().enumerate() {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                *turn += (a[j] * b[k] - a[k] * b[j]) / 2.0;
+            }
+        }
+        let at = position(now);
+        Self {
+            turn,
+            went: std::array::from_fn(|i| at[i] - centre[i] - along[i]),
+        }
+    }
+
+    fn map(self, other: Self, of: impl Fn(f32, f32) -> f32) -> Self {
+        Self {
+            turn: std::array::from_fn(|i| of(self.turn[i], other.turn[i])),
+            went: std::array::from_fn(|i| of(self.went[i], other.went[i])),
+        }
+    }
+
+    fn size(self) -> f32 {
+        length(self.turn) + length(self.went)
+    }
+
+    /// `place` having gone on so for `ahead` frames.
+    fn on(self, place: &Place, ahead: f32) -> Place {
+        let angle = length(self.turn);
+        let mut out = *place;
+        if angle > 0.0 {
+            let axis = self.turn.map(|v| v / angle);
+            let (sin, cos) = (angle * ahead).sin_cos();
+            for column in 0..3 {
+                let v = [place[column], place[4 + column], place[8 + column]];
+                let level = along(axis, v) as f32 * (1.0 - cos);
+                for i in 0..3 {
+                    let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                    let cross = axis[j] * v[k] - axis[k] * v[j];
+                    out[i * 4 + column] = v[i] * cos + cross * sin + axis[i] * level;
+                }
+            }
+        }
+        (0..3).for_each(|i| out[i * 4 + 3] += self.went[i] * ahead);
+        out
+    }
+}
+
+/// A limb's swing as it was seen, and what it goes on by: nothing where it did not
+/// swing much the same the frame before, as it may be another that is taken for it.
+#[derive(Clone, Copy, Default)]
+struct Limb {
+    seen: Swing,
+    on: Swing,
+}
+
+/// A limb may swing this much more or less from one frame to the next.
+const SWING_CHANGE: f32 = 0.15;
+
+/// How `part` moves beside its body, which went this `way` and has this `motion`.
+fn limb(
+    part: &Place,
+    way: &Way,
+    motion: &Motion,
+    camera: Seen,
+    before: &Sorted,
+    limbs: &[Limb],
+) -> Limb {
+    let pace = camera.pace;
+    if motion.held {
+        // Beside the camera, as it is brought up to the eye, sways or kicks.
+        let (now, was) = (&camera.moment.from, &camera.was);
+        return as_held(part, before, now, was).map_or_else(Limb::default, |(then, place)| {
+            let last = limbs[then];
+            if camera.hurried {
+                return last;
+            }
+            let seen = Swing::between(part, &place, ([0.0; 3], [0.0; 3], 0.0))
+                .map(Swing::default(), |v, _| v * pace);
+            let change = seen.map(last.seen, |a, b| a - b).size();
+            Limb {
+                seen,
+                on: match change < 0.7 * seen.size().max(last.seen.size()) {
+                    true => seen,
+                    false => Swing::default(),
+                },
+            }
+        });
+    }
+    // Too soon after the last, nothing may have moved yet.
+    if camera.hurried {
+        return Limb::default();
+    }
+    let body = (way.centre, way.went, motion.yaw / pace);
+    before
+        .near(minus(position(part), body.1), 1.0)
+        .filter(|&then| spun(part, &before.places[then]) <= SPIN)
+        .map(|then| {
+            let seen = Swing::between(part, &before.places[then], body)
+                .map(Swing::default(), |v, _| v * pace);
+            let was = limbs[then].seen;
+            (seen.map(was, |a, b| a - b).size(), seen, was)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or_else(Limb::default, |(change, seen, was)| {
+            let sure = change < SWING_CHANGE.max(seen.size().max(was.size()) / 2.0);
+            Limb {
+                seen,
+                // What it did over the last frame, and as it changed since.
+                on: match sure && was != Swing::default() {
+                    true => seen.map(was, |a, b| a + (a - b) / 2.0),
+                    false => Swing::default(),
+                },
+            }
+        })
 }
 
 /// What a command buffer that draws a frame has shown of it so far.
@@ -789,11 +1069,11 @@ struct Before {
     number: u64,
     view: View,
     orbit: Orbit,
-    /// Of its yaw and pitch.
-    turning: [Turning; 2],
+    turning: Turning,
     places: Vec<Place>,
     /// Of each of the places.
     motions: Vec<Motion>,
+    limbs: Vec<Limb>,
 }
 
 /// Seconds in which most of what a guess was wrong by is made up for.
@@ -801,19 +1081,25 @@ struct Before {
 /// A new frame is never quite where the last was carried to, and going there
 /// at once would shake the picture at the program's own rate.
 const EASING: f32 = 0.03;
+/// As that, for what the program works out anew for every frame, and evenly: where the
+/// camera points, how far it magnifies, and what is held before it.
+const QUICK_EASING: f32 = 0.008;
 /// Being wrong by more than this is not eased: it was put there.
 const MOST_EASED: f32 = 3.0;
 const MOST_TURN_EASED: f32 = 0.5;
+const MOST_ZOOM_EASED: f32 = 0.1;
+/// What turns the camera by itself by more than this in a frame does so at once.
+const KICK: f32 = 0.01;
 /// Nor does what goes another way by more than this a second go on as it did:
 /// it stopped, or set off, and would slide.
 const MOST_SPEED_EASED: f32 = 8.0;
 /// How much later to look, to tell how fast things go.
 const SOON: Duration = Duration::from_millis(2);
 
-/// What goes with [`Moment::glide`] for what is `off` now, and by so much
+/// What goes with [`Easing::glide`] for what is `off` now, and by so much
 /// [`SOON`], to begin as fast as that says.
-fn glide(off: f32, soon: f32) -> f32 {
-    (soon - off) / SOON.as_secs_f32() + off / EASING
+fn glide(off: f32, soon: f32, easing: f32) -> f32 {
+    (soon - off) / SOON.as_secs_f32() + off / easing
 }
 
 /// Where a frame is seen from, and how that goes on.
@@ -827,8 +1113,17 @@ struct View {
     stands: [f32; 2],
     /// Radians of yaw and pitch per odometer step, if the mouse turns it.
     gains: Option<[f32; 2]>,
+    /// Radians of yaw and pitch it turned by in a frame other than by the mouse, as
+    /// by keys or a scene of its own, and what of that it goes on by.
+    turned: [f32; 2],
+    turns: [f32; 2],
     /// How far the camera goes in a frame, but for its turning.
     moved: Vector,
+    /// By which power of e it magnified in a frame, and does in the next.
+    zoomed: f32,
+    zooms: f32,
+    zoom_off: f32,
+    zoom_rate: f32,
     /// When the program began the frame.
     began: Instant,
     /// When it took over from the frame before, and how far off that was then:
@@ -841,16 +1136,38 @@ struct View {
     turn_rate: [f32; 2],
 }
 
+/// How much of what a guess was wrong by is still to be made up for.
+#[derive(Clone, Copy)]
+struct Easing {
+    off: f32,
+    /// Seconds since it was, by that much: with what is `off` by itself the speed of
+    /// things would change at once, at the program's own rate.
+    glide: f32,
+}
+
+impl Easing {
+    fn after(seconds: f32, easing: f32) -> Self {
+        let off = (-seconds / easing).exp();
+        Self {
+            off,
+            glide: seconds * off,
+        }
+    }
+
+    /// What is left of being `off`, going on at this `rate`: see [`glide`].
+    fn left(self, off: f32, rate: f32) -> f32 {
+        off * self.off + rate * self.glide
+    }
+}
+
 /// How far on from a frame it is.
 #[derive(Clone, Copy)]
 struct Moment {
     /// In frames.
     ahead: f32,
-    /// How much of what the guess was wrong by is still to be made up for.
-    off: f32,
-    /// Seconds since it took over, by that much: with what is `off` by itself the
-    /// speed of things would change at once, at the program's own rate.
-    glide: f32,
+    off: Easing,
+    /// By [`QUICK_EASING`].
+    quick: Easing,
     /// How far the camera has turned about the world's up.
     camera_yaw: f32,
     /// The camera as the program had it, and as it is.
@@ -881,8 +1198,8 @@ impl View {
         let eased = now.saturating_duration_since(self.since).as_secs_f32();
         let mut moment = Moment {
             ahead: ahead.clamp(-0.5, 1.75),
-            off: (-eased / EASING).exp(),
-            glide: eased * (-eased / EASING).exp(),
+            off: Easing::after(eased, EASING),
+            quick: Easing::after(eased, QUICK_EASING),
             camera_yaw: 0.0,
             from: self.camera,
             to: self.camera,
@@ -897,13 +1214,14 @@ impl View {
     /// The camera at `moment`, as the mouse has turned it by now.
     fn camera_at(&self, moment: Moment, mouse: &Mouse) -> Camera {
         let mut camera = self.camera;
-        if let Some(gains) = self.gains {
-            let [yaw, pitch] = std::array::from_fn(|axis| {
-                let since = mouse.reading[axis].wrapping_sub(self.odometer[axis]) as i32 as f32;
+        let [yaw, pitch] = std::array::from_fn(|axis| {
+            let since = mouse.reading[axis].wrapping_sub(self.odometer[axis]) as i32 as f32;
+            self.gains.map_or(0.0, |gains| {
                 gains[axis] * (since + mouse.behind[axis] + self.unused[axis])
-                    + self.turn_off[axis] * moment.off
-                    + self.turn_rate[axis] * moment.glide
-            });
+            }) + self.turns[axis] * moment.ahead
+                + moment.quick.left(self.turn_off[axis], self.turn_rate[axis])
+        });
+        if [yaw, pitch] != [0.0; 2] {
             let [back, right] = self.stands;
             camera = camera.turned(yaw, pitch, back);
             for (i, position) in camera.position.iter_mut().enumerate() {
@@ -911,41 +1229,48 @@ impl View {
             }
         }
         for (i, position) in camera.position.iter_mut().enumerate() {
-            *position += self.moved[i] * moment.ahead
-                + self.off[i] * moment.off
-                + self.off_rate[i] * moment.glide;
+            *position +=
+                self.moved[i] * moment.ahead + moment.off.left(self.off[i], self.off_rate[i]);
         }
+        let zoom = self.zooms * moment.ahead + moment.quick.left(self.zoom_off, self.zoom_rate);
+        (camera.fx, camera.fy) = (camera.fx * zoom.exp(), camera.fy * zoom.exp());
         camera
     }
 
     /// Take over at `now` from `before`, from where that has the camera and as
     /// fast as it goes there.
-    fn take_over(&mut self, before: &View, now: Instant, mouse: &Mouse) {
+    fn take_over(&mut self, before: &View, now: Instant, mouse: &Mouse, kicked: bool) {
         self.since = now;
         let was = [now, now + SOON].map(|then| before.at(then, mouse).0);
-        if self.gains.is_some() {
-            let [off, soon] = [0, 1].map(|i| {
-                let is = self.at(now + SOON * i as u32, mouse).0;
-                [
-                    crate::latewarp::wrap_angle(was[i].yaw() - is.yaw()),
-                    was[i].pitch() - is.pitch(),
-                ]
-            });
-            if off.iter().all(|off| off.abs() < MOST_TURN_EASED) {
-                self.turn_off = off;
-                self.turn_rate = std::array::from_fn(|axis| glide(off[axis], soon[axis]));
-            }
+        let [off, soon] = [0, 1].map(|i| {
+            let is = self.at(now + SOON * i as u32, mouse).0;
+            [
+                crate::latewarp::wrap_angle(was[i].yaw() - is.yaw()),
+                was[i].pitch() - is.pitch(),
+            ]
+        });
+        if !kicked && off.iter().all(|off| off.abs() < MOST_TURN_EASED) {
+            self.turn_off = off;
+            self.turn_rate = std::array::from_fn(|axis| glide(off[axis], soon[axis], QUICK_EASING));
         }
         let [off, soon] = [0, 1].map(|i| {
             let is = self.at(now + SOON * i as u32, mouse).0;
             minus(was[i].position, is.position)
         });
-        (self.off, self.off_rate) = eased(off, soon);
+        (self.off, self.off_rate) = eased(off, soon, EASING);
+        let [off, soon] = [0, 1].map(|i| {
+            let is = self.at(now + SOON * i as u32, mouse).0;
+            (was[i].fy / is.fy).ln()
+        });
+        // A sight that is there at once is not eased.
+        if off.abs() < MOST_ZOOM_EASED {
+            (self.zoom_off, self.zoom_rate) = (off, glide(off, soon, QUICK_EASING));
+        }
     }
 }
 
 /// What to ease of being `off` by this much, and by so much [`SOON`].
-fn eased(off: Vector, soon: Vector) -> (Vector, Vector) {
+fn eased(off: Vector, soon: Vector, easing: f32) -> (Vector, Vector) {
     if length(off) >= MOST_EASED {
         return ([0.0; 3], [0.0; 3]);
     }
@@ -953,7 +1278,7 @@ fn eased(off: Vector, soon: Vector) -> (Vector, Vector) {
         true => soon,
         false => off,
     };
-    (off, std::array::from_fn(|i| glide(off[i], soon[i])))
+    (off, std::array::from_fn(|i| glide(off[i], soon[i], easing)))
 }
 
 /// `now`, evened out with what it was `before` unless that is quite another
@@ -1148,67 +1473,164 @@ impl Orbit {
     }
 }
 
-/// How the program turns its camera about one axis by the mouse: so much for
-/// what it was given since the frame before, and so much for what it was given
-/// in the frame before that, which it had not come to yet.
+/// How the program turns its camera by the mouse.
 ///
-/// Fitted over the last few frames, since a game turns less for the same motion
-/// while it aims.
-#[derive(Clone, Copy, Default)]
+/// Roblox turns it by as many radians for every step it was given, all of them at
+/// once and none of it eased: by those it was given for the frame, or by those for the
+/// frame before, which it had not come to yet. A game may have it turn by less all at
+/// once, as while it aims, so what a step turns it by is what the last frames agree
+/// on. A frame begun early may have come to only some of what it was given.
+#[derive(Clone, Default)]
 struct Turning {
-    /// What it was given for the last frame.
-    gave: f32,
-    now_now: f64,
-    last_last: f64,
-    now_last: f64,
-    now_turned: f64,
-    last_turned: f64,
+    /// How far the mouse was for the last frames, the newest last.
+    given: VecDeque<[u32; 2]>,
+    /// What they turned by.
+    turned: VecDeque<[f32; 2]>,
+    /// It turns by what it was given for the frame before.
+    late: bool,
+    gains: Option<[f32; 2]>,
+    /// How far the mouse was where the camera had been turned to.
+    used: [u32; 2],
 }
 
-const TURNING_DECAY: f64 = 0.9;
+/// So many frames are kept, to agree.
+const TURNS: usize = 6;
+/// Fewer steps than this do not tell what one turns it by.
+const TELLING_STEPS: f32 = 128.0;
+/// Turning by less than this, in radians, is none.
+const NO_TURN: f32 = 2e-4;
+
+fn steps(now: [u32; 2], then: [u32; 2]) -> [f32; 2] {
+    std::array::from_fn(|axis| now[axis].wrapping_sub(then[axis]) as i32 as f32)
+}
 
 impl Turning {
-    /// It was given `gave` steps, and `turned` by this many radians.
-    fn learn(&mut self, gave: f32, turned: f32) {
-        let (now, last) = (f64::from(gave), f64::from(self.gave));
-        self.gave = gave;
-        if gave == 0.0 && last == 0.0 {
-            return;
+    /// What a step turned it by about `axis` in most of the last frames, and how many
+    /// agree on that within `by`, had it turned by what it was given then or before.
+    fn agreed(&self, axis: usize, late: bool, by: f32) -> Option<(f32, usize)> {
+        // Those given are one more, and one more still for the frame before.
+        let last = self.given.len().checked_sub(1)?;
+        let told: Vec<f32> = (0..self.turned.len())
+            .filter_map(|ago| {
+                let at = last.checked_sub(ago + usize::from(late))?;
+                let gave = steps(self.given[at], self.given[at.checked_sub(1)?])[axis];
+                let turned = self.turned[self.turned.len() - 1 - ago][axis];
+                (gave.abs() >= TELLING_STEPS).then(|| turned / gave)
+            })
+            .collect();
+        // What most agree on, or the newest such.
+        let mut most = None;
+        for &gain in told.iter().filter(|gain| **gain != 0.0) {
+            let like = |other: &&f32| (**other / gain - 1.0).abs() < by;
+            let count = told.iter().filter(like).count();
+            if count > most.map_or(1, |(_, count)| count) {
+                most = Some((gain, count));
+            }
         }
-        for (sum, sample) in [
-            (&mut self.now_now, now * now),
-            (&mut self.last_last, last * last),
-            (&mut self.now_last, now * last),
-            (&mut self.now_turned, now * f64::from(turned)),
-            (&mut self.last_turned, last * f64::from(turned)),
-        ] {
-            *sum = *sum * TURNING_DECAY + sample;
-        }
+        most
     }
 
-    /// Radians a step turns it by, when that is `usual` over a longer while,
-    /// and how many of the last steps it has yet to turn by.
-    fn told(&self, usual: f32) -> (f32, f32) {
-        let area = self.now_now * self.last_last - self.now_last * self.now_last;
-        let all = self.now_now + 2.0 * self.now_last + self.last_last;
-        if self.now_now.min(self.last_last) < 1e4 || all <= 0.0 {
-            return (usual, 0.0);
+    /// The mouse, which was this far, does not turn the camera for now.
+    fn rest(&mut self, given: [u32; 2]) {
+        self.turned.clear();
+        self.given.clear();
+        self.given.push_back(given);
+        self.used = given;
+    }
+
+    /// The camera `turned` by this many radians of yaw and pitch for a frame, for which
+    /// the mouse had been `given` so far. `usual` is what a step turns it by over a
+    /// longer while, and `readings` are how far the mouse was of late, the newest last.
+    ///
+    /// Says what of that was not the mouse's doing.
+    fn see(
+        &mut self,
+        given: [u32; 2],
+        turned: [f32; 2],
+        usual: Option<[f32; 2]>,
+        readings: &[[u32; 2]],
+    ) -> [f32; 2] {
+        self.given.push_back(given);
+        self.turned.push_back(turned);
+        if self.given.len() > TURNS + 2 {
+            self.given.pop_front();
         }
-        let (now, last) = match area > 1e-3 * self.now_now * self.last_last {
-            true => (
-                (self.now_turned * self.last_last - self.last_turned * self.now_last) / area,
-                (self.last_turned * self.now_now - self.now_turned * self.now_last) / area,
-            ),
-            // Turning so evenly, which of the two it was cannot be told.
-            false => ((self.now_turned + self.last_turned) / all, 0.0),
+        if self.turned.len() > TURNS {
+            self.turned.pop_front();
+        }
+        let agree = |late: bool| -> usize {
+            let of = |axis| self.agreed(axis, late, 0.02).map_or(0, |(_, count)| count);
+            of(0) + of(1)
         };
-        let gain = now + last;
-        let like = gain / f64::from(usual);
-        if !(0.1..10.0).contains(&like) {
-            return (usual, 0.0);
+        let (now, before) = (agree(false), agree(true));
+        let (this, other) = if self.late {
+            (before, now)
+        } else {
+            (now, before)
+        };
+        if other >= 3 && other > this {
+            self.late = !self.late;
         }
-        let late = (last / gain).clamp(0.0, 1.0) as f32;
-        (gain as f32, late * self.gave)
+        let was = self.gains.or(usual);
+        let told: [Option<f32>; 2] = std::array::from_fn(|axis| {
+            // Two frames may agree by chance, as when a gun kicks, so it takes one more
+            // to go by another than it did; and it may be changing bit by bit.
+            let least = if self.gains.is_some() { 3 } else { 2 };
+            let sure = |by: f32, least: usize| {
+                self.agreed(axis, self.late, by)
+                    .filter(|(_, count)| *count >= least)
+            };
+            let told = sure(0.02, least).or_else(|| sure(0.12, 4));
+            told.map(|(gain, _)| gain)
+                .filter(|gain| {
+                    usual.is_none_or(|usual| (0.1..10.0).contains(&(gain / usual[axis])))
+                })
+                .or(was.map(|was| was[axis]))
+        });
+        // Until it has its own, it tilts as it turns, down for a downward move.
+        let Some(yaw) = told[0] else {
+            self.used = given;
+            return turned;
+        };
+        let gains = [yaw, told[1].unwrap_or(-yaw.abs())];
+        self.gains = Some(gains);
+        let back = |ago: usize| {
+            let at = self.given.len().saturating_sub(1 + ago);
+            self.given[at]
+        };
+        let (due, then) = (
+            back(usize::from(self.late)),
+            back(1 + usize::from(self.late)),
+        );
+        let rest = |used: [u32; 2], from: [u32; 2]| -> [f32; 2] {
+            let went = steps(used, from);
+            std::array::from_fn(|axis| turned[axis] - gains[axis] * went[axis])
+        };
+        let size = |rest: [f32; 2]| rest[0].abs() + rest[1].abs();
+        // As it does, from where it was or from where that should have been.
+        for from in [self.used, then] {
+            if size(rest(due, from)) < NO_TURN {
+                self.used = due;
+                return [0.0; 2];
+            }
+        }
+        // Or it came to some of what it was given, or to more than it does.
+        let place = |of: [u32; 2]| readings.iter().rposition(|reading| *reading == of);
+        if let (Some(from), Some(to), Some(at)) = (place(self.used), place(given), place(due))
+            && from <= to
+        {
+            let unlike =
+                |i: &usize| size(rest(readings[*i], self.used)) + 1e-6 * i.abs_diff(at) as f32;
+            let best = (from..=to).min_by(|a, b| unlike(a).total_cmp(&unlike(b)));
+            // A whole step of the mouse is not to be told from none of it.
+            if let Some(best) = best.filter(|i| unlike(i) < 0.6 * 64.0 * gains[0].abs()) {
+                self.used = readings[best];
+                return [0.0; 2];
+            }
+        }
+        let left = rest(due, self.used);
+        self.used = due;
+        left
     }
 }
 
@@ -1228,17 +1650,26 @@ fn follow(
     (camera, odometer): (Camera, [u32; 2]),
     places: Vec<Place>,
     (began, now): (Instant, Instant),
-    (mouse, gains): (&Mouse, Option<[f32; 2]>),
+    (mouse, gains): (&Mouse, Option<Option<[f32; 2]>>),
+    readings: &[[u32; 2]],
 ) -> Before {
     let mut orbit = before.map(|before| before.orbit).unwrap_or_default();
-    let mut turning = before.map(|before| before.turning).unwrap_or_default();
+    let mut turning = before
+        .map(|before| before.turning.clone())
+        .unwrap_or_default();
     let mut view = View {
         camera,
         odometer,
         unused: [0.0; 2],
         stands: orbit.stands(),
-        gains,
+        gains: gains.flatten(),
+        turned: [0.0; 2],
+        turns: [0.0; 2],
         moved: [0.0; 3],
+        zoomed: 0.0,
+        zooms: 0.0,
+        zoom_off: 0.0,
+        zoom_rate: 0.0,
         began,
         since: now,
         off: [0.0; 3],
@@ -1247,6 +1678,7 @@ fn follow(
         turn_rate: [0.0; 2],
     };
     let mut motions = vec![Motion::default(); places.len()];
+    let mut limbs = vec![Limb::default(); places.len()];
     let before = before.filter(|before| !camera.cut_from(&before.view.camera));
     if let Some(before) = before {
         let was = &before.view.camera;
@@ -1289,24 +1721,63 @@ fn follow(
                 false => evened(moved, then),
             };
         }
-        if let Some(gains) = gains {
-            let turned = [
-                crate::latewarp::wrap_angle(camera.yaw() - was.yaw()),
-                camera.pitch() - was.pitch(),
-            ];
-            let mut told = gains;
-            for axis in 0..2 {
-                let then = before.view.odometer[axis];
-                let gave = odometer[axis].wrapping_sub(then) as i32 as f32;
-                turning[axis].learn(gave, turned[axis]);
-                (told[axis], view.unused[axis]) = turning[axis].told(gains[axis]);
-            }
-            view.gains = Some(told);
+        let turned = [
+            crate::latewarp::wrap_angle(camera.yaw() - was.yaw()),
+            camera.pitch() - was.pitch(),
+        ];
+        // What of that the mouse did it does by itself, up to now.
+        let mut alone = turned;
+        if gains.is_none() {
+            turning.rest(odometer);
         }
-        view.take_over(&before.view, now, mouse);
+        if let Some(usual) = gains {
+            alone = turning.see(odometer, turned, usual, readings);
+            view.gains = turning.gains;
+            view.unused = steps(odometer, turning.used);
+        }
+        if hurried {
+            (view.turned, view.turns) = (before.view.turned, before.view.turns);
+            for axis in 0..2 {
+                // It has stopped, or it would have gone on by some.
+                if alone[axis].abs() < NO_TURN {
+                    (view.turned[axis], view.turns[axis]) = (0.0, 0.0);
+                }
+            }
+        } else {
+            view.turned = alone.map(|turned| turned * pace);
+            view.turns = std::array::from_fn(|axis| {
+                let (now, then) = (view.turned[axis], before.view.turned[axis]);
+                // It goes on where it did much the same the frame before.
+                match (now - then).abs() <= now.abs().max(then.abs()) / 2.0 {
+                    true if before.view.turns[axis] != 0.0 => {
+                        before.view.turns[axis] + (now - before.view.turns[axis]) * 0.5
+                    }
+                    true => now,
+                    false => 0.0,
+                }
+            });
+        }
+        view.zoomed = (camera.fy / was.fy).ln() * pace;
+        view.zooms = match (view.zoomed, before.view.zoomed) {
+            _ if hurried => before.view.zooms,
+            // It slows down as it gets there, if it was on its way.
+            (now, then) if now * then > 0.0 => now * (now / then).min(1.0),
+            _ => 0.0,
+        };
+        if hurried {
+            view.zoomed = before.view.zoomed;
+        }
+        // A gun that kicks turns it all at once, however often the program draws.
+        let kicked = view.gains.is_some()
+            && (0..2).any(|axis| {
+                let on = before.view.turns[axis] / pace;
+                alone[axis].abs() > KICK && (alone[axis] - on).abs() > KICK
+            });
+        view.take_over(&before.view, now, mouse, kicked);
         let then = Then {
             places: &before.places,
             motions: &before.motions,
+            limbs: &before.limbs,
             moment: before.view.at(now, mouse).1,
             soon: before.view.at(now + SOON, mouse).1,
         };
@@ -1315,12 +1786,16 @@ fn follow(
             pace,
             hurried,
             yaw,
+            was: *was,
             moment: view.at(now, mouse).1,
             soon: view.at(now + SOON, mouse).1,
         };
         for (i, (body, way)) in ways.iter().enumerate() {
-            let motion = motion(&places, way, then, seen, followed == Some(i));
-            body.iter().for_each(|&part| motions[part] = motion);
+            let motion = motion(&places, way, then, &sorted, seen, followed == Some(i));
+            for &part in body {
+                motions[part] = motion;
+                limbs[part] = limb(&places[part], way, &motion, seen, &sorted, &before.limbs);
+            }
         }
         crate::latewarp::note_eased(length(view.off), view.turn_off, every > usual * 5 / 4);
     }
@@ -1331,6 +1806,7 @@ fn follow(
         turning,
         places,
         motions,
+        limbs,
     }
 }
 
@@ -1422,12 +1898,22 @@ impl Drawing {
             places,
             (began, now),
             (&mouse, gains),
+            &crate::latewarp::readings(),
         );
         let view = frame.view;
         let bodies = blocks
             .into_iter()
-            .map(|(block, at)| (block, frame.places[at], frame.motions[at]))
-            .filter(|(_, _, motion)| *motion != Motion::default())
+            .map(|(block, at)| {
+                (
+                    block,
+                    frame.places[at],
+                    frame.motions[at],
+                    frame.limbs[at].on,
+                )
+            })
+            .filter(|(_, _, motion, swing)| {
+                *motion != Motion::default() || *swing != Swing::default()
+            })
             .collect();
         *last = Some(frame);
         drop(last);
@@ -1577,7 +2063,7 @@ pub(crate) struct Held {
     cameras: Vec<(Block, Vec<f32>)>,
     /// Where bodies' places are, what the program wrote, and how each moved
     /// since the frame before.
-    bodies: Vec<(Block, Place, Motion)>,
+    bodies: Vec<(Block, Place, Motion, Swing)>,
     /// Held, as [`crate::present::hold`] holds it.
     drawable: usize,
     number: u64,
@@ -1632,7 +2118,7 @@ impl Held {
         let bodies = self
             .bodies
             .iter()
-            .map(|(block, place, _)| (block, place.to_vec()));
+            .map(|(block, place, ..)| (block, place.to_vec()));
         cameras.chain(bodies)
     }
 
@@ -1647,7 +2133,10 @@ impl Held {
         let bodies = self
             .bodies
             .iter()
-            .map(move |(block, place, motion)| (block, carried(place, motion, moment).to_vec()));
+            .map(move |(block, place, motion, swing)| {
+                let place = swing.on(place, moment.ahead);
+                (block, carried(&place, motion, moment).to_vec())
+            });
         cameras.chain(bodies)
     }
 
@@ -1858,27 +2347,43 @@ mod tests {
         assert!((right - 1.75).abs() < 0.05, "{right}");
     }
 
+    /// The rifle and hand of a game: they turn a frame late, by as much for every step
+    /// until it aims, and a click begins a frame that comes to only some of its steps.
     #[test]
-    fn what_the_camera_has_yet_to_turn_by_is_told_from_how_it_turns() {
-        const GAIN: f32 = 1e-5;
-        let given = |frame: i32| 4000.0 + 3000.0 * (frame as f32 * 0.7).sin();
-        let mut turning = Turning::default();
-        // All that it is given late turns it a frame later.
-        for frame in 1..40 {
-            turning.learn(given(frame), GAIN * given(frame - 1));
+    fn what_a_step_turns_the_camera_by_is_known_at_once() {
+        const GAIN: f32 = -1.5e-5;
+        for usual in [None, Some([GAIN; 2])] {
+            let mut turning = Turning::default();
+            let mut readings = vec![[0u32; 2]];
+            let mut given = [0u32; 2];
+            let mut came_to = given;
+            let mut before = given;
+            for frame in 0..60 {
+                for step in 0..16 {
+                    let by = 300.0 * ((frame * 16 + step) as f32 * 0.021).sin();
+                    given[0] = given[0].wrapping_add(by as i32 as u32);
+                    given[1] = given[1].wrapping_add((by / 3.0) as i32 as u32);
+                    readings.push(given);
+                }
+                // From the thirtieth on it aims.
+                let gain = if frame < 30 { GAIN } else { GAIN / 2.0 };
+                let to = match frame {
+                    20 | 45 => readings[readings.len() - 9],
+                    _ => before,
+                };
+                let kick = if frame == 50 { 0.05 } else { 0.0 };
+                let went = steps(to, came_to);
+                let turned = [gain * went[0], gain * went[1] + kick];
+                let alone = turning.see(given, turned, usual, &readings);
+                if frame > 5 && !(30..34).contains(&frame) {
+                    let told = turning.gains.unwrap();
+                    assert!((told[0] / gain - 1.0).abs() < 1e-3, "{frame}: {told:?}");
+                    assert_eq!(turning.used, to, "{frame}");
+                    assert!((alone[1] - kick).abs() < 1e-3, "{frame}: {alone:?}");
+                }
+                (came_to, before) = (to, given);
+            }
         }
-        let (gain, unused) = turning.told(GAIN);
-        assert!((gain / GAIN - 1.0).abs() < 0.01, "{gain}");
-        assert!((unused / given(39) - 1.0).abs() < 0.05, "{unused}");
-        // Aiming, it turns by a third as much, and at once.
-        for frame in 40..70 {
-            turning.learn(given(frame), GAIN / 3.0 * given(frame));
-        }
-        let (gain, unused) = turning.told(GAIN);
-        assert!((gain * 3.0 / GAIN - 1.0).abs() < 0.1, "{gain}");
-        assert!(unused.abs() < 0.1 * given(69), "{unused}");
-        // With nothing to go by, it is as it was all along.
-        assert_eq!(Turning::default().told(GAIN), (GAIN, 0.0));
     }
 
     #[test]
@@ -1890,7 +2395,7 @@ mod tests {
             start.elapsed()
         };
         let press = || {
-            EARLY.0.lock().unwrap().asked = true;
+            EARLY.0.lock().unwrap().asked = TO_ANSWER;
             EARLY.1.notify_all();
         };
         assert!(begun(Duration::ZERO) >= long, "nothing came");
@@ -1921,6 +2426,42 @@ mod tests {
     }
 
     #[test]
+    fn frames_come_into_step_with_the_server() {
+        let hear = |spread: f64| {
+            let mut beat = Beat {
+                middle: [0.0; 2],
+                heard: 0.0,
+            };
+            // Late by up to so many frames, and about one in ten at any time.
+            for i in 0..300u32 {
+                let any = f64::from(i * 7919 % 1000) / 1000.0;
+                let late = if i % 10 == 0 { any } else { any * spread };
+                beat.hear(f64::from(i) + 0.9 + late);
+            }
+            beat
+        };
+        let beat = hear(0.15);
+        for from in [0.0, 0.3, 0.6, 0.97] {
+            let mut at = 1000.0 + from;
+            for _ in 0..20 {
+                at += 1.0 + beat.off(at + 1.0, 0.15).unwrap().clamp(-0.03, 0.03);
+            }
+            let is = at.fract();
+            assert!((is - 0.125).abs() < 0.03, "{is} from {from}");
+        }
+        // Nothing to be in step with.
+        assert_eq!(hear(1.0).off(1000.0, 0.15), None);
+        assert_eq!(
+            Beat {
+                middle: [3.0, 0.0],
+                heard: 3.0
+            }
+            .off(0.0, 0.0),
+            None
+        );
+    }
+
+    #[test]
     fn ticks_keep_time_whenever_they_are_asked_for() {
         let refresh = Duration::from_millis(2);
         let now = Instant::now() + Duration::from_secs(1);
@@ -1942,8 +2483,8 @@ mod tests {
         let camera = looking(0.0, [0.0, 100.0, 0.0]);
         Moment {
             ahead,
-            off,
-            glide: 0.0,
+            off: Easing { off, glide: 0.0 },
+            quick: Easing { off, glide: 0.0 },
             camera_yaw,
             from: camera,
             to: camera,
@@ -1957,6 +2498,7 @@ mod tests {
         let then = Then {
             places: before,
             motions: &vec![Motion::default(); before.len()],
+            limbs: &vec![Limb::default(); before.len()],
             moment,
             soon: moment,
         };
@@ -1965,6 +2507,7 @@ mod tests {
             pace: 1.0,
             hurried: false,
             yaw,
+            was: looking(0.0, [0.0; 3]),
             moment,
             soon: moment,
         };
@@ -1974,7 +2517,7 @@ mod tests {
             let Some(way) = way(now, &body, &sorted, then.motions) else {
                 continue;
             };
-            let motion = motion(now, &way, then, seen, went != [0.0; 3]);
+            let motion = motion(now, &way, then, &sorted, seen, went != [0.0; 3]);
             body.iter().for_each(|&i| motions[i] = motion);
         }
         motions
@@ -2051,7 +2594,8 @@ mod tests {
                 (camera, mouse(ms - 3.0).reading),
                 places,
                 (at(ms), at(taken)),
-                (&mouse(taken), Some([GAIN, -GAIN])),
+                (&mouse(taken), Some(Some([GAIN, -GAIN]))),
+                &[],
             ));
             on = on.max(taken);
         }
@@ -2084,6 +2628,167 @@ mod tests {
         assert!(strayed < 0.15 && uneven < 0.003, "{strayed} {uneven}");
     }
 
+    /// Who runs, turning as `yaw` has it, with arms and legs that swing twice a second:
+    /// how far limbs come off where they are, and how unevenly they go from one refresh
+    /// to the next, both at most, `with` their swing carried on or not.
+    fn swings(yaw: impl Fn(f32) -> f32, with: bool) -> (f32, f32) {
+        let start = Instant::now();
+        let at = |ms: f32| start + Duration::from_secs_f32(ms / 1000.0);
+        let mouse = Mouse {
+            reading: [0; 2],
+            behind: [0.0; 2],
+        };
+        let standing = |ms: f32| -> (Vector, f32) { ([0.0, 3.0, -0.016 * ms], yaw(ms / 1000.0)) };
+        // Two arms, two legs, and what is rigid: torso, head and hat.
+        let parts = |ms: f32| -> Vec<Place> {
+            let (centre, turned) = standing(ms);
+            let limb = |side: f32, top: f32, sign: f32| {
+                let angle = sign * 0.9 * (ms / 1000.0 * std::f32::consts::TAU * 2.0).sin();
+                let (s, c) = angle.sin_cos();
+                let off = about_up([side, top - c, -s], turned);
+                let mut place = placed(turned, std::array::from_fn(|i| centre[i] + off[i]));
+                let body = placed(turned, [0.0; 3]);
+                for row in 0..3 {
+                    let (y, z) = (body[row * 4 + 1], body[row * 4 + 2]);
+                    place[row * 4 + 1] = y * c + z * s;
+                    place[row * 4 + 2] = z * c - y * s;
+                }
+                place
+            };
+            let rigid = |y: f32| placed(turned, [centre[0], centre[1] + y, centre[2]]);
+            let limbs = [
+                limb(-1.5, 1.0, 1.0),
+                limb(1.5, 1.0, -1.0),
+                limb(-0.5, -1.0, -1.0),
+                limb(0.5, -1.0, 1.0),
+            ];
+            limbs
+                .into_iter()
+                .chain([0.0, 1.5, 2.0].map(rigid))
+                .collect()
+        };
+        let mut last: Option<Before> = None;
+        let mut on = 0.0f32;
+        let mut shown: Vec<(f32, Vec<Vector>)> = Vec::new();
+        for number in 0..200u64 {
+            let ms = 16.0 * number as f32;
+            let taken = ms + 4.0;
+            while let Some(frame) = last.as_ref().filter(|_| on < taken) {
+                let (_, moment) = frame.view.at(at(on), &mouse);
+                let feet = (0..4).map(|i| {
+                    let swing = match with {
+                        true => frame.limbs[i].on,
+                        false => Swing::default(),
+                    };
+                    let place = swing.on(&frame.places[i], moment.ahead);
+                    let place = carried(&place, &frame.motions[i], moment);
+                    // The far end of it.
+                    std::array::from_fn(|row| place[row * 4 + 3] - place[row * 4 + 1])
+                });
+                shown.push((on, feet.collect()));
+                on += 2.0;
+            }
+            // Seen by another, who stands still.
+            let camera = looking(0.0, [0.0, 10.0, 40.0]);
+            last = Some(follow(
+                last.as_ref(),
+                number,
+                (camera, [0; 2]),
+                parts(ms),
+                (at(ms), at(taken)),
+                (&mouse, None),
+                &[],
+            ));
+            on = on.max(taken);
+        }
+        let mut worst = (0.0f32, 0.0f32);
+        for three in shown[400..].windows(3) {
+            // Told from a quarter of a frame after it began.
+            let truth = parts(three[1].0 - usual().as_secs_f32() * 250.0);
+            for (i, place) in truth.iter().take(4).enumerate() {
+                let is: Vector = std::array::from_fn(|row| place[row * 4 + 3] - place[row * 4 + 1]);
+                let [a, b, c] = [0, 1, 2].map(|at: usize| three[at].1[i]);
+                worst.0 = worst.0.max(length(minus(b, is)));
+                worst.1 = worst.1.max(length(minus(minus(c, b), minus(b, a))));
+            }
+        }
+        worst
+    }
+
+    /// A camera that the mouse does not turn, as a key held from a second in does, for
+    /// two: how far it is from where that has it, and how unevenly it turns.
+    #[test]
+    fn a_camera_turned_by_other_than_the_mouse_is_even() {
+        let start = Instant::now();
+        let at = |ms: f32| start + Duration::from_secs_f32(ms / 1000.0);
+        let mouse = Mouse {
+            reading: [0; 2],
+            behind: [0.0; 2],
+        };
+        let yaw = |ms: f32| 2.0 * (ms / 1000.0 - 1.0).clamp(0.0, 2.0);
+        for gains in [None, Some(Some([1e-5, -1e-5]))] {
+            let mut last: Option<Before> = None;
+            let mut on = 0.0f32;
+            let mut shown = Vec::new();
+            for number in 0..240u64 {
+                let ms = 16.0 * number as f32;
+                let taken = ms + 4.0;
+                while let Some(frame) = last.as_ref().filter(|_| on < taken) {
+                    shown.push((on, frame.view.at(at(on), &mouse).0.yaw()));
+                    on += 2.0;
+                }
+                let camera = looking(yaw(ms), [0.0, 5.0, 0.0]);
+                last = Some(follow(
+                    last.as_ref(),
+                    number,
+                    (camera, [0; 2]),
+                    Vec::new(),
+                    (at(ms), at(taken)),
+                    (&mouse, gains),
+                    &[],
+                ));
+                on = on.max(taken);
+            }
+            let turn = crate::latewarp::wrap_angle;
+            let (mut off, mut uneven, mut past) = (0.0f32, 0.0f32, 0.0f32);
+            let ahead = looking(0.0, [0.0; 3]).yaw();
+            let sign = turn(looking(0.1, [0.0; 3]).yaw() - ahead).signum();
+            for three in shown.windows(3) {
+                let ms = three[1].0;
+                let strayed =
+                    turn((three[1].1 - ahead) * sign - yaw(ms - usual().as_secs_f32() * 250.0));
+                if (1200.0..2990.0).contains(&ms) {
+                    off = off.max(strayed.abs());
+                    let steps = [1, 2].map(|i| turn(three[i].1 - three[i - 1].1));
+                    uneven = uneven.max((steps[1] - steps[0]).abs());
+                } else if ms > 3000.0 {
+                    past = past.max(strayed.abs());
+                }
+                if ms > 3300.0 || ms < 990.0 {
+                    assert!(strayed.abs() < 0.001, "{strayed} at {ms}");
+                }
+            }
+            eprintln!("turned by keys: {off} off, {uneven} uneven, {past} past its end");
+            // A frame turns it by 0.033, and it goes on for less than two of them.
+            assert!(off < 0.004 && uneven < 0.0005 && past < 0.064);
+        }
+    }
+
+    #[test]
+    fn limbs_swing_on() {
+        for (what, yaw) in [
+            ("straight", (|_| 0.3) as fn(f32) -> f32),
+            ("turning", |s| 0.8 * (s * 4.0).sin()),
+        ] {
+            let (before, now) = (swings(yaw, false), swings(yaw, true));
+            eprintln!("{what}: strayed and uneven {before:?} without, {now:?} with");
+            assert!(
+                now.0 < before.0 / 2.0 && now.1 < before.1 / 4.0,
+                "{what}: {before:?} {now:?}"
+            );
+        }
+    }
+
     #[test]
     fn who_stops_running_does_not_slide() {
         const A_FRAME: f32 = 30.0 * 0.016;
@@ -2114,7 +2819,8 @@ mod tests {
                 (looking(0.0, [0.0, 4.5, z + 12.0]), [0; 2]),
                 vec![placed(0.0, [0.0, 3.0, z])],
                 (at(ms), at(taken)),
-                (&mouse, Some([1e-5, -1e-5])),
+                (&mouse, Some(Some([1e-5, -1e-5]))),
+                &[],
             ));
         }
         eprintln!("stopping: {past} too far, for {settled} ms");
@@ -2206,7 +2912,8 @@ mod tests {
                 (camera, mouse(ms).reading),
                 places,
                 (at(ms), at(taken)),
-                (&mouse(taken), Some([GAIN, -GAIN])),
+                (&mouse(taken), Some(Some([GAIN, -GAIN]))),
+                &[],
             ));
             on = on.max(taken);
         }
@@ -2214,6 +2921,83 @@ mod tests {
         assert!(strayed < 0.02, "what is held shakes: {strayed}");
         assert!(turned_off < 0.01, "it looks elsewhere: {turned_off}");
         assert!(swung < 0.1, "it swings about who it aims at: {swung}");
+    }
+
+    /// A rifle brought up to the eye again and again while turning, as the view
+    /// magnifies by a tenth less of what is left in every frame.
+    #[test]
+    fn a_gun_comes_up_and_the_view_magnifies_evenly() {
+        const GAIN: f32 = 1e-5;
+        let start = Instant::now();
+        let at = |ms: f32| start + Duration::from_secs_f32(ms / 1000.0);
+        let yaw = |ms: f32| 0.25 * (ms * 0.006).sin();
+        let mouse = |ms: f32| Mouse {
+            reading: [(yaw(ms) / GAIN) as i32 as u32, 0],
+            behind: [0.0; 2],
+        };
+        let eye: Vector = [100.0, 4.5, 0.0];
+        // How far up it is, from when it began to.
+        let up = |ms: f32| 1.0 - (-(ms % 640.0) / 160.0).exp();
+        let raised = |ms: f32, at: Vector| [at[0] - 0.5 * up(ms), at[1] + up(ms), at[2]];
+        const PARTS: [Vector; 3] = [[0.8, -1.7, -1.1], [1.0, -1.5, -2.0], [1.2, -1.3, -2.9]];
+        let mut last: Option<Before> = None;
+        let mut on = 0.0f32;
+        let (mut strayed, mut magnified, mut step) = (Vec::new(), 0.0f32, 0.0f32);
+        let mut before = None;
+        for number in 0..240u64 {
+            let ms = 16.0 * number as f32;
+            let mut camera = looking(yaw(ms - 16.0), eye);
+            let zoom = 1.0 + 0.2 * up(ms);
+            (camera.fx, camera.fy) = (camera.fx * zoom, camera.fy * zoom);
+            let places = PARTS
+                .map(|part| {
+                    let v = about_up(raised(ms, part), yaw(ms - 16.0));
+                    placed(yaw(ms - 16.0), std::array::from_fn(|i| eye[i] + v[i]))
+                })
+                .to_vec();
+            let taken = ms + 4.0;
+            while let Some(frame) = last.as_ref().filter(|_| on < taken) {
+                let (camera, moment) = frame.view.at(at(on), &mouse(on));
+                // It is put down, and the view goes back, all at once.
+                let settled = (on - 4.0) % 640.0 > 60.0;
+                if number > 60 && settled {
+                    for (part, at) in PARTS.iter().enumerate() {
+                        let swung = frame.limbs[part].on.on(&frame.places[part], moment.ahead);
+                        let held = carried(&swung, &frame.motions[part], moment);
+                        let seen = seen_by(&camera, minus(super::position(&held), camera.position));
+                        strayed.push(length(minus(seen, raised(on - 4.0, *at))));
+                    }
+                    let zoom = camera.fy / looking(0.0, eye).fy;
+                    magnified = magnified.max((zoom - 1.0 - 0.2 * up(on - 4.0)).abs());
+                    if let Some(before) = before.replace(zoom) {
+                        step = step.max((zoom - before).abs());
+                    }
+                } else {
+                    before = None;
+                }
+                on += 2.0;
+            }
+            last = Some(follow(
+                last.as_ref(),
+                number,
+                (camera, mouse(ms).reading),
+                places,
+                (at(ms), at(taken)),
+                (&mouse(taken), Some(Some([GAIN, -GAIN]))),
+                &[],
+            ));
+            on = on.max(taken);
+        }
+        let most = strayed.iter().copied().fold(0.0, f32::max);
+        let strayed = strayed.iter().sum::<f32>() / strayed.len() as f32;
+        eprintln!(
+            "raised: strayed {strayed}, {most} at most; magnified {magnified} off, {step} a step"
+        );
+        assert!(strayed < 0.01 && most < 0.06, "{strayed}, {most} at most");
+        assert!(
+            magnified < 0.004 && step < 0.004,
+            "{magnified}, {step} a step"
+        );
     }
 
     /// Effects round the edges of the view, before a camera that orbits who
@@ -2279,7 +3063,8 @@ mod tests {
                 (camera, mouse(ms).reading),
                 places,
                 (at(ms), at(taken)),
-                (&mouse(taken), Some([GAIN, -GAIN])),
+                (&mouse(taken), Some(Some([GAIN, -GAIN]))),
+                &[],
             ));
             on = on.max(taken);
         }

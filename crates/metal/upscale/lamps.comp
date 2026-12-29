@@ -1,0 +1,282 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+// ROSEMARY_LAMP_SHADOWS, ROSEMARY_SUN_SHADOWS and ROSEMARY_LAMP_GLOW: what stands
+// between a scene's surfaces and its sun or those of its lamps that Roblox drew no
+// shadow for, looked for in the scene's depth; and the air about the lamps. For
+// ROSEMARY_SHINE, which lamp lights each part the most.
+
+#include "lamp.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// At half the size, as all that is written here.
+layout(binding = 0, r32f) uniform readonly image2D small;
+layout(binding = 1, rg16f) uniform image2D open;
+// Which lamps reach each part of what is seen: how many, and from where in the list.
+layout(binding = 2) uniform itexture3D parts;
+layout(binding = 3) uniform itexture2D list;
+// How much of the sky and of the sun reaches each four studs.
+layout(binding = 4) uniform texture3D light;
+// One more than the lamp, and over that how much of its light gets there.
+layout(binding = 6, r32ui) uniform writeonly uimage2D brightest;
+// The glow, and how much of the light there is that lamp's.
+layout(binding = 7, rgba16f) uniform writeonly image2D glow;
+// Which way surfaces face, as round as Roblox shades them.
+layout(binding = 10, rgba16f) uniform writeonly image2D facing;
+
+const int STEPS = 14;
+const int SUN_STEPS = 7;
+// Studs away the sun's fade from and are gone by: they are too small to see there.
+const float SUN_FADES = 80.0;
+const float SUN_GONE = 140.0;
+const int MOST_LAMPS = 24;
+// Studs towards a lamp or the sun that are looked through, and short of a lamp that are
+// not: it stands in something itself.
+const float LONGEST = 14.0;
+const float TO_SUN = 4.0;
+const float LAMP = 1.6;
+// How much of the sun goes: some of it comes round by what is lit about there.
+const float SOFT = 0.8;
+// Lamps that may glow, how much of its light a stud of air gives back, and how near a
+// ray comes to one at most.
+const int GLOWING = 32;
+const float AIR = 0.012;
+const float NEAREST = 0.35;
+
+ivec2 half_size() {
+    return ivec2((p.size + 1) / 2);
+}
+
+float distance_at(ivec2 at) {
+    return away_of(imageLoad(small, clamp(at, ivec2(0), half_size() - 1)).x);
+}
+
+vec3 place(ivec2 at) {
+    return eye() + ray(vec2(at * 2) + 0.5) * distance_at(at);
+}
+
+vec3 along(ivec2 at, vec3 here, ivec2 step) {
+    vec3 after = place(at + step) - here;
+    vec3 before = here - place(at - step);
+    return dot(after, after) < dot(before, before) ? after : before;
+}
+
+// Where `at`, from the camera, is in the picture; how far away, last.
+vec3 seen(vec3 at) {
+    float away = -dot(at, globals[10].xyz);
+    return vec3(vec2(dot(at, globals[8].xyz), dot(at, globals[9].xyz)) * lens() / max(away, 1e-3), away);
+}
+
+ivec2 pixel(vec2 ndc) {
+    return ivec2((ndc * vec2(0.5, -0.5) + 0.5) * vec2(half_size()));
+}
+
+// Whether something stands `way` from here, up to so many studs.
+float blocked(vec3 here, vec3 normal, vec3 way, float far, float longest, int steps, float turn) {
+    float looked = min(far, longest);
+    if (looked < 0.4) {
+        return 0.0;
+    }
+    vec3 start = here + normal * (0.06 + 0.002 * length(here - eye())) - eye();
+    for (int i = 0; i < steps; i++) {
+        float part = (float(i) + turn) / float(steps);
+        float gone = 0.12 + (looked - 0.12) * part * part;
+        vec3 at = seen(start + way * gone);
+        if (at.z <= globals[2].w || any(greaterThan(abs(at.xy), vec2(1.0)))) {
+            return 0.0;
+        }
+        float behind = at.z - distance_at(pixel(at.xy));
+        // Only as thick as a body: what is far before it is not in its way.
+        if (behind > 0.04 + 0.004 * at.z && behind < 1.2 + 0.01 * at.z) {
+            return 1.0 - smoothstep(0.7, 1.0, gone / longest);
+        }
+    }
+    return 0.0;
+}
+
+vec3 facing_at(ivec2 at, vec3 here) {
+    // Across the picture and up it, so that they turn towards who looks.
+    return normalize(cross(along(at, here, ivec2(1, 0)), along(at, here, ivec2(0, -1))));
+}
+
+// Which way what is within so many studs faces: flat faces are shaded as one round
+// thing, and edges are none too sharp.
+const float ROUND = 0.6;
+
+vec3 rounded(ivec2 at, vec3 here, vec3 normal, float away, float turn) {
+    float reach = min(ROUND / away * lens().y * 0.25 * float(p.size.y), 48.0);
+    vec3 sum = normal;
+    for (int i = 0; i < 8; i++) {
+        float angle = (float(i) + turn) * 2.3999632;
+        ivec2 beside = at + ivec2(vec2(cos(angle), sin(angle)) * sqrt((float(i) + 0.5) / 8.0) * reach);
+        if (any(lessThan(beside, ivec2(1))) || any(greaterThanEqual(beside, half_size() - 1))) {
+            continue;
+        }
+        vec3 there = place(beside);
+        // What is out in front, or behind, is another thing.
+        float off = abs(dot(there - here, normal)) / ROUND;
+        sum += facing_at(beside, there) * max(1.0 - off * 1.5, 0.0);
+    }
+    return normalize(sum);
+}
+
+// How much of a lamp is to be seen, from the camera: what glows behind a wall does not
+// before it. None is known of one that is out of the picture.
+float in_view(vec3 lamp) {
+    vec3 at = seen(lamp - eye());
+    float inside = 1.0 - smoothstep(0.9, 1.0, max(abs(at.x), abs(at.y)));
+    if (at.z <= globals[2].w || inside <= 0.0) {
+        return 0.0;
+    }
+    float clear = 0.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 beside = vec2(i == 1 ? 1 : i == 2 ? -1 : 0, i == 3 ? 1 : i == 4 ? -1 : 0) * 0.5 / at.z * lens();
+        clear += float(distance_at(pixel(at.xy + beside)) > at.z - LAMP);
+    }
+    return inside * clear / 5.0;
+}
+
+// The light the air between the camera and what is seen gives back.
+vec3 air(vec3 way, float far) {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < min(GLOWING, lamps.length()); i++) {
+        Lamp lamp = lamps[i];
+        float outer = floor(lamp.reach) * 0.001;
+        vec3 color = vec3(lamp.red, lamp.green, lamp.blue);
+        if (outer <= 0.0 || lamp.cone > 0.0 || dot(color, BRIGHT) <= 0.0) {
+            continue;
+        }
+        vec3 from = eye() - vec3(lamp.x, lamp.y, lamp.z);
+        float along = dot(way, from);
+        float beside = sqrt(max(dot(from, from) - along * along, 0.0));
+        float near = max(1.0 - beside / outer, 0.0);
+        if (near <= 0.0 || far < -along - outer) {
+            continue;
+        }
+        // Its light falls off by the square: that along the way, all of it.
+        float inverse = 1.0 / max(beside, NEAREST);
+        float all = inverse * (atan((far + along) * inverse) - atan(along * inverse));
+        sum += color * (all * near * near * in_view(vec3(lamp.x, lamp.y, lamp.z)));
+    }
+    return sum * AIR * p.strength.w;
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, half_size()))) {
+        return;
+    }
+    vec3 way = ray(vec2(at * 2) + 0.5);
+    float away = distance_at(at);
+    vec4 glows = vec4(0.0);
+    if (p.strength.w > 0.0) {
+        glows.rgb = air(normalize(way), min(away, 1000.0) * length(way));
+    }
+    bool draws = p.strength.z > 0.0 || p.strength.w > 0.0;
+    if (draws) {
+        imageStore(brightest, at, uvec4(0));
+    }
+    if (away > (draws || p.strength.x > 0.0 ? 1000.0 : SUN_GONE)) {
+        if (draws) {
+            imageStore(glow, at, glows);
+        }
+        return;
+    }
+    vec3 here = eye() + way * away;
+    vec4 whole = vec4(here, 1.0);
+    vec3 normal = facing_at(at, here);
+    ivec2 of_four = at & 3;
+    float turn = (float((of_four.x * 4 + of_four.y * 9 + (of_four.x ^ of_four.y) * 3) & 15) + 0.5) / 16.0;
+
+    float all_lamps = 0.0;
+    // The two brightest of those without a shadow, and the one of all.
+    vec2 most = vec2(0.0);
+    ivec2 which = ivec2(-1);
+    float first_of_all = 0.0;
+    float next_to_it = 0.0;
+    int the_first = -1;
+    float near_by = lit_by_lamps(here);
+    float before = dot(whole, globals[57]);
+    ivec3 parts_size = textureSize(parts, 0);
+    ivec3 part = ivec3(vec2(dot(whole, globals[54]), dot(whole, globals[55])) / before,
+        max(0.0, log2(before * 0.1) * 1.70951128 + 1.0));
+    if (near_by > 0.0 && before > 0.0 && all(greaterThanEqual(part, ivec3(0))) && all(lessThan(part, parts_size))) {
+        uint told = uint(texelFetch(parts, part, 0).x);
+        int count = min(int(told & 4095u), MOST_LAMPS);
+        int first = int(told >> 12);
+        int row = part.y * parts_size.x + part.x;
+        for (int i = 0; i < count; i++) {
+            int index = texelFetch(list, ivec2(first + i, row), 0).x;
+            if (index < 0 || index >= lamps.length()) {
+                continue;
+            }
+            Lamp lamp = lamps[index];
+            float bright = brightness(lamp, here, normal) * dot(vec3(lamp.red, lamp.green, lamp.blue), BRIGHT);
+            all_lamps += bright;
+            if (bright > first_of_all) {
+                next_to_it = first_of_all;
+                first_of_all = bright;
+                the_first = index;
+            } else {
+                next_to_it = max(next_to_it, bright);
+            }
+            if (lamp.shadow >= 0) {
+                continue;
+            }
+            if (bright > most.x) {
+                most = vec2(bright, most.x);
+                which = ivec2(index, which.x);
+            } else if (bright > most.y) {
+                most.y = bright;
+                which.y = index;
+            }
+        }
+    }
+    ivec3 studs = textureSize(light, 0);
+    vec3 cell = (globals[21].xyz * (normal * 6.0 + here).yxz + globals[22].xyz).yzx;
+    vec2 outside = texelFetch(light, ivec3(fract(cell) * vec3(studs)) % studs, 0).xy;
+    vec3 around = globals[32].xyz + globals[33].xyz * outside.x;
+    for (int i = 0; i < 6; i++) {
+        around += (globals[34 + i].xyz * outside.x + globals[40 + i].xyz) / 6.0;
+    }
+    vec3 to_sun = -globals[16].xyz;
+    float sun = dot(globals[15].xyz, BRIGHT) * clamp(dot(normal, to_sun), 0.0, 1.0) * outside.y;
+    float everything = max(dot(around, BRIGHT) + sun + all_lamps, 1e-6);
+
+    float lost = 0.0;
+    float reaches = 1.0;
+    for (int i = 0; i < 2; i++) {
+        if (which[i] >= 0 && most[i] > 0.03 * everything) {
+            vec3 to = vec3(lamps[which[i]].x, lamps[which[i]].y, lamps[which[i]].z) - here;
+            float far = length(to);
+            float gone = blocked(here, normal, to / far, far - LAMP, LONGEST, STEPS, turn);
+            lost += p.strength.x * near_by * most[i] * gone;
+            if (which[i] == the_first) {
+                reaches = 1.0 - gone;
+            }
+        }
+    }
+    float suns = p.strength.y * SOFT * (1.0 - smoothstep(SUN_FADES, SUN_GONE, away));
+    if (suns > 0.0 && sun > 0.03 * everything) {
+        lost += suns * sun * blocked(here, normal, to_sun, 1e4, TO_SUN, SUN_STEPS, turn);
+    }
+    if (lost > 0.0) {
+        vec2 found = imageLoad(open, at).xy;
+        imageStore(open, at, vec4(found.x * max(1.0 - lost / everything, 0.05), found.y, 0.0, 0.0));
+    }
+    if (!draws) {
+        return;
+    }
+    if (the_first >= 0) {
+        // None where another takes over from it, or that would show.
+        near_by *= smoothstep(0.0, 0.5, 1.0 - next_to_it / first_of_all);
+        uint through = uint(round(clamp(reaches * near_by, 0.0, 1.0) * 65535.0));
+        imageStore(brightest, at, uvec4(through << 16 | uint(the_first + 1)));
+        glows.a = first_of_all * near_by / everything;
+        if (p.strength.z > 0.0) {
+            imageStore(facing, at, vec4(rounded(at, here, normal, away, turn), 0.0));
+        }
+    }
+    imageStore(glow, at, glows);
+}

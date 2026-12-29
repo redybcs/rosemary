@@ -64,6 +64,11 @@ impl Shape {
         }
     }
 
+    /// Whether the pass leaves every pixel solid.
+    pub(super) fn is_solid(&self) -> bool {
+        self.top == 0 && self.radius == 0.0
+    }
+
     fn bytes(&self) -> [u8; 16] {
         let mut bytes = [0; 16];
         for (at, word) in [self.width, self.height, self.top, self.radius.to_bits()]

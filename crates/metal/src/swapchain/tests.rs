@@ -369,7 +369,7 @@ fn fifo_limits_wsi_images_without_changing_mailbox_capacity() {
     assert_eq!(desired_image_count(vk::PresentModeKHR::FIFO, 3, 8), 4);
     assert_eq!(desired_image_count(vk::PresentModeKHR::FIFO, 3, 0), 4);
     assert_eq!(desired_image_count(vk::PresentModeKHR::FIFO, 3, 3), 3);
-    assert_eq!(desired_image_count(vk::PresentModeKHR::MAILBOX, 3, 8), 4);
+    assert_eq!(desired_image_count(vk::PresentModeKHR::MAILBOX, 3, 8), 6);
     assert_eq!(desired_image_count(vk::PresentModeKHR::IMMEDIATE, 2, 0), 2);
     assert_eq!(desired_image_count(vk::PresentModeKHR::IMMEDIATE, 3, 3), 3);
     assert_eq!(desired_image_count(vk::PresentModeKHR::IMMEDIATE, 2, 2), 2);
@@ -14569,8 +14569,8 @@ fn draw_again(shape: Shape) {
          in {scene:.3} ms and {rest:.3} ms"
     );
     assert!(scene > 0.0 && scene + rest < 1000.0 / 60.0, "{scene} {rest}");
-    // Half an interval is saved for each on average.
-    let own_expected = if shape == Shape::Clicked { 64.0..=70.0 } else { 55.0..=61.0 };
+    // Several begin early for each, but no more than twenty a second.
+    let own_expected = if shape == Shape::Clicked { 64.0..=81.0 } else { 55.0..=61.0 };
     assert!(own_expected.contains(&own), "{own}");
     if display > 100.0 {
         assert!(own + more > display * 0.6, "{more}");
