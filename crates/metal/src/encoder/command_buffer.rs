@@ -72,6 +72,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             hazards: Hazards::default(),
             retained: Vec::new(),
             retained_set: AddressSet::default(),
+            pipelines: Vec::new(),
             arena: UploadArena::default(),
             snapshots: Vec::new(),
             own_copies: Vec::new(),
@@ -644,6 +645,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
             command.retained_set.clear();
             std::mem::take(&mut command.retained)
         },
+        pipelines: std::mem::take(&mut command.pipelines),
         epoch,
         uploads: arena.chunks,
         staging: arena.staging,
@@ -753,6 +755,10 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
             }
             if submission.failure.is_none() {
                 submission.schedule_presents();
+            }
+            if submission.failure.is_none() {
+                gpu.shaders
+                    .submitted(serial, std::mem::take(&mut submission.pipelines));
             }
             gpu.submissions.push(submission);
         }),

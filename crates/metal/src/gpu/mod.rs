@@ -1,5 +1,6 @@
 mod clock;
 mod deferred;
+mod fault;
 mod format;
 mod guard;
 mod host;
@@ -98,6 +99,7 @@ struct DeviceCapabilities {
     present_id: bool,
     /// Vulkan 1.2's `bufferDeviceAddress`, which DLSS needs.
     buffer_device_address: bool,
+    device_fault: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -156,6 +158,8 @@ pub struct Gpu {
     pub(crate) recorder: crate::encoder::Recorder,
     /// VK_ERROR_DEVICE_LOST invalidates the logical device, not one window.
     pub(crate) lost: AtomicBool,
+    pub(crate) shaders: fault::Shaders,
+    device_fault: Option<ash::ext::device_fault::Device>,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
     /// Whether the device works in the CPU's memory, as an integrated GPU
@@ -462,6 +466,7 @@ fn create_device(
         storage_push_constant8: target.storage_push_constant8.into(),
         shader_float16: target.shader_float16.into(),
         shader_int8: target.shader_int8.into(),
+        uniform_buffer_standard_layout: (target.max_uniform_buffer_range != 0).into(),
         shader_output_viewport_index: target.shader_output_viewport_index.into(),
         sampler_mirror_clamp_to_edge: capabilities.sampler_mirror_clamp_to_edge.into(),
         host_query_reset: capabilities.host_query_reset.into(),
@@ -535,6 +540,11 @@ fn create_device(
         ..Default::default()
     };
 
+    let mut device_fault = vk::PhysicalDeviceFaultFeaturesEXT {
+        device_fault: vk::TRUE,
+        ..Default::default()
+    };
+
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(queues)
         .enabled_features(features)
@@ -588,6 +598,9 @@ fn create_device(
     }
     if capabilities.present_id {
         create_info = create_info.push_next(&mut present_id);
+    }
+    if capabilities.device_fault {
+        create_info = create_info.push_next(&mut device_fault);
     }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
@@ -989,6 +1002,17 @@ impl Gpu {
         if dynamic_raster {
             enabled.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
         }
+        let device_fault = has(ash::ext::device_fault::NAME) && {
+            let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut fault);
+            // SAFETY: the extension is advertised and both structures live
+            // across the query.
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+            fault.device_fault == vk::TRUE
+        };
+        if device_fault {
+            enabled.push(ash::ext::device_fault::NAME.as_ptr());
+        }
         let calibration = clock::Calibration::extension(entry, instance, physical, has);
         if let Some(name) = calibration {
             enabled.push(name.as_ptr());
@@ -1030,6 +1054,7 @@ impl Gpu {
                 dynamic_raster,
                 present_id: reflex.is_some(),
                 buffer_device_address: dlss,
+                device_fault,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -1083,6 +1108,8 @@ impl Gpu {
         let calibration = calibration.map(|name| clock::Calibration::new(instance, &device, name));
         let dynamic_raster = dynamic_raster
             .then(|| ash::ext::extended_dynamic_state3::Device::new(instance, &device));
+        let device_fault =
+            device_fault.then(|| ash::ext::device_fault::Device::new(instance, &device));
         let host_import = host_import
             .then(|| host::HostImport::new(instance, physical, &device))
             .flatten();
@@ -1124,6 +1151,8 @@ impl Gpu {
             presenter: crate::present::Presenter::new(),
             recorder: crate::encoder::Recorder::default(),
             lost: AtomicBool::new(false),
+            shaders: fault::Shaders::default(),
+            device_fault,
             memory,
             limits: properties.limits,
             unified_memory,

@@ -11,6 +11,7 @@ pub(crate) struct ComputePipeline {
     pub inline_samplers: Vec<vk::Sampler>,
     /// The most threads one of its threadgroups may have.
     max_total_threads: u32,
+    pub plain: Plain,
     /// One Vulkan pipeline per threadgroup size the guest has dispatched.
     variants: Mutex<crate::hash::FastMap<[u32; 3], vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
@@ -43,9 +44,36 @@ impl ComputePipeline {
             resources: entry.resources.clone(),
             inline_samplers: inline_samplers(gpu, &entry.resources),
             max_total_threads,
+            plain: Plain::new(&entry.resources, &[&entry.words]),
             variants: Mutex::new(Default::default()),
             profile_label: crate::profile::pipeline_label(&[entry]),
         })
+    }
+
+    /// See [`Plain`].
+    pub fn plain(&self) -> Id {
+        self.plain.get(
+            c"RosemaryMTLComputePipelineState",
+            &self.resources,
+            |words, resources| {
+                let layouts = layouts_for(self.gpu, &[&resources])?;
+                Ok(Self {
+                    gpu: self.gpu,
+                    device: objc::arc::retain(self.device),
+                    module: self
+                        .gpu
+                        .create_shader_module(&words[0], &self.name.to_string_lossy())?,
+                    name: self.name.clone(),
+                    layouts,
+                    resources,
+                    inline_samplers: self.inline_samplers.clone(),
+                    max_total_threads: self.max_total_threads,
+                    plain: Plain::default(),
+                    variants: Mutex::new(Default::default()),
+                    profile_label: self.profile_label.clone(),
+                })
+            },
+        )
     }
 
     /// The Vulkan pipeline for one Metal threadgroup size.
@@ -97,12 +125,12 @@ impl ComputePipeline {
         })
         .map_err(|(_, error)| format!("vkCreateComputePipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
+        self.gpu.shaders.pipeline(pipeline, &[self.module]);
         let mut cache = self.variants.lock().expect("compute pipeline cache");
         match cache.entry(size) {
             std::collections::hash_map::Entry::Occupied(made) => {
                 // Another thread compiled it first; this one was never recorded.
-                // SAFETY: a pipeline of this device's which nothing refers to.
-                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                self.gpu.destroy_pipeline(pipeline);
                 Ok(*made.get())
             }
             std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
@@ -144,6 +172,7 @@ pub(super) unsafe extern "C" fn compute_pipeline_dealloc(receiver: Id, _sel: Sel
             )
         };
     }
+    state.plain.release();
     objc::arc::release(std::mem::replace(&mut state.device, std::ptr::null_mut()));
     // SAFETY: the body was established by `object::make` and is not read again.
     unsafe { std::ptr::drop_in_place(state as *mut ComputePipeline) };

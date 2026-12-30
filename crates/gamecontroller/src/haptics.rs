@@ -33,7 +33,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         INTENSITY_CONTROL,
     ),
     ("_CHHapticEventTypeHapticContinuous", CONTINUOUS),
-    // Named for programs that set them; the rumble has no sharpness to give.
+    // A motor has no sharpness, so these two change nothing.
     (
         "_CHHapticEventParameterIDHapticSharpness",
         "HapticSharpness",
