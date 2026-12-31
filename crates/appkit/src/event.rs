@@ -590,6 +590,9 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
                 // SAFETY: object resolves this SDL window's live NSWindow.
                 window::refresh_idle_opengl_clip(unsafe { window::sdl_window(object) });
                 window::fit_content_view(object);
+                // A resized store shows the old frame at the new size until
+                // its views draw again.
+                crate::backing::needs_display_in_tree(content, 0);
                 crate::screen::confine_pointer(object);
                 crate::screen::refresh_relative_pointer(window);
             }
@@ -784,7 +787,7 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
                         Typed::AsAnother => sdl3::video::take_next_text().and(None),
                         Typed::Nowhere => None,
                     }
-                    .or_else(|| layout_text(window, &text)),
+                    .or_else(|| layout_text(window, scancode, key, modifiers)),
                 };
                 if let Some(typed) = typed {
                     nsevent::attach_text(event, &typed);
@@ -1974,10 +1977,13 @@ fn focus_clicked(window: Id, view: Id) {
 /// FIXME (ACCURACY): the key that turns the input method back on is not
 /// composed by it, so a dead key or an IME's first keystroke types its plain
 /// character instead.
-fn layout_text(window: Id, characters: &str) -> Option<String> {
+fn layout_text(window: Id, scancode: u32, key: u32, modifiers: u16) -> Option<String> {
     match window::host_text_input_active(window) {
         true => None,
-        false => typed_characters(characters),
+        false => typed_characters(&crate::keymap::characters(
+            scancode,
+            crate::keymap::layout_key(scancode, key, modifiers),
+        )),
     }
 }
 

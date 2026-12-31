@@ -307,6 +307,7 @@ pub(crate) struct RenderPipeline {
     variants: Mutex<crate::hash::FastMap<RenderVariantKey, vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
+    pub plain: Plain,
 }
 
 impl RenderPipeline {
@@ -552,6 +553,7 @@ impl RenderPipeline {
                     metal_translate::ir::Access::Write | metal_translate::ir::Access::ReadWrite
                 )
             }),
+            plain: Plain::new(&resources, &[vertex_words, fragment_words]),
             resources,
             inline_samplers,
             vertex_streams,
@@ -603,6 +605,50 @@ impl RenderPipeline {
         Ok(pipeline)
     }
 
+    /// See [`Plain`].
+    pub fn plain(&self) -> Id {
+        self.plain.get(
+            c"RosemaryMTLRenderPipelineState",
+            &self.resources,
+            |words, resources| {
+                let module = |words, name: &std::ffi::CStr| {
+                    self.gpu
+                        .create_shader_module(words, &name.to_string_lossy())
+                };
+                Ok(Self {
+                    gpu: self.gpu,
+                    vertex_module: module(&words[0], &self.vertex_name)?,
+                    fragment_module: module(&words[1], &self.fragment_name)?,
+                    vertex_name: self.vertex_name.clone(),
+                    fragment_name: self.fragment_name.clone(),
+                    layouts: layouts_for(self.gpu, &[&resources])?,
+                    resources,
+                    writes_resources: self.writes_resources,
+                    inline_samplers: self.inline_samplers.clone(),
+                    vertex_streams: self.vertex_streams.clone(),
+                    bindings: self.bindings.clone(),
+                    attributes: self.attributes.clone(),
+                    divisors: self.divisors.clone(),
+                    colors: self.colors.clone(),
+                    depth_format: self.depth_format,
+                    stencil_format: self.stencil_format,
+                    samples: self.samples,
+                    alpha_to_coverage: self.alpha_to_coverage,
+                    alpha_to_one: self.alpha_to_one,
+                    rasterization: self.rasterization,
+                    pass: self.pass.clone(),
+                    precompiled: None,
+                    variants: Mutex::new(Default::default()),
+                    traced: self.traced,
+                    water: self.water,
+                    left_out: self.left_out,
+                    profile_label: self.profile_label.clone(),
+                    plain: Plain::default(),
+                })
+            },
+        )
+    }
+
     pub fn variant(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
         if let Some((expected, pipeline)) = &self.precompiled
             && key == expected
@@ -625,8 +671,7 @@ impl RenderPipeline {
         match cache.entry(*key) {
             std::collections::hash_map::Entry::Occupied(made) => {
                 // Another thread compiled it first; this one was never recorded.
-                // SAFETY: a pipeline of this device's which nothing refers to.
-                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                self.gpu.destroy_pipeline(pipeline);
                 Ok(*made.get())
             }
             std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
@@ -683,9 +728,16 @@ impl RenderPipeline {
         }
         let assembly =
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(key.topology));
+        // Where the count is dynamic the pipeline states none, so one pipeline
+        // serves every number of viewports a draw sets.
+        let count = if self.gpu.dynamic_render_state {
+            0
+        } else {
+            key.viewport_count
+        };
         let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(key.viewport_count)
-            .scissor_count(key.viewport_count);
+            .viewport_count(count)
+            .scissor_count(count);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(key.depth_clip == MTL_DEPTH_CLIP_MODE_CLAMP)
             .polygon_mode(polygon_mode(key.fill_mode))
@@ -722,9 +774,17 @@ impl RenderPipeline {
             })
             .collect::<Vec<_>>();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
+        let (viewport_state, scissor_state) = if self.gpu.dynamic_render_state {
+            (
+                vk::DynamicState::VIEWPORT_WITH_COUNT,
+                vk::DynamicState::SCISSOR_WITH_COUNT,
+            )
+        } else {
+            (vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR)
+        };
         let mut dynamic_states = vec![
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
+            viewport_state,
+            scissor_state,
             vk::DynamicState::STENCIL_REFERENCE,
             vk::DynamicState::DEPTH_BIAS,
             vk::DynamicState::BLEND_CONSTANTS,
@@ -774,6 +834,9 @@ impl RenderPipeline {
         })
         .map_err(|(_, error)| format!("vkCreateGraphicsPipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
+        self.gpu
+            .shaders
+            .pipeline(pipeline, &[self.vertex_module, self.fragment_module]);
         Ok(pipeline)
     }
 
@@ -813,6 +876,8 @@ impl RenderPipeline {
             shared.cull_mode = 0;
             shared.winding = 0;
             shared.depth = DepthStencilKey::default();
+            // The count is set with the viewports, see `compile`.
+            shared.viewport_count = 1;
         }
         if self.gpu.dynamic_raster.is_some() {
             shared.fill_mode = 0;
@@ -930,6 +995,7 @@ fn vertex_input_rate(
 pub(super) unsafe extern "C" fn render_pipeline_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a render pipeline state of this crate's.
     let state = unsafe { object::body::<RenderPipeline>(receiver) };
+    state.plain.release();
     if !crate::resource::leaking() {
         let variants = std::mem::take(&mut *state.variants.lock().expect("render pipeline cache"));
         let precompiled = state.precompiled.take().map(|(_, pipeline)| pipeline);
