@@ -475,7 +475,9 @@ impl Camera {
             && [f[35], f[39], f[43]].iter().all(|w| w.abs() < 1e-4)
             && near(f[47], 1.0, 1e-4);
         // Reversed infinite Z: clip z is the near plane, clip w the distance.
-        let near_plane = f[11];
+        // It does end somewhere, by a little for each unit from the middle of the world.
+        let ends = dot(v3(8), v3(12));
+        let near_plane = f[11] - ends * f[15];
         let depth_row = f[8..11].iter().all(|z| z.abs() < 1e-4) && near_plane > 1e-4;
         let w_row = near3(v3(12), back.map(|b| -b), 2e-3)
             && near(
@@ -1436,6 +1438,24 @@ mod tests {
             -36.5682, 23.6614, -376.9019, 1.0,
         ]);
         floats.iter().flat_map(|f| f.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn the_near_plane_is_the_same_far_from_the_middle_of_the_world() {
+        // As one looks at MAFIA, and much farther out: its depth ends at 100000.
+        for z in [429.65f32, 50_000.0] {
+            let mut floats = [0f32; 48];
+            floats[..16].copy_from_slice(&[
+                0.8, 0.0, 0.0, 0.0, 0.0, 1.4, 0.0, 0.0, 0.0, 0.0, 1e-6, 0.1, 0.0, 0.0, -1.0, z,
+            ]);
+            floats[11] = 0.1 - 1e-6 * z;
+            floats[32..48].copy_from_slice(&[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, z, 1.0,
+            ]);
+            let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+            let camera = Camera::recognize(&bytes).expect("a camera");
+            assert!((camera.near - 0.1).abs() < 1e-5, "{z}: {}", camera.near);
+        }
     }
 
     #[test]

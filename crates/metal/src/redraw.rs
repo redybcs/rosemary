@@ -613,6 +613,31 @@ fn places(floats: &[f32]) -> impl Iterator<Item = (usize, &Place)> {
         .map_while(move |at| Some((at, place(at).filter(placed)?)))
 }
 
+/// Each place in those of `blocks` that lie in `buffers`, once. A program that fills
+/// one buffer in the middle of a frame goes on in another.
+fn placed_in<'a>(
+    buffers: &[vk::Buffer],
+    blocks: impl Iterator<Item = &'a Block>,
+) -> Vec<(Block, Place)> {
+    // Runs may go on into one another.
+    let mut found = BTreeMap::new();
+    for block in blocks.filter(|block| buffers.contains(&block.buffer)) {
+        for (at, place) in places(block.floats()) {
+            let bytes = at * 4;
+            let block = Block {
+                at: block.at + bytes,
+                length: PLACE_FLOATS * 4,
+                offset: block.offset + bytes as u64,
+                ..*block
+            };
+            found
+                .entry((block.buffer, block.offset))
+                .or_insert((block, *place));
+        }
+    }
+    found.into_values().collect()
+}
+
 /// Whether its axes are as long as one and square to each other.
 fn rigid(place: &Place) -> bool {
     let rows = place.as_chunks::<4>().0;
@@ -2579,26 +2604,14 @@ impl Drawing {
         let number = FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
         // Only where the program writes anew for every frame, as it does the
         // camera: its next frame may already read anything else.
-        let written = cameras[0].0.buffer;
-        // Runs may go on into one another, so each place once.
-        let mut found = BTreeMap::new();
-        for block in self.bodies.values().filter(|block| block.buffer == written) {
-            for (at, place) in places(block.floats()) {
-                let bytes = at * 4;
-                let block = Block {
-                    at: block.at + bytes,
-                    length: PLACE_FLOATS * 4,
-                    offset: block.offset + bytes as u64,
-                    ..*block
-                };
-                found.entry(block.offset).or_insert((block, *place));
-            }
-        }
+        let mut written: Vec<_> = cameras.iter().map(|(block, _)| block.buffer).collect();
+        written.dedup();
+        let found = placed_in(&written, self.bodies.values());
         // The same body is drawn over and over, into shadows and so on.
         let mut places = Vec::new();
         let mut known = crate::hash::FastMap::default();
         let blocks: Vec<(Block, usize)> = found
-            .into_values()
+            .into_iter()
             .map(|(block, place)| {
                 let at = *known.entry(place.map(f32::to_bits)).or_insert_with(|| {
                     places.push(place);
@@ -2636,7 +2649,7 @@ impl Drawing {
         let bones: Vec<Block> = self
             .bones
             .into_iter()
-            .filter(|block| block.buffer == written)
+            .filter(|block| written.contains(&block.buffer))
             .collect();
         let taken = before
             .as_ref()
@@ -4183,6 +4196,28 @@ mod tests {
         assert_eq!(instances.len() * 4, PLACES_BYTES);
         let all: Vec<_> = (0..73).map(|i| i * INSTANCE_FLOATS).collect();
         assert_eq!(at(&instances), all);
+    }
+
+    #[test]
+    fn bodies_are_found_in_every_buffer_the_frame_goes_on_in() {
+        use ash::vk::Handle;
+        let floats = [1.0, 2.0].map(|x| placed(0.3, [x + 10.0, 3.0, 0.0]));
+        let [first, second, other] = [1, 2, 3].map(super::vk::Buffer::from_raw);
+        let block = |buffer, at: usize| Block {
+            at: floats[at].as_ptr() as usize,
+            length: size_of_val(&floats[at]),
+            buffer,
+            offset: 256,
+            copied: false,
+        };
+        // At the same offset, and one where nothing says it is written anew.
+        let blocks = [block(first, 0), block(second, 1), block(other, 0)];
+        let found = super::placed_in(&[first, second], blocks.iter());
+        let found: Vec<_> = found
+            .iter()
+            .map(|(at, place)| (at.buffer, place[3]))
+            .collect();
+        assert_eq!(found, [(first, 11.0), (second, 12.0)]);
     }
 
     #[test]

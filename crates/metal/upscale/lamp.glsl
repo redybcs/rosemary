@@ -39,8 +39,18 @@ vec2 lens() {
     return vec2(length(globals[0].xyz), length(globals[1].xyz));
 }
 
+// Its depth ends somewhere, by a little for each stud: far from the middle of the world
+// that is much of what is in the last of that row.
+float ends() {
+    return dot(globals[2].xyz, globals[3].xyz);
+}
+
+float near_plane() {
+    return dot(globals[2], vec4(eye(), 1.0));
+}
+
 float away_of(float stored) {
-    return stored > 0.0 ? globals[2].w / stored : 6e4;
+    return stored > 0.0 ? near_plane() / max(stored - ends(), 1e-7) : 6e4;
 }
 
 // The way seen at `pixel`, one away along the view.

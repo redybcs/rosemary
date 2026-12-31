@@ -5,16 +5,31 @@
 // Micro Devices, Inc., MIT licence), but for how it reads its source.
 
 layout(binding = 0) uniform texture2D scene;
+#ifdef METALFX
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 1, rgba16f) uniform writeonly image2D result;
+#else
 layout(binding = 1) uniform texture2D depth;
 layout(location = 0) out vec4 color;
+#endif
 
 layout(push_constant) uniform Params {
     uvec2 from;
     uvec2 to;
+#ifdef METALFX
+    vec2 jitter;
+    uint mode;
+#endif
 } p;
 
 vec3 at(ivec2 texel) {
-    return texelFetch(scene, clamp(texel, ivec2(0), ivec2(p.from) - 1), 0).rgb;
+    vec3 rgb = texelFetch(scene, clamp(texel, ivec2(0), ivec2(p.from) - 1), 0).rgb;
+#ifdef METALFX
+    // EASU works in perceptual space. Undo both conversions on the way out.
+    if (p.mode == 2) rgb /= 1.0 + max(rgb, vec3(0));
+    if (p.mode != 0) rgb = sqrt(max(rgb, vec3(0)));
+#endif
+    return rgb;
 }
 
 float bright(vec3 of) {
@@ -40,11 +55,18 @@ void tap(inout vec4 sum, vec2 off, vec2 way, vec2 stretch, float lobe, float cli
 }
 
 void main() {
+#ifdef METALFX
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy, p.to))) return;
+    vec2 from = (vec2(gl_GlobalInvocationID.xy) + 0.5) * vec2(p.from) / vec2(p.to) - 0.5 + p.jitter;
+#else
     vec2 from = gl_FragCoord.xy * vec2(p.from) / vec2(p.to) - 0.5;
+#endif
     ivec2 o = ivec2(floor(from));
     vec2 q = from - vec2(o);
     ivec2 nearest = clamp(ivec2(floor(from + 0.5)), ivec2(0), ivec2(p.from) - 1);
+#ifndef METALFX
     gl_FragDepth = texelFetch(depth, nearest, 0).x;
+#endif
     vec3 b = at(o + ivec2(0, -1)), c = at(o + ivec2(1, -1));
     vec3 e = at(o + ivec2(-1, 0)), f = at(o), g = at(o + ivec2(1, 0)), h = at(o + ivec2(2, 0));
     vec3 i = at(o + ivec2(-1, 1)), j = at(o + ivec2(0, 1)), k = at(o + ivec2(1, 1)), l = at(o + ivec2(2, 1));
@@ -80,5 +102,12 @@ void main() {
     // No brighter or darker than the nearest four.
     vec3 least = min(min(f, g), min(j, k));
     vec3 most = max(max(f, g), max(j, k));
-    color = vec4(clamp(sum.rgb / sum.a, least, most), texelFetch(scene, nearest, 0).a);
+    vec3 rgb = clamp(sum.rgb / sum.a, least, most);
+#ifdef METALFX
+    if (p.mode != 0) rgb *= rgb;
+    if (p.mode == 2) rgb /= max(1.0 - rgb, vec3(1e-6));
+    imageStore(result, ivec2(gl_GlobalInvocationID.xy), vec4(rgb, texelFetch(scene, nearest, 0).a));
+#else
+    color = vec4(rgb, texelFetch(scene, nearest, 0).a);
+#endif
 }

@@ -308,7 +308,8 @@ impl Encoder {
     }
 
     /// Record a draw of so many corners in all, and keep them if rays are to meet it.
-    pub(super) fn record_draw(&mut self, corners: u64, draw: impl FnOnce()) {
+    /// `of` says which corners those are of its buffers.
+    pub(super) fn record_draw(&mut self, corners: u64, of: [u64; 3], draw: impl FnOnce()) {
         if self.caught.is_none() {
             return self.record(draw);
         }
@@ -318,11 +319,29 @@ impl Encoder {
         match &mut caught {
             Some(caught) if self.render_dynamic.is_some_and(|d| d.is_solid()) && traced() => {
                 let cb = self.command().command_buffer;
-                self.record(|| caught.during(cb, corners, draw));
+                let kind = self.drawn_from(of, corners);
+                self.record(|| caught.during(cb, (kind, corners), draw));
             }
             _ => self.record(draw),
         }
         self.caught = caught;
+    }
+
+    /// The same for draws of the same corners of the same buffers.
+    fn drawn_from(&self, of: [u64; 3], corners: u64) -> u64 {
+        use std::hash::Hasher;
+        let mut kind = crate::hash::FastHasher::default();
+        // SAFETY: only pipeline states of this crate's are ever bound.
+        let state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        let streams = state.vertex_streams.iter();
+        for (buffer, offset) in streams.filter_map(|at| self.vertex_buffers.get(*at as usize)) {
+            kind.write_u64(ash::vk::Handle::as_raw(*buffer));
+            kind.write_u64(*offset);
+        }
+        of.into_iter()
+            .chain([corners])
+            .for_each(|part| kind.write_u64(part));
+        kind.finish()
     }
 
     /// Record work timed under a fixed name rather than the bound pipeline's.

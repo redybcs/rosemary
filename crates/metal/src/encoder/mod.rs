@@ -38,6 +38,7 @@ use crate::resource::surface::{self, SurfaceImage};
 #[cfg(test)]
 pub(crate) use command_buffer::{CAMERA_SHOWN, runs_and_copies_for_test};
 
+pub(crate) use command_buffer::here;
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;

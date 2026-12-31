@@ -22,6 +22,9 @@ layout(binding = 6, std430) buffer Past {
     uint frame;
 };
 
+// Where each part was a frame ago, if lamps.comp could tell.
+layout(binding = 12) uniform texture2D went;
+
 #ifdef MIRRORED
 // Instead, what is seen in surfaces: that is evened out only as far as they are rough.
 #define GLOSS 11
@@ -60,11 +63,17 @@ void over_time(ivec2 at) {
     vec4 now = texelFetch(bounced, at, 0);
     vec4 here = vec4(eye() + ray(vec2(at * 2) + 0.5) * now.a, 1.0);
     float away = dot(here, past[3]);
+    vec2 ndc = vec2(dot(here, past[0]), dot(here, past[1])) / away;
+    // What moves by itself does not stay where the camera would have it.
+    vec4 moved = texelFetch(went, at, 0);
+    if (moved.w > 0.0) {
+        ndc = moved.xy;
+        away = moved.z;
+    }
     vec3 sum = vec3(0.0);
     float frames = 0.0;
     float weights = 0.0;
     if (frame > 0u && away > past[2].w) {
-        vec2 ndc = vec2(dot(here, past[0]), dot(here, past[1])) / away;
         vec2 from = ((ndc * vec2(0.5, -0.5) + 0.5) * vec2(p.size) - 0.5) / 2.0;
         ivec2 first = ivec2(floor(from));
         vec2 part = from - vec2(first);

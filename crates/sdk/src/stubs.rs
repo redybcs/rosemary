@@ -268,6 +268,23 @@ const METAL: StubOnly = StubOnly {
     symbols: &["_MTLCopyAllDevices", "_MTLCreateSystemDefaultDevice"],
 };
 
+const METAL_FX: StubOnly = StubOnly {
+    install_name: "/System/Library/Frameworks/MetalFX.framework/Versions/A/MetalFX",
+    path: "System/Library/Frameworks/MetalFX.framework/MetalFX.tbd",
+    version: None,
+    targets: BOTH,
+    symbols: &[
+        "_OBJC_CLASS_$_MTLFXSpatialScalerDescriptor",
+        "_OBJC_METACLASS_$_MTLFXSpatialScalerDescriptor",
+        "_OBJC_CLASS_$_MTLFXTemporalScalerDescriptor",
+        "_OBJC_METACLASS_$_MTLFXTemporalScalerDescriptor",
+        "_OBJC_CLASS_$_MTLFXFrameInterpolatorDescriptor",
+        "_OBJC_METACLASS_$_MTLFXFrameInterpolatorDescriptor",
+        "_OBJC_CLASS_$_MTLFXTemporalDenoisedScalerDescriptor",
+        "_OBJC_METACLASS_$_MTLFXTemporalDenoisedScalerDescriptor",
+    ],
+};
+
 pub const STUBS: &[StubOnly] = &[
     LIBSYSTEM_M,
     LIBDYLD,
@@ -280,4 +297,5 @@ pub const STUBS: &[StubOnly] = &[
     HYPERVISOR,
     IOKIT,
     METAL,
+    METAL_FX,
 ];

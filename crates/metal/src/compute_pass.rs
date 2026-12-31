@@ -54,6 +54,20 @@ pub(crate) struct ComputePass<P> {
 
 impl<P: Copy> ComputePass<P> {
     pub(crate) fn new(gpu: &Gpu, spirv: &[u8], bindings: &[Binding]) -> Result<Self, String> {
+        Self::make(
+            gpu,
+            spirv,
+            bindings.iter().map(Binding::kind),
+            Some(bindings),
+        )
+    }
+
+    fn make(
+        gpu: &Gpu,
+        spirv: &[u8],
+        kinds: impl Iterator<Item = vk::DescriptorType>,
+        fixed: Option<&[Binding]>,
+    ) -> Result<Self, String> {
         let device = &gpu.device;
         let fail = |what: &str, error: vk::Result| format!("{what}: {error:?}");
         let pushed = std::mem::size_of::<P>() as u32;
@@ -63,13 +77,12 @@ impl<P: Copy> ComputePass<P> {
                 gpu.limits.max_push_constants_size
             ));
         }
-        let slots: Vec<_> = bindings
-            .iter()
+        let slots: Vec<_> = kinds
             .enumerate()
-            .map(|(index, binding)| {
+            .map(|(index, kind)| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(index as u32)
-                    .descriptor_type(binding.kind())
+                    .descriptor_type(kind)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::FRAGMENT)
             })
@@ -120,6 +133,18 @@ impl<P: Copy> ComputePass<P> {
             true => vk::Pipeline::null(),
             false => pipeline(spirv)?,
         };
+        let mut pass = Self {
+            device: device.clone(),
+            pipeline,
+            layout,
+            set_layout,
+            pool: vk::DescriptorPool::null(),
+            set: vk::DescriptorSet::null(),
+            params: std::marker::PhantomData,
+        };
+        let Some(bindings) = fixed else {
+            return Ok(pass);
+        };
         let sizes: Vec<_> = slots
             .iter()
             .map(|slot| vk::DescriptorPoolSize {
@@ -127,7 +152,7 @@ impl<P: Copy> ComputePass<P> {
                 descriptor_count: 1,
             })
             .collect();
-        let pool = unsafe {
+        pass.pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(1)
@@ -137,14 +162,19 @@ impl<P: Copy> ComputePass<P> {
         }
         .map_err(|e| fail("descriptor pool", e))?;
         // SAFETY: a pool with room for exactly this set.
-        let set = unsafe {
+        pass.set = unsafe {
             device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(pool)
+                    .descriptor_pool(pass.pool)
                     .set_layouts(&set_layouts),
             )
         }
         .map_err(|e| fail("descriptor set", e))?[0];
+        pass.bind(pass.set, bindings);
+        Ok(pass)
+    }
+
+    fn bind(&self, set: vk::DescriptorSet, bindings: &[Binding]) {
         for (index, binding) in bindings.iter().enumerate() {
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -179,17 +209,40 @@ impl<P: Copy> ComputePass<P> {
                 }
             };
             // SAFETY: the set and the view or buffer named are live.
-            unsafe { device.update_descriptor_sets(&[write], &[]) };
+            unsafe { self.device.update_descriptor_sets(&[write], &[]) };
         }
-        Ok(Self {
-            device: device.clone(),
-            pipeline,
-            layout,
-            set_layout,
-            pool,
+    }
+
+    /// MetalFX gets different textures each frame. Never overwrite a set in flight.
+    pub(crate) fn for_textures(gpu: &Gpu, spirv: &[u8]) -> Result<Self, String> {
+        use vk::DescriptorType as D;
+        Self::make(
+            gpu,
+            spirv,
+            [D::SAMPLED_IMAGE, D::STORAGE_IMAGE].into_iter(),
+            None,
+        )
+    }
+
+    pub(crate) fn scale(
+        &self,
+        command: &mut crate::encoder::CommandBuffer,
+        params: P,
+        color: &GpuImage,
+        output: &GpuImage,
+    ) -> Result<(), String> {
+        let set = command
+            .allocate_set(self.set_layout)
+            .ok_or("no MetalFX descriptor set")?;
+        self.bind(set, &[Binding::Texture(color.view), Binding::Image(output)]);
+        self.run(
+            command.command_buffer,
             set,
-            params: std::marker::PhantomData,
-        })
+            params,
+            output.width,
+            output.height,
+        );
+        Ok(())
     }
 
     /// Its layout and set, for another pipeline over the same bindings.
@@ -212,12 +265,23 @@ impl<P: Copy> ComputePass<P> {
 
     /// Run the shader over a `width` by `height` image in groups of 8 by 8.
     pub(crate) fn dispatch(&self, cb: vk::CommandBuffer, params: P, width: u32, height: u32) {
+        self.run(cb, self.set, params, width, height);
+    }
+
+    fn run(
+        &self,
+        cb: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        params: P,
+        width: u32,
+        height: u32,
+    ) {
         let (device, stage) = (&self.device, vk::PipelineBindPoint::COMPUTE);
         // SAFETY: the pipeline, layout and set are live and match, and `P` is
         // plain old data of exactly the pushed size.
         unsafe {
             device.cmd_bind_pipeline(cb, stage, self.pipeline);
-            device.cmd_bind_descriptor_sets(cb, stage, self.layout, 0, &[self.set], &[]);
+            device.cmd_bind_descriptor_sets(cb, stage, self.layout, 0, &[set], &[]);
             self.push(cb, params);
             device.cmd_dispatch(cb, width.div_ceil(8), height.div_ceil(8), 1);
         }

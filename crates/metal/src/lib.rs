@@ -67,6 +67,7 @@ use gpu::Gpu;
 use library::*;
 use object::methods;
 
+pub use dlss::metalfx::metalfx_data_symbols;
 pub use exports::{
     CGDirectDisplayCopyCurrentMetalDevice, MTLCopyAllDevices, MTLCreateSystemDefaultDevice,
     data_symbols, names, provide, symbol,
@@ -397,6 +398,7 @@ pub fn bootstrap() {
 
         argument::install();
         resource::install();
+        dlss::metalfx::install();
         encoder::install();
         for name in [
             c"RosemaryMTLBuffer",

@@ -28,6 +28,8 @@ mod fills;
 mod geometry;
 mod half_fallback;
 mod materials;
+mod metalfx;
+mod motion;
 mod nonshared_events;
 mod photo;
 mod pipeline_buffers;

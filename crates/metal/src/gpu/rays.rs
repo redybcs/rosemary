@@ -6,10 +6,10 @@
 //! picture's own x, y and distance, before the last divides the others: a place in the world
 //! goes there by a matrix, so that what is straight stays straight.
 //!
-//! What the program did not draw, as it is out of the picture, throws no shadow, and nor does a
-//! leaf or fence cut out of a texture.
+//! What is out of view is not known, and a leaf or fence cut out of a texture still throws no shadow.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ash::vk;
 use static_init::dynamic;
@@ -55,6 +55,7 @@ impl Gpu {
 /// How many triangles there is room for: 38 MB of corners.
 const MOST: u32 = 1 << 20;
 const CORNER_BYTES: u64 = 12;
+pub(crate) const CORNERS_BYTES: u64 = MOST as u64 * 3 * CORNER_BYTES;
 const ONTO_DEVICE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
 
 /// What rays are cast through. It is made once, and never let go of.
@@ -71,6 +72,7 @@ struct Built {
     scratch: u64,
 }
 
+static LAST_CORNERS: AtomicU32 = AtomicU32::new(0);
 /// `None` once it failed.
 static WORLD: Mutex<Option<Option<World>>> = Mutex::new(None);
 
@@ -113,12 +115,12 @@ pub(crate) fn shared_buffer(gpu: &Gpu, size: u64) -> Result<(vk::Buffer, u64), S
     buffer(gpu, size, usage, ONTO_DEVICE).map(|(buffer, _, at)| (buffer, at))
 }
 
-fn triangles(at: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
+fn triangles(at: u64, most: u32) -> vk::AccelerationStructureGeometryKHR<'static> {
     let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
         .vertex_format(vk::Format::R32G32B32_SFLOAT)
         .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: at })
         .vertex_stride(CORNER_BYTES)
-        .max_vertex(MOST * 3 - 1)
+        .max_vertex(most * 3 - 1)
         .index_type(vk::IndexType::NONE_KHR);
     vk::AccelerationStructureGeometryKHR::default()
         .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
@@ -140,14 +142,21 @@ fn how<'a>(
 ) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
     vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(kind)
-        .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD)
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
         .geometries(of)
 }
 
 const THINGS: vk::AccelerationStructureTypeKHR = vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL;
 const WHOLE: vk::AccelerationStructureTypeKHR = vk::AccelerationStructureTypeKHR::TOP_LEVEL;
-
+const FRAME: vk::BuildAccelerationStructureFlagsKHR =
+    vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD;
+const INPUT: vk::BufferUsageFlags =
+    vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+const HOST: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+const INSTANCE_BYTES: u64 = size_of::<vk::AccelerationStructureInstanceKHR>() as u64;
 impl Built {
     fn new(
         gpu: &Gpu,
@@ -163,7 +172,7 @@ impl Built {
         unsafe {
             api.structure.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                &how(kind, &[of]),
+                &how(kind, &[of]).flags(FRAME),
                 &[most],
                 &mut sizes,
             )
@@ -172,7 +181,8 @@ impl Built {
         let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
         let (kept, ..) = buffer(gpu, size, usage, ONTO_DEVICE)?;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
-        let (_, _, scratch) = buffer(gpu, sizes.build_scratch_size + ALIGNED, usage, ONTO_DEVICE)?;
+        let size_scratch = sizes.build_scratch_size + ALIGNED;
+        let (_, _, scratch) = buffer(gpu, size_scratch, usage, ONTO_DEVICE)?;
         let info = vk::AccelerationStructureCreateInfoKHR::default()
             .buffer(kept)
             .size(size)
@@ -185,6 +195,16 @@ impl Built {
         })
     }
 
+    fn address(&self, api: &Api) -> u64 {
+        let info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
+            .acceleration_structure(self.structure);
+        // SAFETY: a live structure.
+        unsafe {
+            api.structure
+                .get_acceleration_structure_device_address(&info)
+        }
+    }
+
     fn build(
         &self,
         api: &Api,
@@ -195,6 +215,7 @@ impl Built {
     ) {
         let of = [of];
         let info = how(kind, &of)
+            .flags(FRAME)
             .dst_acceleration_structure(self.structure)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: self.scratch,
@@ -209,41 +230,38 @@ impl Built {
 }
 
 impl World {
-    fn new(gpu: &Gpu, api: &Api) -> Result<Self, String> {
-        let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+    fn new(gpu: &'static Gpu, api: &'static Api) -> Result<Self, String> {
         let (corners, _, corners_at) = buffer(
             gpu,
-            u64::from(MOST) * 3 * CORNER_BYTES,
-            input | vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT,
+            CORNERS_BYTES,
+            INPUT
+                | vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT
+                | vk::BufferUsageFlags::TRANSFER_SRC,
             ONTO_DEVICE,
         )?;
-        let things = Built::new(gpu, api, THINGS, triangles(corners_at), MOST)?;
-        let info = vk::AccelerationStructureDeviceAddressInfoKHR::default()
-            .acceleration_structure(things.structure);
-        // SAFETY: a live structure.
-        let device_handle = unsafe {
-            api.structure
-                .get_acceleration_structure_device_address(&info)
-        };
+        let of = triangles(corners_at, MOST);
+        let things = Built::new(gpu, api, THINGS, of, MOST)?;
+        let device_handle = things.address(api);
         let as_it_is = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let one = vk::AccelerationStructureInstanceKHR {
             transform: vk::TransformMatrixKHR { matrix: as_it_is },
-            instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xff),
+            instance_custom_index_and_mask: vk::Packed24_8::new(0, 1),
             instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, 0),
             acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
                 device_handle,
             },
         };
-        let size = size_of_val(&one) as u64;
-        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let (_, memory, instance_at) = buffer(gpu, size, input, host)?;
-        // SAFETY: fresh memory of this size, which only this writes to.
+        let size = INSTANCE_BYTES;
+        let (_, memory, instance_at) = buffer(gpu, size, INPUT, HOST)?;
+        // SAFETY: fresh coherent memory of this size. The queue takes over from here.
         unsafe {
-            gpu.device
+            let mapped = gpu
+                .device
                 .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
                 .map_err(|error| format!("memory for rays: {error:?}"))?
-                .cast::<vk::AccelerationStructureInstanceKHR>()
-                .write(one);
+                .cast::<vk::AccelerationStructureInstanceKHR>();
+            mapped.write(one);
+            gpu.device.unmap_memory(memory);
         }
         let whole = Built::new(gpu, api, WHOLE, instance(instance_at), 1)?;
         Ok(Self {
@@ -254,6 +272,16 @@ impl World {
             whole,
         })
     }
+
+    fn build(&self, api: &Api, device: &ash::Device, cb: vk::CommandBuffer, count: u32) {
+        barrier(device, cb);
+        self.things
+            .build(api, cb, THINGS, triangles(self.corners_at, MOST), count);
+        barrier(device, cb);
+        self.whole
+            .build(api, cb, WHOLE, instance(self.instance_at), 1);
+        barrier(device, cb);
+    }
 }
 
 /// Keeps what is drawn, for the length of a scene's pass.
@@ -261,11 +289,14 @@ pub(crate) struct Caught {
     api: &'static Api,
     into: vk::Buffer,
     corners: u32,
+    /// How many triangles of the frame before were kept, where this one is drawn again.
+    kept: u32,
+    draws: super::moved::Draws,
 }
 
 impl Caught {
     /// Begin anew, once what was built last is no longer needed by what is recorded later.
-    pub(crate) fn begin(gpu: &'static Gpu) -> Option<Self> {
+    pub(crate) fn begin(gpu: &'static Gpu, cb: vk::CommandBuffer) -> Option<Self> {
         let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
         let made = world.get_or_insert_with(|| {
             let api = gpu.rays.as_ref().ok_or("the device does not do it");
@@ -275,21 +306,35 @@ impl Caught {
                 .inspect_err(|reason| super::report(format!("Ray tracing off: {reason}")))
                 .ok()
         });
+        let into = made.as_ref()?.corners;
+        // A little more than there were last, for a frame that is drawn again has its own.
+        let last = LAST_CORNERS.load(Ordering::Relaxed);
+        let size = (last + last / 8 + 4096).min(MOST * 3);
+        super::moved::begin(&gpu.device, cb, (into, u64::from(size) * CORNER_BYTES));
         Some(Self {
             api: gpu.rays.as_ref()?,
-            into: made.as_ref()?.corners,
+            into,
             corners: 0,
+            kept: size / 3,
+            draws: Default::default(),
         })
     }
 
     /// Keep what `draw` draws, triangles with so many `corners` in all, if there is room.
-    pub(crate) fn during(&mut self, cb: vk::CommandBuffer, corners: u64, draw: impl FnOnce()) {
+    /// `kind` is the same for whatever draws the same.
+    pub(crate) fn during(
+        &mut self,
+        cb: vk::CommandBuffer,
+        (kind, corners): (u64, u64),
+        draw: impl FnOnce(),
+    ) {
         let room = u64::from(MOST * 3 - self.corners);
         if corners > room {
             super::report_once("Ray tracing: more than there is room for goes without shadows");
             return draw();
         }
         let at = u64::from(self.corners) * CORNER_BYTES;
+        self.draws.note(kind, self.corners / 3);
         self.corners += corners as u32;
         let feedback = self.api.feedback.fp();
         // SAFETY: inside a render pass, with a pipeline that says what to keep, and with
@@ -310,17 +355,11 @@ impl Caught {
         device: &ash::Device,
         cb: vk::CommandBuffer,
     ) -> Option<vk::AccelerationStructureKHR> {
-        let world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
-        let world = world.as_ref()?.as_ref()?;
-        barrier(device, cb);
-        let of = triangles(world.corners_at);
-        world
-            .things
-            .build(self.api, cb, THINGS, of, self.corners / 3);
-        barrier(device, cb);
-        let of = instance(world.instance_at);
-        world.whole.build(self.api, cb, WHOLE, of, 1);
-        barrier(device, cb);
+        let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
+        let world = world.as_mut()?.as_mut()?;
+        LAST_CORNERS.store(self.corners, Ordering::Relaxed);
+        self.draws.keep(device, cb, self.kept);
+        world.build(self.api, device, cb, self.corners / 3);
         Some(world.whole.structure)
     }
 }
@@ -346,6 +385,7 @@ const LOCATION: u32 = 30;
 const OFFSET: u32 = 35;
 const XFB_BUFFER: u32 = 36;
 const XFB_STRIDE: u32 = 37;
+const INVARIANT: u32 = 18;
 const OUTPUT: u32 = 3;
 /// Beyond those of any shader, and within what devices have beside the position.
 const FREE_LOCATION: u32 = 28;
@@ -406,6 +446,9 @@ pub(crate) fn telling(words: &[u32]) -> Option<Vec<u32>> {
     out.push(told);
     out.extend([3 << 16 | OP_EXECUTION_MODE, words[entry + 2], MODE_XFB]);
     up_to(&mut out, decorations);
+    // A program may draw how far things are first, and then only what is just as far: this
+    // must not come out differently in one shader than in the other.
+    out.extend([3 << 16 | OP_DECORATE, position, INVARIANT]);
     for (what, value) in [
         (LOCATION, FREE_LOCATION),
         (OFFSET, 0),
@@ -491,7 +534,7 @@ pub(crate) mod testing {
             .line_width(1.0);
         let mut rendering = vk::PipelineRenderingCreateInfo::default();
         let from = gpu.create_buffer(size_of_val(corners) as u64).unwrap();
-        let mut caught = Caught::begin(gpu).expect("the device casts rays");
+        let mut caught = Caught::begin(gpu, cb).expect("the device casts rays");
         // SAFETY: well-formed create infos, and a buffer of this size.
         unsafe {
             let layout = device
@@ -522,7 +565,7 @@ pub(crate) mod testing {
             device.cmd_bind_vertex_buffers(cb, 0, &[from.buffer], &[0]);
             let count = corners.len() as u32;
             for (first, count) in [(0, 3), (3, count - 3)] {
-                caught.during(cb, u64::from(count), || {
+                caught.during(cb, (0, u64::from(count)), || {
                     device.cmd_draw(cb, count, 1, first, 0)
                 });
             }

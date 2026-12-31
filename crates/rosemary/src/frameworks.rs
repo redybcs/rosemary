@@ -557,6 +557,18 @@ static FRAMEWORKS: &[Framework] = &[
             ],
         },
     },
+    Framework {
+        leaf: "MetalFX",
+        version: 'A',
+        umbrellas: &[],
+        provide: None,
+        data: Some(metal::metalfx_data_symbols),
+        symbol: None,
+        links: Links {
+            reexports: &[],
+            dependencies: &[framework!("Metal"), framework!("Foundation"), LIBOBJC, LIBSYSTEM],
+        },
+    },
     unavailable!("Accessibility"),
     unavailable!("ScreenCaptureKit"),
     unavailable!("AVFAudio"),
@@ -1511,6 +1523,31 @@ mod tests {
                     "{leaf}: the install name"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn metalfx_resolves_its_descriptor_classes() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        let path = "/System/Library/Frameworks/MetalFX.framework/Versions/A/MetalFX";
+        let handle = darwin::images::open(Some(path)).expect("MetalFX");
+        for effect in [
+            "SpatialScaler",
+            "TemporalScaler",
+            "FrameInterpolator",
+            "TemporalDenoisedScaler",
+        ] {
+            let name = format!("MTLFX{effect}Descriptor");
+            let address = darwin::images::symbol(handle, &format!("OBJC_CLASS_$_{name}"))
+                .expect("MetalFX export");
+            let class = objc::class::lookup(&std::ffi::CString::new(name.as_str()).unwrap())
+                .expect("MetalFX class");
+            assert_eq!(address, objc::class::ptr(class) as u64);
+            let meta = darwin::images::symbol(handle, &format!("OBJC_METACLASS_$_{name}"));
+            assert_eq!(meta, Some(objc::class::ptr(class.metaclass()) as u64));
         }
     }
 

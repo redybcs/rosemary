@@ -32,6 +32,9 @@ mod lamps {
 mod lamps_rays {
     include!(concat!(env!("OUT_DIR"), "/lamps_rays.rs"));
 }
+mod paths {
+    include!(concat!(env!("OUT_DIR"), "/paths.rs"));
+}
 mod bounce {
     include!(concat!(env!("OUT_DIR"), "/bounce.rs"));
 }
@@ -77,7 +80,17 @@ static LAMPS: f32 = strength("ROSEMARY_LAMP_SHADOWS").max(*OVERDRIVE);
 #[dynamic]
 static SUN: f32 = strength("ROSEMARY_SUN_SHADOWS").max(*OVERDRIVE);
 #[dynamic]
-static OVERDRIVE: f32 = strength("ROSEMARY_OVERDRIVE");
+static OVERDRIVE: f32 = match *PATHS {
+    0 => strength("ROSEMARY_OVERDRIVE"),
+    _ => 1.0,
+};
+/// From how many surfaces a path of light goes on to the next, `ROSEMARY_PATH_TRACING`.
+#[dynamic]
+static PATHS: u32 = std::env::var("ROSEMARY_PATH_TRACING")
+    .ok()
+    .filter(|_| !crate::potato::on())
+    .and_then(|value| value.trim().parse().ok())
+    .map_or(0, |paths: u32| paths.min(8));
 #[dynamic]
 static SHINE: f32 = strength("ROSEMARY_SHINE");
 #[dynamic]
@@ -172,6 +185,7 @@ impl Bounce {
         gpu: &Gpu,
         shade: &Shade,
         frame: &GpuBuffer,
+        went: &GpuImage,
         gloss: Option<&GpuBuffer>,
     ) -> Result<Self, String> {
         let (width, height) = shade.size;
@@ -192,11 +206,10 @@ impl Bounce {
             Binding::Texture(shade.depth),
             Binding::Texture(even[0].view),
             Binding::Texture(even[1].view),
+            // The same for both, though only one of them reads it.
+            Binding::Buffer(gloss.unwrap_or(frame)),
+            Binding::Texture(went.view),
         ];
-        let bindings: Vec<_> = bindings
-            .into_iter()
-            .chain(gloss.map(Binding::Buffer))
-            .collect();
         let (even_out, shader) = match gloss {
             Some(_) => (mirror::MIRROR, (mirror_frag::MIRROR_FRAG, "mirror.frag")),
             None => (bounce::BOUNCE, (bounce_frag::BOUNCE_FRAG, "bounce.frag")),
@@ -226,6 +239,38 @@ impl Bounce {
     }
 }
 
+/// One path per pixel. NGX reads these when the last scene pass has ended.
+pub(crate) struct Guides {
+    pub(crate) noisy: GpuImage,
+    pub(crate) normals: GpuImage,
+    pub(crate) diffuse: GpuImage,
+    pub(crate) specular: GpuImage,
+    pub(crate) responsive: GpuImage,
+    pub(crate) went: vk::ImageView,
+    /// A new set of views needs new motion descriptors, even at the same size.
+    pub(crate) id: u32,
+    frame: u32,
+    scene: vk::Image,
+}
+
+impl Guides {
+    fn new(gpu: &Gpu, (w, h): (u32, u32), went: vk::ImageView) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Ok(Self {
+            noisy: image(gpu, vk::Format::R16G16B16A16_SFLOAT, w, h)?,
+            normals: image(gpu, vk::Format::R16G16B16A16_SFLOAT, w, h)?,
+            diffuse: image(gpu, vk::Format::R8G8B8A8_UNORM, w, h)?,
+            specular: image(gpu, vk::Format::R8G8B8A8_UNORM, w, h)?,
+            responsive: image(gpu, vk::Format::R16_SFLOAT, w, h)?,
+            went,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            frame: 0,
+            scene: vk::Image::null(),
+        })
+    }
+}
+
 struct Lighting {
     gpu: &'static Gpu,
     pass: ComputePass<LampParams>,
@@ -236,12 +281,16 @@ struct Lighting {
     brightest: GpuImage,
     glow: GpuImage,
     facing: GpuImage,
+    /// Where each part was a frame ago.
+    went: GpuImage,
     none: [GpuImage; 2],
     shine: vk::Pipeline,
     /// Where rays are cast: the light surfaces give one another, and what is seen in them.
     bounce: Option<[Bounce; 2]>,
+    guides: Option<Guides>,
     /// And there too, what is seen in water.
     water: Option<vk::Pipeline>,
+    paths: u32,
 }
 
 impl Lighting {
@@ -250,6 +299,7 @@ impl Lighting {
         shade: &Shade,
         textures: [objc::object::Id; 3],
         [parts, list, light]: [Option<vk::ImageView>; 3],
+        reconstruct: bool,
     ) -> Result<Self, String> {
         let frame =
             gpu.create_private_buffer(GLOBALS_BYTES + LAMPS_BYTES, gpu::Fill::Overwritten)?;
@@ -276,31 +326,58 @@ impl Lighting {
         ];
         let gloss = crate::gloss::buffer(gpu).filter(|_| shade.rays.is_some());
         let gloss = gloss.map(crate::gloss::bound);
-        let bounce = match &gloss {
+        let size = if reconstruct { shade.size } else { half };
+        let went = image(gpu, vk::Format::R32G32B32A32_SFLOAT, size.0, size.1)?;
+        let guides = (reconstruct && gloss.is_some())
+            .then(|| Guides::new(gpu, size, went.view))
+            .transpose()?;
+        let bounce = match gloss.as_ref().filter(|_| !reconstruct) {
             Some(gloss) => Some([
-                Bounce::new(gpu, shade, &frame, None)?,
-                Bounce::new(gpu, shade, &frame, Some(gloss))?,
+                Bounce::new(gpu, shade, &frame, &went, None)?,
+                Bounce::new(gpu, shade, &frame, &went, Some(gloss))?,
             ]),
             None => None,
         };
-        let pass = match shade.rays.zip(bounce.as_ref()).zip(gloss.as_ref()) {
-            Some(((rays, [bounce, mirror]), gloss)) => {
-                let more = [
-                    Binding::Rays(rays),
-                    Binding::Image(&bounce.bounced),
-                    Binding::Buffer(&bounce.past),
-                    Binding::Buffer(gloss),
-                    Binding::Image(&mirror.bounced),
-                ];
-                let bindings: Vec<_> = bindings.into_iter().chain(more).collect();
-                ComputePass::new(gpu, lamps_rays::LAMPS_RAYS, &bindings)?
+        let pass = match shade.rays.zip(gloss.as_ref()) {
+            Some((rays, gloss)) => {
+                let [was, before, now] = gpu::moved::kept(gpu, gpu::rays::CORNERS_BYTES)?;
+                let mut bindings = Vec::from(bindings);
+                bindings.push(Binding::Rays(rays));
+                let shader: &[u8] = if let Some(g) = &guides {
+                    bindings.extend([
+                        Binding::Image(&g.noisy),
+                        Binding::Image(&g.diffuse),
+                        Binding::Buffer(gloss),
+                        Binding::Image(&g.normals),
+                    ]);
+                    paths::PATHS
+                } else {
+                    let [bounce, mirror] = bounce.as_ref().expect("light by rays");
+                    bindings.extend([
+                        Binding::Image(&bounce.bounced),
+                        Binding::Buffer(&bounce.past),
+                        Binding::Buffer(gloss),
+                        Binding::Image(&mirror.bounced),
+                    ]);
+                    lamps_rays::LAMPS_RAYS
+                };
+                bindings.extend([
+                    Binding::Image(&went),
+                    Binding::Buffer(was),
+                    Binding::Buffer(before),
+                    Binding::Buffer(now),
+                ]);
+                if let Some(g) = &guides {
+                    bindings.push(Binding::Image(&g.specular));
+                }
+                ComputePass::new(gpu, shader, &bindings)?
             }
             None => ComputePass::new(gpu, lamps::LAMPS, &bindings)?,
         };
         let shader = (shine::SHINE_FRAG, "shine.frag");
         let over = |shader| over_all(gpu, pass.shared().0, shade.format, shader, Onto::Replace);
         let shine = over(shader)?;
-        let water = bounce
+        let water = gloss
             .is_some()
             .then(|| over((water::WATER_FRAG, "water.frag")))
             .transpose()?;
@@ -315,10 +392,13 @@ impl Lighting {
             brightest,
             glow,
             facing,
+            went,
             none: [none, nowhere],
             shine,
             bounce,
+            guides,
             water,
+            paths: *PATHS,
         })
     }
 
@@ -327,8 +407,13 @@ impl Lighting {
         for bounce in self.bounce.into_iter().flatten() {
             bounce.destroy(self.gpu);
         }
+        if let Some(g) = self.guides {
+            for image in [g.noisy, g.normals, g.diffuse, g.specular, g.responsive] {
+                self.gpu.destroy_image(image);
+            }
+        }
         self.gpu.destroy_buffer(self.frame);
-        for image in [self.brightest, self.glow, self.facing]
+        for image in [self.brightest, self.glow, self.facing, self.went]
             .into_iter()
             .chain(self.none)
         {
@@ -346,10 +431,10 @@ impl Lighting {
     }
 
     fn record(
-        &self,
+        &mut self,
         cb: vk::CommandBuffer,
         lit: &Lit,
-        (width, height): (u32, u32),
+        scene: Scene,
         strength: [f32; 4],
         bounce: f32,
     ) {
@@ -377,13 +462,24 @@ impl Lighting {
             },
         }
         barrier(device, cb);
+        let (width, height) = (scene.width, scene.height);
         let mut params = LampParams {
             strength,
             size: [width, height],
             bounce,
-            stage: 0,
+            stage: self.paths,
         };
         let half = (width.div_ceil(2), height.div_ceil(2));
+        if let Some(g) = &mut self.guides {
+            g.scene = scene.color;
+            params.stage |= g.frame << 9;
+            g.frame = (g.frame + 1) & 1023;
+            self.pass.dispatch(cb, params, width, height);
+            barrier(device, cb);
+            compute_pass::copy_color(device, cb, g.noisy.image, scene.color, width, height);
+            barrier(device, cb);
+            return;
+        }
         self.pass.dispatch(cb, params, half.0, half.1);
         barrier(device, cb);
         for evens in self.bounce.iter().flatten().filter(|_| bounce > 0.0) {
@@ -546,10 +642,55 @@ struct Shade {
     /// Whether the light of the scene there is now was followed by rays.
     followed: bool,
     lighting: Option<Lighting>,
+    /// What that could not be made for: it is not tried again for every frame.
+    refused: Option<LitBy>,
 }
 
 // SAFETY: the handles are the device's, and only used under `SHADE`'s lock.
 unsafe impl Send for Shade {}
+
+/// The textures of a scene's light, what stands in it, and whether it is reconstructed.
+type LitBy = ([usize; 3], Option<vk::AccelerationStructureKHR>, bool);
+
+/// What was replaced, and in how many scenes from now it goes: commands that use it may be
+/// recorded and not submitted yet.
+struct Gone {
+    scenes: u32,
+    shade: Option<Shade>,
+    lighting: Option<Lighting>,
+}
+
+// SAFETY: as for `Shade`, under the lock of `GONE`.
+unsafe impl Send for Gone {}
+
+static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
+
+/// Let go of what is through, as another scene is recorded.
+fn let_go(gpu: &Gpu) {
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    for old in gone.iter_mut() {
+        old.scenes -= 1;
+    }
+    for old in gone.extract_if(.., |old| old.scenes == 0) {
+        // Something was replaced, never a frame.
+        gpu.wait_queue_idle();
+        if let Some(shade) = old.shade {
+            shade.destroy();
+        }
+        if let Some(lighting) = old.lighting {
+            lighting.destroy();
+        }
+    }
+}
+
+fn goes(shade: Option<Shade>, lighting: Option<Lighting>) {
+    let mut gone = GONE.lock().unwrap_or_else(|e| e.into_inner());
+    gone.push(Gone {
+        scenes: 8,
+        shade,
+        lighting,
+    });
+}
 
 impl Shade {
     fn new(gpu: &'static Gpu, scene: Scene) -> Result<Self, String> {
@@ -614,12 +755,11 @@ impl Shade {
             bounce: *OVERDRIVE,
             followed: false,
             lighting: None,
+            refused: None,
         })
     }
 
     fn destroy(self) {
-        // A resize, never a frame.
-        self.gpu.wait_queue_idle();
         if let Some(lamps) = self.lighting {
             lamps.destroy();
         }
@@ -666,25 +806,34 @@ impl Shade {
         if bounce > 0.0 {
             self.copy(cb, scene);
         }
-        let shades = corners > 0.0 || lit.is_some();
-        for stage in 0..if shades { 3 } else { 0 } {
-            params.stage = stage;
+        let reconstruct =
+            bounce > 0.0 && self.lighting.as_ref().is_some_and(|l| l.guides.is_some());
+        let shades = !reconstruct && (corners > 0.0 || lit.is_some());
+        let find = |params| {
             self.find
                 .dispatch(cb, params, width.div_ceil(2), height.div_ceil(2));
             barrier(device, cb);
-            if stage == 1
-                && let Some((lamps, lit)) = self.lighting.as_ref().zip(lit)
-            {
-                lamps.record(cb, &lit, self.size, strength, bounce);
-            }
+        };
+        // Shine still needs the small depth, even when all lighting is at full size.
+        if shades || reconstruct && strength[2..].iter().any(|s| *s > 0.0) {
+            find(params);
         }
         if shades {
-            draw_over(device, cb, scene, self.darken, self.find.shared(), None);
+            params.stage = 1;
+            find(params);
         }
-        if let Some(lamps) = self.lighting.as_ref().filter(|_| bounce > 0.0) {
-            for which in 0..2 {
-                self.copy(cb, scene);
-                lamps.draw_bounce(cb, scene, bounce, which);
+        if let Some((lamps, lit)) = self.lighting.as_mut().zip(lit) {
+            lamps.record(cb, &lit, scene, strength, bounce);
+        }
+        if shades {
+            params.stage = 2;
+            find(params);
+            draw_over(device, cb, scene, self.darken, self.find.shared(), None);
+            if let Some(lamps) = self.lighting.as_ref().filter(|_| bounce > 0.0) {
+                for which in 0..2 {
+                    self.copy(cb, scene);
+                    lamps.draw_bounce(cb, scene, bounce, which);
+                }
             }
         }
         // With no lamps, nothing gleams or glows.
@@ -845,6 +994,7 @@ pub(crate) fn record(
     if !scene.one_sample {
         return gpu::report_once("Shading and smooth edges off: the scene is multisampled");
     }
+    let_go(gpu);
     let mut shade = SHADE.lock().unwrap_or_else(|e| e.into_inner());
     let other = |made: &Shade| {
         (made.size, made.format, made.depth_texture)
@@ -855,7 +1005,7 @@ pub(crate) fn record(
             )
     };
     if let Some(Some(old)) = shade.take_if(|shade| shade.as_ref().is_some_and(other)) {
-        old.destroy();
+        goes(Some(old), None);
     }
     let made = shade.get_or_insert_with(|| {
         Shade::new(gpu, scene)
@@ -865,20 +1015,29 @@ pub(crate) fn record(
             .ok()
     });
     if let Some(shade) = made {
+        let kept = |strength: f32, cut| match crate::quality::without(cut) {
+            true => 0.0,
+            false => strength,
+        };
+        shade.bounce = kept(*OVERDRIVE, Cut::Bounce);
         if let Some(lit) = &lit {
+            let reconstruct = *PATHS > 0
+                && shade.bounce > 0.0
+                && rays.is_some()
+                && crate::dlss::can_reconstruct(gpu);
             let textures = lit.textures();
             // Without lamps for a while, it says so by there being none in the list.
             let same = |made: &Lighting| {
                 let of = textures.map(|texture| texture as usize);
-                made.textures == of || lit.lamps.is_none() && made.textures[2] == of[2]
+                made.guides.is_some() == reconstruct
+                    && (made.textures == of || lit.lamps.is_none() && made.textures[2] == of[2])
             };
             let same = shade.lighting.as_ref().is_some_and(same) && shade.rays == rays;
             shade.rays = rays;
-            if !same {
+            let by = (textures.map(|texture| texture as usize), rays, reconstruct);
+            if !same && shade.refused != Some(by) {
                 if let Some(old) = shade.lighting.take() {
-                    // A setting changed, never a frame.
-                    gpu.wait_queue_idle();
-                    old.destroy();
+                    goes(None, Some(old));
                 }
                 // SAFETY: textures of this crate's, which the command buffer keeps for now.
                 let views = textures.map(|texture| unsafe {
@@ -888,20 +1047,16 @@ pub(crate) fn record(
                             .view
                     })
                 });
-                shade.lighting = Lighting::new(gpu, shade, textures, views)
+                shade.lighting = Lighting::new(gpu, shade, textures, views, reconstruct)
                     .inspect_err(|reason| {
                         gpu::report_once(format!("Lamps, sun, shine and glow off: {reason}"))
                     })
                     .ok();
+                shade.refused = shade.lighting.is_none().then_some(by);
             }
         }
-        let kept = |strength: f32, cut| match crate::quality::without(cut) {
-            true => 0.0,
-            false => strength,
-        };
         let shadows = [*LAMPS, *SUN].map(|strength| kept(strength, Cut::Shadows));
         let strength = [shadows[0], shadows[1], *SHINE, *GLOW];
-        shade.bounce = kept(*OVERDRIVE, Cut::Bounce);
         // Nor is there anything to find but what the sun does not reach.
         let lit = lit.filter(|lit| lit.lamps.is_some() || strength[1] > 0.0);
         let strength = match lit {
@@ -910,6 +1065,31 @@ pub(crate) fn record(
         };
         let corners = kept(*CORNERS, Cut::Corners);
         shade.record(cb, scene, camera, corners, strength, lit, *SMOOTH);
+    }
+}
+
+/// Keep the guides live through NGX evaluation, once for the picture they describe.
+pub(crate) fn with_guides<T>(
+    scene: &Scene,
+    small: (u32, u32),
+    use_them: impl FnOnce(Option<&Guides>) -> T,
+) -> T {
+    if *PATHS == 0 {
+        return use_them(None);
+    }
+    let mut shade = SHADE.lock().unwrap_or_else(|e| e.into_inner());
+    let guides = shade
+        .as_mut()
+        .and_then(Option::as_mut)
+        .filter(|s| s.followed && s.size == small && s.depth_texture == scene.depth_texture)
+        .and_then(|s| s.lighting.as_mut()?.guides.as_mut())
+        .filter(|g| g.scene == scene.color);
+    if let Some(g) = guides {
+        g.scene = vk::Image::null();
+        use_them(Some(g))
+    } else {
+        drop(shade);
+        use_them(None)
     }
 }
 
@@ -1113,13 +1293,28 @@ mod tests {
     /// A floor with a post on it, and a lamp to the left of that.
     #[test]
     fn behind_a_post_a_lamp_without_a_shadow_has_one() {
-        if !sdl3::isolated::run_here() {
+        if sdl3::isolated::run_here()
+            && let Some(gpu) = crate::compute_pass::testing::gpu()
+        {
+            post_scene(gpu, (640, 360), false);
+        }
+    }
+
+    #[test]
+    fn reconstructed_paths_converge_and_a_post_leaves_no_trail() {
+        if std::env::var("ROSEMARY_TEST_DLSS").as_deref() != Ok("1")
+            || !sdl3::isolated::run_here_with_env(&[("ROSEMARY_PATH_TRACING", "3")])
+        {
             return;
         }
-        let Some(gpu) = crate::compute_pass::testing::gpu() else {
-            return;
-        };
-        let (width, height) = (640u32, 360u32);
+        let gpu = crate::compute_pass::testing::gpu().unwrap();
+        if crate::dlss::can_reconstruct(gpu) {
+            assert!(gpu.casts_rays());
+            post_scene(gpu, (320, 180), true);
+        }
+    }
+
+    fn post_scene(gpu: &'static Gpu, (width, height): (u32, u32), compare: bool) {
         let camera = Camera {
             right: [1.0, 0.0, 0.0],
             up: [0.0, 1.0, 0.0],
@@ -1130,20 +1325,23 @@ mod tests {
             near: 0.1,
         };
         const POST: f32 = 10.0;
-        let depths: Vec<_> = (0..width * height)
-            .map(|i| {
-                let ndc = |at: u32, of: u32| (at as f32 + 0.5) / of as f32 * 2.0 - 1.0;
-                let across = ndc(i % width, width) / camera.fx;
-                let up = -ndc(i / width, height) / camera.fy;
-                let on_post =
-                    (across * POST).abs() < 1.0 && (0.0..3.0).contains(&(5.0 + up * POST));
-                match up {
-                    _ if on_post => camera.near / POST,
-                    up if up < 0.0 => camera.near * up / -5.0,
-                    _ => 0.0,
-                }
-            })
-            .collect();
+        let depth_at = |beside: f32| {
+            (0..width * height)
+                .map(|i| {
+                    let ndc = |at: u32, of: u32| (at as f32 + 0.5) / of as f32 * 2.0 - 1.0;
+                    let across = ndc(i % width, width) / camera.fx;
+                    let up = -ndc(i / width, height) / camera.fy;
+                    let on_post = (across * POST - beside).abs() < 1.0
+                        && (0.0..3.0).contains(&(5.0 + up * POST));
+                    match up {
+                        _ if on_post => camera.near / POST,
+                        up if up < 0.0 => camera.near * up / -5.0,
+                        _ => 0.0,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let depths = depth_at(0.0);
         let floor = |x: f32, away: f32| {
             let across = (x / away * camera.fx + 1.0) / 2.0 * width as f32;
             let down = (5.0 / away * camera.fy + 1.0) / 2.0 * height as f32;
@@ -1179,6 +1377,26 @@ mod tests {
         // How much light, of each colour, comes from all sides.
         let sky = std::cell::Cell::new([0.02f32; 3]);
         let colour = std::cell::Cell::new([1.0f32; 3]);
+        // The post, so far to the right.
+        let post_at = |beside: f32| {
+            let rows = camera.rows();
+            let corner = |at: [f32; 3]| {
+                let at = [at[0], at[1], at[2], 1.0];
+                let [x, y, away] =
+                    rows.map(|row| row.iter().zip(at).map(|(a, b)| a * b).sum::<f32>());
+                [x, y, camera.near, away]
+            };
+            let square = |[a, b, c, d]: [[f32; 3]; 4]| [a, b, c, a, c, d].map(corner);
+            // As it is seen, and across the lamp's light: neither is thick.
+            let front = [(-1.0, 0.0), (1.0, 0.0), (1.0, 3.0), (-1.0, 3.0)];
+            let across = [(0.0, -9.0), (0.0, -11.0), (3.0, -11.0), (3.0, -9.0)];
+            [
+                square(front.map(|(x, y)| [x + beside, y, -POST])),
+                square(across.map(|(y, z)| [beside, y, z])),
+            ]
+            .concat()
+        };
+        let full = std::cell::Cell::new(false);
         let set_up =
             |cb: vk::CommandBuffer, scene: Scene, shade: &mut Option<Shade>, rays: bool| {
                 let device = &gpu.device;
@@ -1201,23 +1419,7 @@ mod tests {
                 barrier(device, cb);
                 let shade = shade.insert(Shade::new(gpu, scene).unwrap());
                 if rays {
-                    let rows = camera.rows();
-                    let corner = |at: [f32; 3]| {
-                        let at = [at[0], at[1], at[2], 1.0];
-                        let [x, y, away] =
-                            rows.map(|row| row.iter().zip(at).map(|(a, b)| a * b).sum::<f32>());
-                        [x, y, camera.near, away]
-                    };
-                    let square = |[a, b, c, d]: [[f32; 3]; 4]| [a, b, c, a, c, d].map(corner);
-                    // As it is seen, and across the lamp's light: neither is thick.
-                    let front = [(-1.0, 0.0), (1.0, 0.0), (1.0, 3.0), (-1.0, 3.0)];
-                    let across = [(0.0, -9.0), (0.0, -11.0), (3.0, -11.0), (3.0, -9.0)];
-                    let post = [
-                        square(front.map(|(x, y)| [x, y, -POST])),
-                        square(across.map(|(y, z)| [0.0, y, z])),
-                    ]
-                    .concat();
-                    shade.rays = Some(gpu::rays::testing::drawn(gpu, cb, &post));
+                    shade.rays = Some(gpu::rays::testing::drawn(gpu, cb, &post_at(0.0)));
                     // As Roblox's shaders would have it said of the floor.
                     let floors = depths
                         .iter()
@@ -1230,9 +1432,9 @@ mod tests {
                 }
                 let views = textures.each_ref().map(|image| Some(image.view));
                 let none = [std::ptr::null_mut(); 3];
-                shade.lighting = Some(Lighting::new(gpu, shade, none, views).unwrap());
+                shade.lighting = Some(Lighting::new(gpu, shade, none, views, full.get()).unwrap());
             };
-        let look_by = |rays: bool, shadow: i32, strength: [f32; 4], bounce: f32| {
+        let tell = |shadow: i32, strength: [f32; 4]| {
             // SAFETY: a mapped buffer this long, idle between runs.
             let told = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -1261,6 +1463,118 @@ mod tests {
             lamp[..4].copy_from_slice(&[-6.0, 1.0, -POST, 30000.7]);
             lamp[4..7].copy_from_slice(&colour.get());
             lamp[7] = f32::from_bits(shadow as u32);
+        };
+        let lit = Lit {
+            globals: (lamps.buffer, 0),
+            light: std::ptr::null_mut(),
+            lamps: Some(Lamps {
+                list: (lamps.buffer, GLOBALS_BYTES),
+                textures: [std::ptr::null_mut(); 2],
+            }),
+        };
+        if compare {
+            let strength = [1.0, 1.0, 0.0, 0.0];
+            tell(-1, strength);
+            let scene = crate::compute_pass::testing::TestScene::new(gpu, width, height);
+            let colors = |depths: &[f32]| {
+                depths
+                    .iter()
+                    .map(|&depth| {
+                        if depth == camera.near / POST {
+                            [0.7, 0.05, 0.05, 1.0]
+                        } else {
+                            [0.5, 0.5, 0.5, 1.0]
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let still = colors(&depths);
+            let after = depth_at(3.0);
+            let moved = colors(&after);
+            let run = |reconstruct: bool, average: bool| {
+                full.set(reconstruct);
+                let frames = if average { 96 } else { 8 };
+                let mut picture: Vec<[f32; 4]> = Vec::new();
+                for frame in 0..frames + usize::from(reconstruct && !average) {
+                    let moves = frame == frames;
+                    let (input, depth) = if moves {
+                        (&moved, &after)
+                    } else {
+                        (&still, &depths)
+                    };
+                    let image = scene.run(input, depth, |cb, scene| {
+                        let mut slot = SHADE.lock().unwrap();
+                        let shade = slot.get_or_insert(None);
+                        if frame == 0 {
+                            set_up(cb, scene, shade, true);
+                        }
+                        let shade = shade.as_mut().unwrap();
+                        if moves || frame == 1 {
+                            let post = post_at(if moves { 3.0 } else { 0.0 });
+                            shade.rays = Some(gpu::rays::testing::drawn(gpu, cb, &post));
+                        }
+                        shade.record(cb, scene, &camera, 0.0, strength, Some(lit), 0.0);
+                        drop(slot);
+                        if !average {
+                            let size = (width, height);
+                            assert!(crate::dlss::record(gpu, cb, &scene, size, camera, &[]));
+                        }
+                    });
+                    if moves {
+                        // Where the red post was, the floor should already be grey.
+                        let old = still.iter().zip(&image).filter(|(was, _)| was[0] > 0.6);
+                        let (sum, n) = old.fold((0.0, 0), |(sum, n), (_, rgb)| {
+                            (sum + (rgb[0] - rgb[1]).abs(), n + 1)
+                        });
+                        let trail = sum / n as f32;
+                        eprintln!("red excess where the post was: {trail}");
+                        assert!(trail < 0.03);
+                        let post = image[floor(3.75, 12.5)];
+                        assert!(post[0] > post[1] + 0.4, "{post:?}");
+                    } else if average && frame > 0 {
+                        for (sum, rgb) in picture.iter_mut().zip(image) {
+                            for c in 0..3 {
+                                sum[c] += rgb[c];
+                            }
+                        }
+                    } else {
+                        picture = image;
+                    }
+                }
+                SHADE.lock().unwrap().take().unwrap().unwrap().destroy();
+                if average {
+                    for rgb in &mut picture {
+                        for v in &mut rgb[..3] {
+                            *v /= frames as f32;
+                        }
+                    }
+                }
+                picture
+            };
+            // Reference: the same full-size paths, averaged without either filter.
+            let reference = run(true, true);
+            let error = |image: Vec<[f32; 4]>| {
+                let mut sum = 0.0;
+                let mut count = 0;
+                for ((a, b), depth) in image.iter().zip(&reference).zip(&depths) {
+                    if *depth > 0.0 {
+                        for c in 0..3 {
+                            sum += f64::from(a[c] - b[c]).powi(2);
+                            count += 1;
+                        }
+                    }
+                }
+                (sum / count as f64).sqrt()
+            };
+            let filtered = error(run(false, false));
+            let reconstructed = error(run(true, false));
+            eprintln!("8 frames RGB RMS: filtered {filtered}, reconstructed {reconstructed}");
+            assert!(reconstructed < filtered);
+            return;
+        }
+        let paths = std::cell::Cell::new(0);
+        let look_by = |rays: bool, shadow: i32, strength: [f32; 4], bounce: f32| {
+            tell(shadow, strength);
             let scene = crate::compute_pass::testing::TestScene::new(gpu, width, height);
             // Kept until the work is done.
             let mut shade = None;
@@ -1281,17 +1595,9 @@ mod tests {
                             set_up(cb, scene, &mut shade, rays);
                             let shade = shade.as_mut().unwrap();
                             shade.bounce = bounce;
+                            shade.lighting.as_mut().unwrap().paths = paths.get();
                             shade
                         }
-                    };
-                    let none = [std::ptr::null_mut(); 3];
-                    let lit = Lit {
-                        globals: (lamps.buffer, 0),
-                        light: none[0],
-                        lamps: Some(Lamps {
-                            list: (lamps.buffer, GLOBALS_BYTES),
-                            textures: [none[0]; 2],
-                        }),
                     };
                     shade.record(cb, scene, &camera, 0.0, strength, Some(lit), 0.0);
                     if wet.get() {
@@ -1378,6 +1684,76 @@ mod tests {
                 "{far:?}"
             );
             assert!(near.2 < 0.02 && far.2 < 0.02, "{near:?} {far:?}");
+            // By paths as well; and where all is as open as Roblox has it, nothing changes.
+            paths.set(4);
+            let by_paths = look_by(true, -1, [0.0; 4], 1.0);
+            paths.set(0);
+            let mean = |x: f32, away: f32, of: usize| {
+                let at = floor(x, away);
+                (0..9)
+                    .map(|i| by_paths[at + i % 3 + i / 3 * 640][of])
+                    .sum::<f32>()
+                    / 9.0
+            };
+            let (near, far) = ([0, 1].map(|of| mean(0.0, 9.5, of)), mean(-9.0, 9.5, 0));
+            eprintln!("by paths: red and green before the post {near:?}, far from it {far}");
+            assert!(near[0] > near[1] + 0.03, "{near:?}");
+            assert!((far - 0.5).abs() < 0.03, "{far}");
+            // What moved by itself is known to have been elsewhere, and the floor to not have.
+            let went = gpu.create_buffer(320 * 180 * 16).unwrap();
+            let mut shade = None;
+            let scene = crate::compute_pass::testing::TestScene::new(gpu, width, height);
+            let colors = vec![[0.5, 0.5, 0.5, 1.0]; depths.len()];
+            for beside in [0.0, 0.5, 0.0] {
+                scene.run(&colors, &depths, |cb, scene| {
+                    if shade.is_none() {
+                        set_up(cb, scene, &mut shade, true);
+                    }
+                    let shade = shade.as_mut().unwrap();
+                    let post = post_at(beside);
+                    shade.rays = Some(gpu::rays::testing::drawn(gpu, cb, &post));
+                    shade.bounce = 1.0;
+                    shade.record(cb, scene, &camera, 0.0, [0.0; 4], Some(lit), 0.0);
+                    let layers = vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1);
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(layers)
+                        .image_extent(vk::Extent3D {
+                            width: 320,
+                            height: 180,
+                            depth: 1,
+                        });
+                    let image = shade.lighting.as_ref().unwrap().went.image;
+                    let general = vk::ImageLayout::GENERAL;
+                    barrier(&gpu.device, cb);
+                    // SAFETY: a live image in that layout, and room for all of it.
+                    unsafe {
+                        gpu.device.cmd_copy_image_to_buffer(
+                            cb,
+                            image,
+                            general,
+                            went.buffer,
+                            &[region],
+                        )
+                    };
+                });
+            }
+            // SAFETY: a mapped buffer this long, which nothing writes to any more.
+            let went =
+                unsafe { std::slice::from_raw_parts(went.contents.cast::<[f32; 4]>(), 320 * 180) };
+            let middle = went[134 * 320 + 160];
+            let across = (0.5 / 320.0) + 0.5 * camera.fx / POST;
+            eprintln!(
+                "the post was at {middle:?}, beside it {:?}",
+                went[134 * 320 + 40]
+            );
+            assert!(
+                (middle[0] - across).abs() < 2e-3 && middle[3] == 1.0,
+                "{middle:?}"
+            );
+            assert!((middle[2] - POST).abs() < 0.01, "{middle:?}");
+            assert_eq!(went[134 * 320 + 40], [0.0; 4]);
             // Under a blue sky as well, the post takes only its part of that light away.
             sky.set([0.05, 0.05, 1.0]);
             let blue = look_by(true, -1, [0.0; 4], 1.0)[floor(0.0, 9.5)];

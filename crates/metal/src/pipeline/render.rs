@@ -313,7 +313,9 @@ pub(crate) struct RenderPipeline {
 impl RenderPipeline {
     /// Whether rays are to meet what it draws.
     pub fn is_traced(&self) -> bool {
-        self.traced && self.colors.first().is_some_and(|color| !color.blending)
+        // What only says how far things are is drawn again, in colour.
+        let shows = |color: &ColorAttachment| !color.blending && color.write_mask != 0;
+        self.traced && self.colors.first().is_some_and(shows)
     }
 
     /// The vertex stream and its attributes, of a pipeline with only one.

@@ -16,15 +16,21 @@ const SHADERS: [(&str, &str, &[&str]); 3] = [
 ];
 const HOOK: &str = "ravu-zoom-ar-r2-rgb.hook";
 /// Each in a module of its own, `<name>.rs`.
-const SCENE_SHADERS: [(&str, &str, &[&str]); 17] = [
+const SCENE_SHADERS: [(&str, &str, &[&str]); 20] = [
     ("late_warp.comp", "late_warp.spv", &[]),
     ("camera_motion.comp", "camera_motion.spv", &[]),
+    ("camera_motion.comp", "path_motion.spv", &["-DRECONSTRUCT"]),
     ("shade.comp", "shade.spv", &[]),
     ("lamps.comp", "lamps.spv", &[]),
     (
         "lamps.comp",
         "lamps_rays.spv",
         &["-DRAYS", "--target-env=vulkan1.2"],
+    ),
+    (
+        "lamps.comp",
+        "paths.spv",
+        &["-DRAYS", "-DRECONSTRUCT", "--target-env=vulkan1.2"],
     ),
     ("shade.vert", "shade_vert.spv", &["-fshader-stage=vertex"]),
     ("shade.frag", "shade_frag.spv", &["-fshader-stage=fragment"]),
@@ -57,6 +63,7 @@ const SCENE_SHADERS: [(&str, &str, &[&str]); 17] = [
         "enlarge_frag.spv",
         &["-fshader-stage=fragment"],
     ),
+    ("enlarge.frag", "metalfx.spv", &["-DMETALFX"]),
     ("hdr.comp", "hdr.spv", &[]),
 ];
 /// Included by `sgsr.comp`, and by appkit's OpenGL presentation pass.

@@ -5,6 +5,7 @@ mod format;
 mod guard;
 mod host;
 mod memory;
+pub(crate) mod moved;
 mod pipeline_cache;
 mod placement;
 mod pools;
@@ -242,6 +243,8 @@ pub struct Gpu {
     restore_failed: AtomicBool,
     /// Whether `ROSEMARY_DLSS` asks for DLSS and the device has what it needs.
     pub(crate) dlss: bool,
+    /// NGX is initialized once per device, but each scaler owns its history.
+    pub(crate) ngx: OnceLock<Result<crate::dlss::Driver, String>>,
     /// Command pools, descriptor pools and upload chunks whose submission has
     /// retired, kept for the next command buffer. A game commits several
     /// command buffers a frame, and creating and destroying each one's pool,
@@ -1222,6 +1225,7 @@ impl Gpu {
             latency,
             restore_failed: AtomicBool::new(false),
             dlss,
+            ngx: OnceLock::new(),
             contexts: Mutex::new(Vec::new()),
             secondaries: Mutex::new(Vec::new()),
             context_budget: ContextBudget::new(),

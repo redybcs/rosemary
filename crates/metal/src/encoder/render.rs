@@ -225,7 +225,7 @@ impl Encoder {
         };
         // SAFETY: recording into this command buffer.
         let corners = u64::from(count / 3 * 3) * u64::from(instances);
-        self.record_draw(corners, || unsafe {
+        self.record_draw(corners, [0, 0, u64::from(first)], || unsafe {
             device.cmd_draw(command, count, instances, first, base_instance);
         });
         if crate::photo::on() {
@@ -299,7 +299,13 @@ impl Encoder {
         }
         // SAFETY: recording into this command buffer.
         let corners = u64::from(draw.count / 3 * 3) * u64::from(draw.instances);
-        self.record_draw(corners, || unsafe {
+        let base = draw.base_vertex as u32;
+        let of = [
+            draw.buffer as u64,
+            offset,
+            u64::from(first_index) << 32 | u64::from(base),
+        ];
+        self.record_draw(corners, of, || unsafe {
             device.cmd_draw_indexed(
                 command,
                 draw.count,

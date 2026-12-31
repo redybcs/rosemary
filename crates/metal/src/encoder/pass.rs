@@ -1301,7 +1301,7 @@ pub(crate) fn begin_render_pass(
                 let cb = command.command_buffer;
                 crate::gloss::clear(gpu, cb, candidate.scene.height);
             }
-            gpu::rays::Caught::begin(gpu)
+            gpu::rays::Caught::begin(gpu, command.command_buffer)
         });
     }
     encoder.left_out = false;

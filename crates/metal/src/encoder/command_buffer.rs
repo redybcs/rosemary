@@ -917,11 +917,11 @@ pub(crate) fn runs_and_copies_for_test(command: Id) -> (usize, usize) {
     (command.drawing.runs.len(), command.own_copies.len())
 }
 
-/// The command buffer itself, for an event which splits it.
+/// Finish recording queued encoders before an event or a MetalFX pass.
 ///
 /// # Safety
 /// `receiver` is a command buffer of this crate's, called by the guest.
-unsafe fn here<'a>(receiver: Id) -> &'a mut CommandBuffer {
+pub(crate) unsafe fn here<'a>(receiver: Id) -> &'a mut CommandBuffer {
     record_here(receiver);
     // SAFETY: the caller guarantees the class, and nothing is outstanding.
     unsafe { CommandBuffer::of(receiver) }

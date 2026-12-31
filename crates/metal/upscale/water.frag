@@ -61,7 +61,7 @@ void main() {
     to = normalize(vec3(to.x, max(to.y, 0.005), to.z));
     vec3 start = here + vec3(0.0, 0.05 + 0.002 * away, 0.0);
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xff,
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0x01,
         in_picture(vec4(start, 1.0)), 0.02, in_picture(vec4(to, 0.0)), FARTHEST);
     while (rayQueryProceedEXT(query)) {
     }
@@ -70,7 +70,7 @@ void main() {
     }
     vec3 there = seen(start + to * rayQueryGetIntersectionTEXT(query, true) - eye());
     vec2 beside = abs(there.xy);
-    if (there.z <= globals[2].w || max(beside.x, beside.y) >= 1.0) {
+    if (there.z <= near_plane() || max(beside.x, beside.y) >= 1.0) {
         discard;
     }
     ivec2 met = min(ivec2((there.xy * vec2(0.5, -0.5) + 0.5) * vec2(p.size)), ivec2(p.size) - 1);

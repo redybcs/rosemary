@@ -22,9 +22,13 @@ use crate::compute_pass::{self, Binding, ComputePass, barrier, copy_color, copy_
 use crate::gpu::{self, Gpu, GpuBuffer, GpuImage};
 use crate::latewarp::{Camera, Scene};
 use crate::redraw::{MOVERS, Mover};
+use crate::shade::Guides;
+
+pub(crate) mod metalfx;
 
 mod data {
     include!(concat!(env!("OUT_DIR"), "/camera_motion.rs"));
+    include!(concat!(env!("OUT_DIR"), "/path_motion.rs"));
 }
 
 #[dynamic]
@@ -77,6 +81,7 @@ type Parameters = *mut c_void;
 
 const SDK_VERSION: c_int = 0x15;
 const SUPER_SAMPLING: c_int = 1;
+const RAY_RECONSTRUCTION: c_int = 13;
 const ENGINE_CUSTOM: c_int = 0;
 const QUALITY_DLAA: c_int = 5;
 
@@ -131,12 +136,14 @@ impl Resource {
             view: image.view,
             image: image.image,
             range: vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .aspect_mask(image.aspect & !vk::ImageAspectFlags::STENCIL)
+                .base_mip_level(image.base_level)
+                .base_array_layer(image.base_layer)
                 .level_count(1)
                 .layer_count(1),
             format: image.format,
-            width: image.width,
-            height: image.height,
+            width: image.level_extent(image.base_level)[0],
+            height: image.level_extent(image.base_level)[1],
             kind: 0,
             writable,
         }
@@ -167,15 +174,78 @@ type EvaluateFn =
     unsafe extern "C" fn(vk::CommandBuffer, *const c_void, Parameters, *const c_void) -> NgxResult;
 
 /// The driver's NGX, which loads DLSS itself.
-struct Ngx {
+pub(crate) struct Driver {
     create: CreateFn,
     evaluate: EvaluateFn,
     release: unsafe extern "C" fn(*mut c_void) -> NgxResult,
+    destroy: unsafe extern "C" fn(Parameters) -> NgxResult,
+    capabilities: unsafe extern "C" fn(*mut Parameters) -> NgxResult,
+    effects: std::sync::OnceLock<(bool, bool)>,
+}
+
+struct Ngx {
+    driver: &'static Driver,
     parameters: Parameters,
 }
 
+impl Drop for Ngx {
+    fn drop(&mut self) {
+        // SAFETY: this is our capability parameter object, not a shared one.
+        unsafe { (self.driver.destroy)(self.parameters) };
+    }
+}
+
 impl Ngx {
-    fn new(gpu: &Gpu) -> Result<Self, String> {
+    fn new(gpu: &'static Gpu) -> Result<Self, String> {
+        let ngx = Self::open(gpu)?;
+        match ngx.get(c"SuperSampling.Available") {
+            Some(available) if available != 0 => Ok(ngx),
+            _ => Err(format!(
+                "no usable libnvidia-ngx-dlss.so.* in {} (NGX says {:#x})",
+                LIBRARY.as_deref().unwrap_or_default(),
+                ngx.get(c"SuperSampling.FeatureInitResult").unwrap_or(0)
+            )),
+        }
+    }
+
+    fn open(gpu: &'static Gpu) -> Result<Self, String> {
+        Driver::get(gpu)?.parameters()
+    }
+}
+
+impl Driver {
+    fn get(gpu: &'static Gpu) -> Result<&'static Self, String> {
+        gpu.ngx
+            .get_or_init(|| Self::load(gpu))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn effects(&'static self) -> (bool, bool) {
+        *self.effects.get_or_init(|| {
+            let Ok(ngx) = self.parameters() else {
+                return (false, false);
+            };
+            (
+                ngx.get(c"SuperSamplingDenoising.Available").unwrap_or(0) != 0,
+                ngx.get(c"FrameGeneration.Available").unwrap_or(0) != 0,
+            )
+        })
+    }
+
+    fn parameters(&'static self) -> Result<Ngx, String> {
+        let mut parameters = std::ptr::null_mut();
+        // SAFETY: this device has successfully initialized NGX.
+        check("NGX capability query", unsafe {
+            (self.capabilities)(&mut parameters)
+        })?;
+        Ok(Ngx {
+            driver: self,
+            parameters,
+        })
+    }
+
+    fn load(gpu: &Gpu) -> Result<Self, String> {
         let library = crate::vulkan::driver_library(c"libnvidia-ngx.so.1");
         if library.is_null() {
             return Err("the driver has no libnvidia-ngx.so.1".into());
@@ -194,7 +264,7 @@ impl Ngx {
         };
         // SAFETY: each is the prototype nvsdk_ngx_vk.h declares; the first is
         // the one NVIDIA's own static library calls through.
-        let (init, capabilities, create, evaluate, release) = unsafe {
+        let (init, capabilities, create, evaluate, release, destroy) = unsafe {
             (
                 std::mem::transmute::<*mut c_void, InitFn>(symbol(
                     c"NVSDK_NGX_VULKAN_Init_ProjectID_Ext",
@@ -212,6 +282,9 @@ impl Ngx {
                 std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> NgxResult>(
                     symbol(c"NVSDK_NGX_VULKAN_ReleaseFeature")?,
                 ),
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Parameters) -> NgxResult>(
+                    symbol(c"NVSDK_NGX_VULKAN_DestroyParameters")?,
+                ),
             )
         };
         let wide = |text: &str| -> Vec<i32> { text.chars().map(|c| c as i32).chain([0]).collect() };
@@ -228,7 +301,6 @@ impl Ngx {
         };
         let (instance, instance_proc, device_proc) =
             crate::vulkan::loader().ok_or("there is no Vulkan instance")?;
-        let mut parameters = std::ptr::null_mut();
         // SAFETY: live Vulkan handles, and structures which outlive the calls.
         unsafe {
             check(
@@ -247,29 +319,31 @@ impl Ngx {
                     &info,
                 ),
             )?;
-            check("NGX capability query", capabilities(&mut parameters))?;
         }
-        let ngx = Self {
+        Ok(Self {
             create,
             evaluate,
             release,
-            parameters,
-        };
-        match ngx.get(c"SuperSampling.Available") {
-            Some(available) if available != 0 => Ok(ngx),
-            _ => Err(format!(
-                "no usable libnvidia-ngx-dlss.so.* in {} (NGX says {:#x})",
-                LIBRARY.as_deref().unwrap_or_default(),
-                ngx.get(c"SuperSampling.FeatureInitResult").unwrap_or(0)
-            )),
-        }
+            destroy,
+            capabilities,
+            effects: std::sync::OnceLock::new(),
+        })
     }
+}
 
+impl Ngx {
     /// Entry `index` of the parameter object's C++ virtual table, which holds
     /// its overloads in the order nvsdk_ngx_params.h declares them.
     unsafe fn method(&self, index: usize) -> *const c_void {
         // SAFETY: a live object, which starts with its table's address.
         unsafe { *(*self.parameters.cast::<*const *const c_void>()).add(index) }
+    }
+
+    fn reconstruct(&self, packed: bool) -> c_int {
+        self.set_int(c"DLSS.Denoise.Mode", 1);
+        self.set_unsigned(c"DLSS.Roughness.Mode", u32::from(packed));
+        self.set_unsigned(c"DLSS.Use.HW.Depth", 1);
+        RAY_RECONSTRUCTION
     }
 
     fn set_float(&self, name: &CStr, value: f32) {
@@ -301,11 +375,15 @@ impl Ngx {
     }
 
     fn set_resource(&self, name: &CStr, value: &Resource) {
+        self.set_pointer(name, std::ptr::from_ref(value).cast());
+    }
+
+    fn set_pointer(&self, name: &CStr, value: *const c_void) {
         // SAFETY: `Set(const char *, void *)`; read only while evaluating.
         unsafe {
             std::mem::transmute::<
                 *const c_void,
-                unsafe extern "C" fn(Parameters, *const c_char, *const Resource),
+                unsafe extern "C" fn(Parameters, *const c_char, *const c_void),
             >(self.method(7))(self.parameters, name.as_ptr(), value)
         };
     }
@@ -434,13 +512,21 @@ pub(crate) struct Since {
 }
 
 impl Moving {
-    pub(crate) fn new(gpu: &Gpu, (width, height): (u32, u32)) -> Result<Self, String> {
+    pub(crate) fn new(gpu: &Gpu, size: (u32, u32)) -> Result<Self, String> {
+        Self::for_scene(gpu, size, None)
+    }
+
+    fn for_scene(
+        gpu: &Gpu,
+        (width, height): (u32, u32),
+        guides: Option<&Guides>,
+    ) -> Result<Self, String> {
         let picture = || image(gpu, FORMAT, width, height);
         let pictures = [picture()?, picture()?];
         let depth_image = image(gpu, vk::Format::R32_SFLOAT, width, height)?;
         let texels = u64::from(width) * u64::from(height);
         let depth = gpu.create_private_buffer(texels * 4, gpu::Fill::Overwritten)?;
-        let since = |_| {
+        let since = |i| {
             let motion = image(gpu, FORMAT, width, height)?;
             let moved = gpu.create_private_buffer(MOVED_BYTES as u64, gpu::Fill::Overwritten)?;
             let pass = |newest: usize| {
@@ -452,7 +538,17 @@ impl Moving {
                     Binding::Image(&pictures[newest]),
                     Binding::Image(&pictures[1 - newest]),
                 ];
-                ComputePass::new(gpu, data::CAMERA_MOTION, &bindings)
+                if let Some(g) = guides.filter(|_| i == 0) {
+                    let mut bindings = Vec::from(bindings);
+                    bindings.extend([
+                        Binding::Texture(g.went),
+                        Binding::Image(&g.noisy),
+                        Binding::Image(&g.responsive),
+                    ]);
+                    ComputePass::new(gpu, data::PATH_MOTION, &bindings)
+                } else {
+                    ComputePass::new(gpu, data::CAMERA_MOTION, &bindings)
+                }
             };
             let passes = [pass(0)?, pass(1)?];
             Ok::<_, String>(Since {
@@ -534,12 +630,25 @@ impl Moving {
     }
 }
 
+/// NGX takes the matrices on the CPU. A replay patches the camera on the GPU
+/// after the call has been recorded, so it keeps the ordinary filter and DLSS.
+pub(crate) fn can_reconstruct(gpu: &'static Gpu) -> bool {
+    gpu.dlss
+        && requested()
+        && !crate::redraw::on()
+        && !FAILED.load(Ordering::Acquire)
+        && Driver::get(gpu).is_ok_and(|driver| driver.effects().0)
+}
+
+static FAILED: AtomicBool = AtomicBool::new(false);
+
 struct Target {
     /// What is made of what is drawn, which `moving` has the size of.
     size: (u32, u32),
     moving: Moving,
     output: GpuImage,
     feature: *mut c_void,
+    guides: Option<u32>,
     /// Whether what it was given last has nothing to do with the frame before.
     reset: bool,
 }
@@ -572,6 +681,7 @@ impl Dlss {
         cb: vk::CommandBuffer,
         small: (u32, u32),
         size: (u32, u32),
+        guides: Option<&Guides>,
     ) -> Result<(), String> {
         let gpu = self.gpu;
         let (width, height) = small;
@@ -580,12 +690,14 @@ impl Dlss {
             // A resize, never a frame.
             gpu.wait_queue_idle();
             // SAFETY: this module's feature, which no work uses any more.
-            unsafe { (self.ngx.release)(old.feature) };
+            unsafe { (self.ngx.driver.release)(old.feature) };
             old.moving.destroy(gpu);
             gpu.destroy_image(old.output);
+            // No guide pointers from the previous feature may carry over.
+            self.ngx = self.ngx.driver.parameters()?;
         }
         let output = image(gpu, FORMAT, size.0, size.1)?;
-        let moving = Moving::new(gpu, small)?;
+        let moving = Moving::for_scene(gpu, small, guides)?;
         compute_pass::initialize(&gpu.device, cb, &moving.images());
         compute_pass::initialize(&gpu.device, cb, &[&output]);
         let ngx = &self.ngx;
@@ -601,13 +713,18 @@ impl Dlss {
         }
         ngx.set_int(c"PerfQualityValue", quality(width as f32 / size.0 as f32));
         ngx.set_int(c"DLSS.Feature.Create.Flags", FEATURE_FLAGS);
+        let effect = if guides.is_some() {
+            ngx.reconstruct(true)
+        } else {
+            SUPER_SAMPLING
+        };
         let mut feature = std::ptr::null_mut();
         // SAFETY: a live device and a command buffer being recorded.
         check("creating DLSS", unsafe {
-            (ngx.create)(
+            (ngx.driver.create)(
                 gpu.device.handle(),
                 cb,
-                SUPER_SAMPLING,
+                effect,
                 ngx.parameters,
                 &mut feature,
             )
@@ -617,6 +734,7 @@ impl Dlss {
             moving,
             output,
             feature,
+            guides: guides.map(|g| g.id),
             reset: true,
         });
         Ok(())
@@ -629,22 +747,29 @@ impl Dlss {
         small: (u32, u32),
         camera: Camera,
         movers: &[Mover],
+        guides: Option<&Guides>,
     ) -> Result<(), String> {
         let (width, height) = small;
         let size = (scene.width, scene.height);
         let device = &self.gpu.device;
         barrier(device, cb);
-        let other = |t: &Target| (t.moving.size, t.size) != (small, size);
+        let other = |t: &Target| {
+            (t.moving.size, t.size) != (small, size) || t.guides != guides.map(|g| g.id)
+        };
         let once = self.target.as_ref().is_none_or(other);
         if once {
-            self.make_target(cb, small, size)?;
+            self.make_target(cb, small, size, guides)?;
         }
         let (ngx, target) = (&self.ngx, self.target.as_mut().expect("a target"));
         let before = self.before.replace(camera).filter(|b| !camera.cut_from(b));
         target.reset = before.is_none();
         let cameras = (&camera, &before.unwrap_or(camera), 0.0);
         // With nothing to tell it from, all goes with the camera.
-        let movers = if before.is_some() { movers } else { &[] };
+        let movers = if before.is_some() && (guides.is_none() || told_of() > 1) {
+            movers
+        } else {
+            &[]
+        };
         let moving = &mut target.moving;
         let later = told_later(self.gpu, once)?;
         moving.record(self.gpu, cb, scene, cameras, movers, later.as_ref());
@@ -670,9 +795,35 @@ impl Dlss {
         ngx.set_int(c"Reset", c_int::from(before.is_none()));
         ngx.set_unsigned(c"DLSS.Render.Subrect.Dimensions.Width", width);
         ngx.set_unsigned(c"DLSS.Render.Subrect.Dimensions.Height", height);
+        let (mut view, projection, diffuse, specular, normals, mask);
+        if let Some(g) = guides {
+            // Columns of the two transforms whose product is Camera::rows.
+            let [x, y, z] = camera.rows();
+            let axis = |i: usize| [x[i] / camera.fx, y[i] / camera.fy, z[i], 0.0];
+            view = [axis(0), axis(1), axis(2), axis(3)];
+            view[3][3] = 1.0;
+            projection = [
+                [camera.fx, 0., 0., 0.],
+                [0., camera.fy, 0., 0.],
+                [0., 0., 0., 1.],
+                [0., 0., camera.near, 0.],
+            ];
+            ngx.set_pointer(c"WorldToViewMatrix", view.as_ptr().cast());
+            ngx.set_pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
+            diffuse = Resource::new(&g.diffuse, false);
+            specular = Resource::new(&g.specular, false);
+            normals = Resource::new(&g.normals, false);
+            mask = Resource::new(&g.responsive, false);
+            ngx.set_resource(c"DLSS.Input.DiffuseAlbedo", &diffuse);
+            ngx.set_resource(c"DLSS.Input.SpecularAlbedo", &specular);
+            ngx.set_resource(c"GBuffer.Normals", &normals);
+            ngx.set_resource(c"DLSSD.ResponsivityMask", &mask);
+            ngx.set_float(c"DLSS.Pre.Exposure", 1.0);
+            ngx.set_float(c"DLSS.Exposure.Scale", 1.0);
+        }
         // SAFETY: a live feature, and resources which outlive the call.
         check("evaluating DLSS", unsafe {
-            (ngx.evaluate)(cb, target.feature, ngx.parameters, std::ptr::null())
+            (ngx.driver.evaluate)(cb, target.feature, ngx.parameters, std::ptr::null())
         })?;
         barrier(device, cb);
         copy_color(device, cb, target.output.image, scene.color, size.0, size.1);
@@ -716,13 +867,19 @@ pub(crate) fn record(
     let mut dlss = DLSS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = dlss.get_or_insert_with(|| {
         Dlss::new(gpu)
-            .inspect_err(|reason| gpu::report(format!("DLSS off: {reason}")))
+            .inspect_err(|reason| {
+                FAILED.store(true, Ordering::Release);
+                gpu::report(format!("DLSS off: {reason}"));
+            })
             .ok()
     });
     let Some(running) = slot else {
         return false;
     };
-    match running.record(cb, scene, small, camera, movers) {
+    let result = crate::shade::with_guides(scene, small, |guides| {
+        running.record(cb, scene, small, camera, movers, guides)
+    });
+    match result {
         Ok(()) => {
             if !RUNNING.swap(true, Ordering::AcqRel) {
                 gpu::report(format!(
@@ -734,6 +891,7 @@ pub(crate) fn record(
         }
         Err(reason) => {
             RUNNING.store(false, Ordering::Release);
+            FAILED.store(true, Ordering::Release);
             gpu::report(format!("DLSS off: {reason}"));
             // Work already submitted may still use what it holds.
             std::mem::forget(slot.take());
@@ -804,7 +962,7 @@ mod tests {
                     .collect::<Vec<_>>();
                 picture = scene.run(&raw, &depths, |cb, mut scene| {
                     scene.jitter = offset;
-                    dlss.record(cb, &scene, small, camera, &[]).unwrap();
+                    dlss.record(cb, &scene, small, camera, &[], None).unwrap();
                 });
             }
             let last = camera(FRAMES - 1);
