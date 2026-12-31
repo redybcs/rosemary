@@ -2184,7 +2184,10 @@ fn a_window_that_covers_its_display_still_asks_the_compositor_for_full_screen() 
     let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
     let mut content = NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
-        size: NSSize { width: f64::from(bounds.w), height: f64::from(bounds.h) },
+        size: NSSize {
+            width: f64::from(bounds.w),
+            height: f64::from(bounds.h),
+        },
     };
     // The title bar is part of what covers it.
     let sized = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
@@ -2195,14 +2198,28 @@ fn a_window_that_covers_its_display_still_asks_the_compositor_for_full_screen() 
     let sdl = window_of(object).sdl;
     sdl3::video::show_window(sdl);
     window_of(object).shown = 1;
-    assert!(covers_display(sdl), "{bounds:?} {:?} {:?}", sdl3::video::window_position(sdl), sdl3::video::window_size(sdl));
-    unsafe { toggle_full_screen(object, objc::sel::get("toggleFullScreen:"), std::ptr::null_mut()) };
+    assert!(
+        covers_display(sdl),
+        "{bounds:?} {:?} {:?}",
+        sdl3::video::window_position(sdl),
+        sdl3::video::window_size(sdl)
+    );
+    unsafe {
+        toggle_full_screen(
+            object,
+            objc::sel::get("toggleFullScreen:"),
+            std::ptr::null_mut(),
+        )
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !(is_fullscreen(sdl) && window_of(object).reported_fullscreen != 0) {
         while let Some(event) = sdl3::video::poll() {
             crate::event::deliver(event);
         }
-        assert!(std::time::Instant::now() < deadline, "the compositor was never asked");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the compositor was never asked"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     objc::arc::release(object);
@@ -2219,7 +2236,10 @@ fn a_pointer_locked_right_after_a_warp_freezes_where_it_was_put() {
     let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
     let content = NSRect {
         origin: NSPoint { x: 90.0, y: 110.0 },
-        size: NSSize { width: 700.0, height: 480.0 },
+        size: NSSize {
+            width: 700.0,
+            height: 480.0,
+        },
     };
     assert!(unsafe { init_with_content_rect_for_tests(object, content) });
     let sdl = window_of(object).sdl;

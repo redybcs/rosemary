@@ -15,8 +15,9 @@ use x11rb::connection::{Connection, RequestConnection};
 use x11rb::errors::ReplyOrIdError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ButtonPressEvent, ChangeWindowAttributesAux, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux,
-    ConnectionExt as _, CreateWindowAux, EventMask, MapState, PropMode, StackMode, VisualClass, WindowClass,
+    AtomEnum, ButtonPressEvent, ChangeWindowAttributesAux, ClientMessageEvent, ColormapAlloc,
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, MapState, PropMode,
+    StackMode, VisualClass, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -95,29 +96,114 @@ type Strip = (Rect, [(Edge, Rect); 3]);
 /// The strips around a window `frame`, `reach` wide. A corner takes twice the reach along
 /// each side, as on Wayland.
 fn strips(frame: Rect, reach: i32) -> [Strip; 4] {
-    let Rect { x, y, width, height } = frame;
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = frame;
     let wide = width + 2 * reach;
     let corner = (2 * reach).min(wide / 2);
     let inner = reach.min(height / 2);
     let across = |left, middle, right| {
         [
-            (left, Rect { x: 0, y: 0, width: corner, height: reach }),
-            (middle, Rect { x: corner, y: 0, width: wide - 2 * corner, height: reach }),
-            (right, Rect { x: wide - corner, y: 0, width: corner, height: reach }),
+            (
+                left,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: corner,
+                    height: reach,
+                },
+            ),
+            (
+                middle,
+                Rect {
+                    x: corner,
+                    y: 0,
+                    width: wide - 2 * corner,
+                    height: reach,
+                },
+            ),
+            (
+                right,
+                Rect {
+                    x: wide - corner,
+                    y: 0,
+                    width: corner,
+                    height: reach,
+                },
+            ),
         ]
     };
     let down = |top, middle, bottom| {
         [
-            (top, Rect { x: 0, y: 0, width: reach, height: inner }),
-            (middle, Rect { x: 0, y: inner, width: reach, height: height - 2 * inner }),
-            (bottom, Rect { x: 0, y: height - inner, width: reach, height: inner }),
+            (
+                top,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: reach,
+                    height: inner,
+                },
+            ),
+            (
+                middle,
+                Rect {
+                    x: 0,
+                    y: inner,
+                    width: reach,
+                    height: height - 2 * inner,
+                },
+            ),
+            (
+                bottom,
+                Rect {
+                    x: 0,
+                    y: height - inner,
+                    width: reach,
+                    height: inner,
+                },
+            ),
         ]
     };
     [
-        (Rect { x: x - reach, y: y - reach, width: wide, height: reach }, across(Edge::TopLeft, Edge::Top, Edge::TopRight)),
-        (Rect { x: x - reach, y: y + height, width: wide, height: reach }, across(Edge::BottomLeft, Edge::Bottom, Edge::BottomRight)),
-        (Rect { x: x - reach, y, width: reach, height }, down(Edge::TopLeft, Edge::Left, Edge::BottomLeft)),
-        (Rect { x: x + width, y, width: reach, height }, down(Edge::TopRight, Edge::Right, Edge::BottomRight)),
+        (
+            Rect {
+                x: x - reach,
+                y: y - reach,
+                width: wide,
+                height: reach,
+            },
+            across(Edge::TopLeft, Edge::Top, Edge::TopRight),
+        ),
+        (
+            Rect {
+                x: x - reach,
+                y: y + height,
+                width: wide,
+                height: reach,
+            },
+            across(Edge::BottomLeft, Edge::Bottom, Edge::BottomRight),
+        ),
+        (
+            Rect {
+                x: x - reach,
+                y,
+                width: reach,
+                height,
+            },
+            down(Edge::TopLeft, Edge::Left, Edge::BottomLeft),
+        ),
+        (
+            Rect {
+                x: x + width,
+                y,
+                width: reach,
+                height,
+            },
+            down(Edge::TopRight, Edge::Right, Edge::BottomRight),
+        ),
     ]
 }
 
@@ -165,9 +251,13 @@ pub fn update(window: Window, wanted: bool, reach: i32) {
     let Some((_, native)) = video::x11_native_window(window) else {
         return;
     };
-    let reach = match (video::window_size(window), video::window_size_in_pixels(window)) {
+    let reach = match (
+        video::window_size(window),
+        video::window_size_in_pixels(window),
+    ) {
         (Some((points, _)), Some((pixels, _))) if wanted && points > 0 => {
-            Some((f64::from(reach) * f64::from(pixels) / f64::from(points)).round() as i32).filter(|reach| *reach > 0)
+            Some((f64::from(reach) * f64::from(pixels) / f64::from(points)).round() as i32)
+                .filter(|reach| *reach > 0)
         }
         _ => None,
     };
@@ -241,11 +331,12 @@ fn run(wishes: &mpsc::Receiver<Wish>, mut woken: UnixStream) -> Result<(), Reply
             frames.handle(&event)?;
         }
         frames.conn.flush()?;
-        let mut waits = [frames.conn.stream().as_raw_fd(), woken.as_raw_fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
+        let mut waits =
+            [frames.conn.stream().as_raw_fd(), woken.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
         // SAFETY: two live descriptors.
         unsafe { libc::poll(waits.as_mut_ptr(), waits.len() as libc::nfds_t, -1) };
     }
@@ -261,7 +352,12 @@ impl Frames {
             .allowed_depths
             .iter()
             .filter(|depth| xwayland && depth.depth == 32)
-            .find_map(|depth| depth.visuals.iter().find(|visual| visual.class == VisualClass::TRUE_COLOR))
+            .find_map(|depth| {
+                depth
+                    .visuals
+                    .iter()
+                    .find(|visual| visual.class == VisualClass::TRUE_COLOR)
+            })
             .map(|visual| visual.visual_id);
         let visible = match visual {
             Some(visual) => {
@@ -272,13 +368,28 @@ impl Frames {
             None => None,
         };
         let resources = x11rb::resource_manager::new_from_default(&conn)?;
-        let theme = x11rb::cursor::Handle::new(&conn, conn.setup().roots.iter().position(|s| s.root == root).unwrap_or(0), &resources)?
-            .reply()?;
+        let theme = x11rb::cursor::Handle::new(
+            &conn,
+            conn.setup()
+                .roots
+                .iter()
+                .position(|s| s.root == root)
+                .unwrap_or(0),
+            &resources,
+        )?
+        .reply()?;
         let mut cursors = [x11rb::NONE; 8];
         for (cursor, edge) in cursors.iter_mut().zip(Edge::ALL) {
             *cursor = theme.load_cursor(&conn, edge.cursor())?;
         }
-        Ok(Self { conn, root, atoms, cursors, visible, borders: HashMap::new() })
+        Ok(Self {
+            conn,
+            root,
+            atoms,
+            cursors,
+            visible,
+            borders: HashMap::new(),
+        })
     }
 
     fn attach(&mut self, window: u32, reach: i32) -> Result<(), ReplyOrIdError> {
@@ -299,7 +410,15 @@ impl Frames {
         }
         let mut strips = [0; 4];
         let mut edges = [[0; 3]; 4];
-        let shape = self::strips(Rect { x: 0, y: 0, width: 8 * reach, height: 8 * reach }, reach);
+        let shape = self::strips(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 8 * reach,
+                height: 8 * reach,
+            },
+            reach,
+        );
         for (at, (_, along)) in shape.iter().enumerate() {
             strips[at] = self.strip(window)?;
             for (edge, (direction, _)) in edges[at].iter_mut().zip(along) {
@@ -307,11 +426,32 @@ impl Frames {
                 let attributes = CreateWindowAux::new()
                     .event_mask(EventMask::BUTTON_PRESS)
                     .cursor(self.cursors[*direction as usize]);
-                self.conn.create_window(0, *edge, strips[at], 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &attributes)?;
+                self.conn.create_window(
+                    0,
+                    *edge,
+                    strips[at],
+                    0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_ONLY,
+                    0,
+                    &attributes,
+                )?;
             }
             self.conn.map_subwindows(strips[at])?;
         }
-        self.borders.insert(window, Border { reach, strips, edges, placed: None, top: window });
+        self.borders.insert(
+            window,
+            Border {
+                reach,
+                strips,
+                edges,
+                placed: None,
+                top: window,
+            },
+        );
         self.place(window)
     }
 
@@ -320,25 +460,84 @@ impl Frames {
         let strip = conn.generate_id()?;
         let Some((depth, visual, colormap)) = self.visible else {
             let attributes = CreateWindowAux::new().override_redirect(1);
-            conn.create_window(0, strip, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &attributes)?;
+            conn.create_window(
+                0,
+                strip,
+                self.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &attributes,
+            )?;
             return Ok(strip);
         };
-        let attributes = CreateWindowAux::new().background_pixel(0).border_pixel(0).colormap(colormap);
-        conn.create_window(depth, strip, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_OUTPUT, visual, &attributes)?;
+        let attributes = CreateWindowAux::new()
+            .background_pixel(0)
+            .border_pixel(0)
+            .colormap(colormap);
+        conn.create_window(
+            depth,
+            strip,
+            self.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &attributes,
+        )?;
         // Kept just above its window, undecorated, out of every list and never focused.
-        conn.change_property32(PropMode::REPLACE, strip, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[window])?;
-        conn.change_property32(PropMode::REPLACE, strip, atoms._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[atoms._NET_WM_WINDOW_TYPE_UTILITY])?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            strip,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[window],
+        )?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            strip,
+            atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[atoms._NET_WM_WINDOW_TYPE_UTILITY],
+        )?;
         conn.change_property32(
             PropMode::REPLACE,
             strip,
             atoms._NET_WM_STATE,
             AtomEnum::ATOM,
-            &[atoms._NET_WM_STATE_SKIP_TASKBAR, atoms._NET_WM_STATE_SKIP_PAGER, atoms._KDE_NET_WM_STATE_SKIP_SWITCHER],
+            &[
+                atoms._NET_WM_STATE_SKIP_TASKBAR,
+                atoms._NET_WM_STATE_SKIP_PAGER,
+                atoms._KDE_NET_WM_STATE_SKIP_SWITCHER,
+            ],
         )?;
-        conn.change_property32(PropMode::REPLACE, strip, atoms._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            strip,
+            atoms._NET_WM_USER_TIME,
+            AtomEnum::CARDINAL,
+            &[0],
+        )?;
         // MWM_HINTS_DECORATIONS with none of them.
-        conn.change_property32(PropMode::REPLACE, strip, atoms._MOTIF_WM_HINTS, atoms._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])?;
-        x11rb::properties::WmHints { input: Some(false), ..Default::default() }.set(conn, strip)?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            strip,
+            atoms._MOTIF_WM_HINTS,
+            atoms._MOTIF_WM_HINTS,
+            &[2, 0, 0, 0, 0],
+        )?;
+        x11rb::properties::WmHints {
+            input: Some(false),
+            ..Default::default()
+        }
+        .set(conn, strip)?;
         Ok(strip)
     }
 
@@ -347,7 +546,10 @@ impl Frames {
             for strip in border.strips {
                 self.conn.destroy_window(strip)?;
             }
-            self.conn.change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT))?;
+            self.conn.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )?;
         }
         Ok(())
     }
@@ -355,13 +557,16 @@ impl Frames {
     fn handle(&mut self, event: &Event) -> Result<(), ReplyOrIdError> {
         let moved = match event {
             Event::ButtonPress(press) if press.detail == 1 => return self.press(press),
-            Event::DestroyNotify(gone) if self.borders.contains_key(&gone.window) => return self.detach(gone.window),
+            Event::DestroyNotify(gone) if self.borders.contains_key(&gone.window) => {
+                return self.detach(gone.window);
+            }
             Event::ConfigureNotify(moved) => moved.window,
             Event::MapNotify(mapped) => mapped.window,
             Event::UnmapNotify(unmapped) => unmapped.window,
             Event::ReparentNotify(moved) => moved.window,
             Event::PropertyNotify(changed)
-                if changed.atom == self.atoms._NET_WM_STATE || changed.atom == self.atoms._NET_WM_ALLOWED_ACTIONS =>
+                if changed.atom == self.atoms._NET_WM_STATE
+                    || changed.atom == self.atoms._NET_WM_ALLOWED_ACTIONS =>
             {
                 changed.window
             }
@@ -373,17 +578,31 @@ impl Frames {
             .filter(|(window, border)| **window == moved || border.top == moved)
             .map(|(window, _)| *window)
             .collect();
-        windows.into_iter().try_for_each(|window| self.place(window))
+        windows
+            .into_iter()
+            .try_for_each(|window| self.place(window))
     }
 
     /// Asks the window manager to resize the window from the edge pressed.
     fn press(&self, press: &ButtonPressEvent) -> Result<(), ReplyOrIdError> {
         let Some((window, edge)) = self.borders.iter().find_map(|(window, border)| {
-            let along = strips(Rect { x: 0, y: 0, width: 0, height: 0 }, border.reach);
-            border.edges.iter().zip(along).find_map(|(windows, (_, along))| {
-                let at = windows.iter().position(|edge| *edge == press.event)?;
-                Some((*window, along[at].0))
-            })
+            let along = strips(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                border.reach,
+            );
+            border
+                .edges
+                .iter()
+                .zip(along)
+                .find_map(|(windows, (_, along))| {
+                    let at = windows.iter().position(|edge| *edge == press.event)?;
+                    Some((*window, along[at].0))
+                })
         }) else {
             return Ok(());
         };
@@ -410,7 +629,8 @@ impl Frames {
     /// Where the window is, if it can be resized by hand now.
     fn frame(&self, window: u32) -> Result<Option<Rect>, ReplyOrIdError> {
         let (conn, atoms) = (&self.conn, &self.atoms);
-        let list = |property| conn.get_property(false, window, property, AtomEnum::ATOM, 0, u32::MAX);
+        let list =
+            |property| conn.get_property(false, window, property, AtomEnum::ATOM, 0, u32::MAX);
         let (shown, size, origin, allowed, state) = (
             conn.get_window_attributes(window)?,
             conn.get_geometry(window)?,
@@ -418,13 +638,19 @@ impl Frames {
             list(atoms._NET_WM_ALLOWED_ACTIONS)?,
             list(atoms._NET_WM_STATE)?,
         );
-        let (Ok(shown), Ok(size), Ok(origin), Ok(allowed), Ok(state)) =
-            (shown.reply(), size.reply(), origin.reply(), allowed.reply(), state.reply())
-        else {
+        let (Ok(shown), Ok(size), Ok(origin), Ok(allowed), Ok(state)) = (
+            shown.reply(),
+            size.reply(),
+            origin.reply(),
+            allowed.reply(),
+            state.reply(),
+        ) else {
             return Ok(None);
         };
         let has = |reply: &x11rb::protocol::xproto::GetPropertyReply, atoms: &[u32]| {
-            reply.value32().is_some_and(|mut found| found.any(|atom| atoms.contains(&atom)))
+            reply
+                .value32()
+                .is_some_and(|mut found| found.any(|atom| atoms.contains(&atom)))
         };
         // A window manager that tiles, or sizes windows its own way, does not allow it.
         let resizable = shown.map_state == MapState::VIEWABLE
@@ -462,11 +688,19 @@ impl Frames {
         if self.visible.is_none() {
             let top = top_level(&self.conn, self.root, window)?;
             if border.top != top && top != window {
-                self.conn.change_window_attributes(top, &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY))?;
+                self.conn.change_window_attributes(
+                    top,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+                )?;
             }
             border.top = top;
         }
-        for ((strip, edges), (outer, along)) in border.strips.iter().zip(&border.edges).zip(strips(frame, border.reach)) {
+        for ((strip, edges), (outer, along)) in border
+            .strips
+            .iter()
+            .zip(&border.edges)
+            .zip(strips(frame, border.reach))
+        {
             if border.placed != Some(frame) {
                 for (edge, (_, part)) in edges.iter().zip(along) {
                     self.conn.configure_window(*edge, &at(part))?;
@@ -476,8 +710,16 @@ impl Frames {
                     // The position is the program's, not the window manager's to choose.
                     let mut hints = x11rb::properties::WmSizeHints::new();
                     let size = (outer.width.max(1), outer.height.max(1));
-                    hints.position = Some((x11rb::properties::WmSizeHintsSpecification::UserSpecified, outer.x, outer.y));
-                    hints.size = Some((x11rb::properties::WmSizeHintsSpecification::UserSpecified, size.0, size.1));
+                    hints.position = Some((
+                        x11rb::properties::WmSizeHintsSpecification::UserSpecified,
+                        outer.x,
+                        outer.y,
+                    ));
+                    hints.size = Some((
+                        x11rb::properties::WmSizeHintsSpecification::UserSpecified,
+                        size.0,
+                        size.1,
+                    ));
                     hints.min_size = Some(size);
                     hints.max_size = Some(size);
                     hints.win_gravity = Some(x11rb::protocol::xproto::Gravity::STATIC);
@@ -485,7 +727,9 @@ impl Frames {
                 }
             }
             if self.visible.is_none() {
-                let above = ConfigureWindowAux::new().sibling(border.top).stack_mode(StackMode::ABOVE);
+                let above = ConfigureWindowAux::new()
+                    .sibling(border.top)
+                    .stack_mode(StackMode::ABOVE);
                 self.conn.configure_window(*strip, &above)?;
             }
             if border.placed.is_none() {
@@ -523,15 +767,26 @@ mod tests {
 
     #[test]
     fn the_strips_surround_the_window_without_touching_it() {
-        let frame = Rect { x: 100, y: 50, width: 400, height: 300 };
+        let frame = Rect {
+            x: 100,
+            y: 50,
+            width: 400,
+            height: 300,
+        };
         let reach = 10;
         let at = |x: i32, y: i32| {
-            let holds = |r: &Rect, x: i32, y: i32| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y);
+            let holds = |r: &Rect, x: i32, y: i32| {
+                (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+            };
             let hits: Vec<Edge> = strips(frame, reach)
                 .iter()
                 .filter(|(outer, _)| holds(outer, x, y))
                 .flat_map(|(outer, along)| {
-                    along.iter().filter(|(_, part)| holds(part, x - outer.x, y - outer.y)).map(|(edge, _)| *edge).collect::<Vec<_>>()
+                    along
+                        .iter()
+                        .filter(|(_, part)| holds(part, x - outer.x, y - outer.y))
+                        .map(|(edge, _)| *edge)
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             assert!(hits.len() <= 1, "{x},{y} is on {hits:?}");

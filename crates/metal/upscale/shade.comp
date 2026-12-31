@@ -6,11 +6,14 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform texture2D depth;
-// At half the size: how open it is, and how far away; and that evened out.
-layout(binding = 1, rg16f) uniform image2D open;
-layout(binding = 2, rg16f) uniform writeonly image2D even;
+// At half the size: how much of each colour reaches it, and how far away.
+layout(binding = 1, rgba16f) uniform writeonly image2D open;
+layout(binding = 2, rgba16f) uniform writeonly image2D even;
 // Every other pixel's depth across and down, close together for all that look around.
-layout(binding = 3, r32f) uniform image2D small;
+layout(binding = 3, r32f) uniform writeonly image2D small;
+// The same, to read: as textures they are cached.
+layout(binding = 5) uniform texture2D small_read;
+layout(binding = 6) uniform texture2D open_read;
 
 layout(push_constant) uniform Params {
     // Across and up at a distance of one, the near plane, and how strong.
@@ -22,7 +25,11 @@ layout(push_constant) uniform Params {
 // Studs around a point that shade it, and pixels they may be.
 const float REACH = 2.5;
 const float MOST_PIXELS = 48.0;
-const int SAMPLES = 8;
+// Ways looked, both to and fro, and steps along each.
+const int WAYS = 2;
+const int STEPS = 4;
+const float PI = 3.14159265;
+const float THIN = 0.6;
 // Studs away it is gone by, as in shade.frag.
 const float GONE = 300.0;
 const float AWAY = 6e4;
@@ -31,8 +38,12 @@ ivec2 half_size() {
     return ivec2((p.size + 1) / 2);
 }
 
+float stored_at(ivec2 at) {
+    return texelFetch(small_read, clamp(at, ivec2(0), half_size() - 1), 0).x;
+}
+
 float distance_at(ivec2 at) {
-    float stored = imageLoad(small, clamp(at, ivec2(0), half_size() - 1)).x;
+    float stored = stored_at(at);
     return stored > 0.0 ? p.lens.z / stored : AWAY;
 }
 
@@ -45,57 +56,95 @@ vec3 place(ivec2 at) {
     return place(at, distance_at(at));
 }
 
+// How far `at` is from where the surface beside it, that way, would go on to: what is
+// stored is even across a flat one.
+float off_surface(ivec2 at, ivec2 step) {
+    return abs(2.0 * stored_at(at + step) - stored_at(at + 2 * step) - stored_at(at));
+}
+
 // Along `step`, by whichever side is on the same surface.
 vec3 along(ivec2 at, vec3 here, ivec2 step) {
-    vec3 after = place(at + step) - here;
-    vec3 before = here - place(at - step);
-    return abs(after.z) < abs(before.z) ? after : before;
+    return off_surface(at, step) <= off_surface(at, -step) ? place(at + step) - here : here - place(at - step);
 }
 
 void find_open(ivec2 at) {
     float away = distance_at(at);
-    if (away >= GONE) {
-        imageStore(open, at, vec4(1.0, away, 0.0, 0.0));
+    if (away >= GONE || p.lens.w <= 0.0) {
+        imageStore(open, at, vec4(vec3(1.0), away));
         return;
     }
     vec3 here = place(at, away);
     vec3 normal = normalize(cross(along(at, here, ivec2(1, 0)), along(at, here, ivec2(0, -1))));
-    float reach = min(REACH / away * p.lens.y * 0.25 * float(p.size.y), MOST_PIXELS);
-    if (reach < 1.0) {
-        imageStore(open, at, vec4(1.0, away, 0.0, 0.0));
+    float pixels_a_stud = p.lens.y * 0.25 * float(p.size.y) / away;
+    float reach = min(REACH * pixels_a_stud, MOST_PIXELS);
+    if (reach < 1.5) {
+        imageStore(open, at, vec4(vec3(1.0), away));
         return;
     }
+    // Close up fewer studs fit: what is nearer than those is not all in the way.
+    float studs = reach / pixels_a_stud;
+    vec3 view = normalize(-here);
     // A turn of its own for each of four by four, which the blur evens out.
     ivec2 cell = at & 3;
-    float turn = float((cell.x * 4 + cell.y * 9 + (cell.x ^ cell.y) * 3) & 15) / 16.0 * 6.2831853;
-    float closed = 0.0;
-    for (int i = 0; i < SAMPLES; i++) {
-        float far = (float(i) + 0.5) / float(SAMPLES);
-        float angle = turn + float(i) * 2.3999632;
-        ivec2 beside = at + ivec2(round(vec2(cos(angle), sin(angle)) * max(far * reach, 1.0)));
-        vec3 to = place(beside) - here;
-        float square = dot(to, to);
-        float near_by = max(1.0 - square / (REACH * REACH), 0.0);
-        // What is nearly in the plane of the surface is the surface.
-        closed += near_by * near_by * max(dot(to, normal) - 0.02 * REACH - 0.002 * away, 0.0) / (sqrt(square) + 0.05);
+    float turn = (float((cell.x * 4 + cell.y * 9 + (cell.x ^ cell.y) * 3) & 15) + 0.5) / 16.0;
+    float seen = 0.0;
+    // And what would be with nothing in the way, which so few ways see unevenly.
+    float all = 0.0;
+    // Horizons each way and the light between them, as "Practical Real-Time Strategies
+    // for Accurate Indirect Occlusion" (Jimenez et al. 2016) has it.
+    for (int i = 0; i < WAYS; i++) {
+        float angle = (float(i) + turn) * PI / float(WAYS);
+        vec2 way = vec2(cos(angle), sin(angle));
+        vec3 flat_way = vec3(way, 0.0) - dot(vec3(way, 0.0), view) * view;
+        vec3 axis = normalize(cross(flat_way, view));
+        vec3 leaning = normal - axis * dot(normal, axis);
+        float much = max(length(leaning), 1e-4);
+        float n = sign(dot(flat_way, leaning)) * acos(clamp(dot(leaning, view) / much, 0.0, 1.0));
+        all += much * (cos(n) + n * sin(n));
+        float horizons[2];
+        for (int side = 0; side < 2; side++) {
+            float to_side = side == 0 ? 1.0 : -1.0;
+            float least = cos(n + to_side * PI * 0.5);
+            float most = least;
+            for (int j = 0; j < STEPS; j++) {
+                float part = (float(j) + fract(turn * 7.0 + float(i) * 0.5)) / float(STEPS);
+                ivec2 beside = at + ivec2(round(vec2(way.x, -way.y) * to_side * (1.0 + part * part * (reach - 1.0))));
+                vec3 to = place(beside) - here;
+                float length_to = max(length(to), 1e-4);
+                float counts = clamp((studs - length_to) / (0.5 * studs), 0.0, 1.0);
+                float past = counts;
+                // What is nearly in the plane of the surface is the surface.
+                counts *= smoothstep(0.03, 0.15, dot(to, normal) / length_to - 0.002 * away / length_to);
+                float up = mix(least, dot(to, view) / length_to, counts);
+                // Where the surface is seen again past it, it is thin, as hair, and hides
+                // the less.
+                most = up > most ? up : mix(most, up, THIN * past);
+            }
+            horizons[side] = to_side * acos(clamp(most, -1.0, 1.0));
+        }
+        for (int side = 0; side < 2; side++) {
+            float h = horizons[side];
+            seen += much * (cos(n) + 2.0 * h * sin(n) - cos(2.0 * h - n)) * 0.25;
+        }
     }
-    float is_open = max(1.0 - 6.0 * p.lens.w * closed / float(SAMPLES), 0.0);
-    imageStore(open, at, vec4(is_open, away, 0.0, 0.0));
+    // Steps this far apart miss some of what is in the way, which this makes up for.
+    float is_open = mix(1.0, pow(clamp(seen / max(all, 1e-4), 0.0, 1.0), 1.6), p.lens.w);
+    imageStore(open, at, vec4(vec3(is_open), away));
 }
 
 // Over the four by four that each looked another way, where they are as far away.
 void even_out(ivec2 at) {
     ivec2 last = half_size() - 1;
-    float away = imageLoad(open, at).y;
-    float sum = 0.0;
+    float away = texelFetch(open_read, at, 0).a;
+    vec3 sum = vec3(0.0);
     float weights = 1e-4;
     for (int i = 0; i < 16; i++) {
-        vec2 beside = imageLoad(open, clamp(at + ivec2(i & 3, i >> 2) - 2, ivec2(0), last)).xy;
-        float weight = max(1.0 - abs(beside.y - away) / (0.03 * away + 0.1), 0.0);
-        sum += beside.x * weight;
+        vec4 beside = texelFetch(open_read, clamp(at + ivec2(i & 3, i >> 2) - 2, ivec2(0), last), 0);
+        float weight = max(1.0 - abs(beside.a - away) / (0.03 * away + 0.1), 0.0);
+        sum += beside.rgb * weight;
         weights += weight;
     }
-    imageStore(even, at, vec4(sum / weights, away, 0.0, 0.0));
+    imageStore(even, at, vec4(sum / weights, away));
 }
 
 void main() {

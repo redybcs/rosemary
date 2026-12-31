@@ -537,7 +537,10 @@ mod tests {
         let mut out = [0 as libc::c_char; crate::stat::DARWIN_PATH_MAX];
         assert_eq!(unsafe { getpath(open.as_raw_fd(), out.as_mut_ptr()) }, 0);
         let got = unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) };
-        assert!(got.to_str().unwrap().ends_with(dir.to_str().unwrap()), "{got:?}");
+        assert!(
+            got.to_str().unwrap().ends_with(dir.to_str().unwrap()),
+            "{got:?}"
+        );
     }
 
     /// The guest's numbers are the guest's, whatever the host's happen to be.

@@ -752,7 +752,10 @@ mod tests {
         const ALONE: &str = "ROSEMARY_TEST_STRAY_CLOSES";
         if std::env::var_os(ALONE).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["a_lookup_of_both_families_survives_stray_closes", "--test-threads=1"])
+                .args([
+                    "a_lookup_of_both_families_survives_stray_closes",
+                    "--test-threads=1",
+                ])
                 .env(ALONE, "1")
                 .status()
                 .unwrap();
@@ -781,7 +784,12 @@ mod tests {
                 let mut list = core::ptr::null_mut();
                 // SAFETY: static strings and a live slot.
                 let rc = unsafe {
-                    getaddrinfo(core::ptr::null(), c"443".as_ptr(), core::ptr::null(), &mut list)
+                    getaddrinfo(
+                        core::ptr::null(),
+                        c"443".as_ptr(),
+                        core::ptr::null(),
+                        &mut list,
+                    )
                 };
                 assert_eq!(rc, 0);
                 let mut families = Vec::new();

@@ -189,7 +189,10 @@ pub(crate) fn inset_for(
     full_size: bool,
 ) -> f64 {
     match titled && !fullscreen {
-        true => chrome_height(config, menuless, false, full_size) - hidden_titlebar_height(config, full_size),
+        true => {
+            chrome_height(config, menuless, false, full_size)
+                - hidden_titlebar_height(config, full_size)
+        }
         false => 0.0,
     }
 }
@@ -233,7 +236,10 @@ fn strip_menus(config: Config, revealed: bool, full_size: bool) -> bool {
 /// draws it.
 pub(crate) fn covering_titlebar_height(config: Config, titled: bool, fullscreen: bool) -> f64 {
     match titled && !fullscreen {
-        true => overlaid_titlebar_height(config, titled, fullscreen) + hidden_titlebar_height(config, true),
+        true => {
+            overlaid_titlebar_height(config, titled, fullscreen)
+                + hidden_titlebar_height(config, true)
+        }
         false => 0.0,
     }
 }
@@ -262,11 +268,10 @@ fn rows(config: Config, facts: &Facts) -> (f32, f32) {
         let titlebar = overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32;
         return (titlebar, inset);
     }
-    let titlebar =
-        match config.decorations == Decorations::Client && inset > 0.0 {
-            true => theme.titlebar_height,
-            false => 0.0,
-        };
+    let titlebar = match config.decorations == Decorations::Client && inset > 0.0 {
+        true => theme.titlebar_height,
+        false => 0.0,
+    };
     (titlebar, inset - titlebar)
 }
 
@@ -996,7 +1001,10 @@ pub(crate) fn pump() {
         // still where the window is dragged from, as on a Mac: under the strip, if any, for
         // its whole height, around its buttons.
         let drag_bottom = match overlaid {
-            true => strip_height + overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32,
+            true => {
+                strip_height
+                    + overlaid_titlebar_height(config, facts.titled, facts.fullscreen) as f32
+            }
             false => inset,
         };
         if revealed || drag_bottom <= 0.0 {
@@ -2519,10 +2527,18 @@ mod tests {
         // The host's titlebar stands over the same rows, which then start above the window.
         assert_eq!(covering_titlebar_height(server, true, false), titlebar);
         assert_eq!(covering_titlebar_height(client, true, false), titlebar);
-        assert_eq!(covering_titlebar_height(server, true, true), 0.0, "full screen");
+        assert_eq!(
+            covering_titlebar_height(server, true, true),
+            0.0,
+            "full screen"
+        );
         let server_bare = Config::parse(Some("server"), Some("none"));
         assert_eq!(inset_for(server_bare, true, false, false, true), -titlebar);
-        assert_eq!(inset_for(server_bare, true, false, true, true), 0.0, "full screen");
+        assert_eq!(
+            inset_for(server_bare, true, false, true, true),
+            0.0,
+            "full screen"
+        );
         assert_eq!(inset_for(server_bare, true, false, false, false), 0.0);
     }
 
@@ -2594,7 +2610,11 @@ mod tests {
         assert_eq!(at(200, 14), R::Draggable);
         assert_eq!(at(12, 12), R::Normal, "a window button is a control");
         assert_eq!(at(200, 100), R::Normal, "the content is the guest's");
-        assert_eq!(at(0, 150), R::Normal, "resizing is the band's, outside the window");
+        assert_eq!(
+            at(0, 150),
+            R::Normal,
+            "resizing is the band's, outside the window"
+        );
         assert_eq!(at(200, 1), R::Draggable);
         HIT_MAPS.lock().unwrap().as_mut().unwrap().remove(&key);
     }

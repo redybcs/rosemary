@@ -287,6 +287,7 @@ pub(crate) struct CommandBuffer {
     waits: Vec<(vk::Semaphore, u64)>,
     /// `ROSEMARY_TICK_FPS`: what it takes to draw this frame again.
     drawing: crate::redraw::Drawing,
+    pub(crate) paintings: Vec<crate::neural::Painting>,
     descriptor_pools: Vec<vk::DescriptorPool>,
     /// The sets written from those pools, by layout and contents. A set is
     /// never written again once a draw has used it, so a draw which needs the
@@ -318,8 +319,9 @@ pub(crate) struct CommandBuffer {
     secondary: bool,
     /// Whether that secondary command buffer has been ended.
     secondary_closed: bool,
-    /// `ROSEMARY_PASS_OUT`: attachment readbacks written once the work is done.
-    captures: Vec<crate::capture::Capture>,
+    /// `ROSEMARY_PASS_OUT` and `ROSEMARY_PHOTO`: attachment readbacks written once the work
+    /// is done.
+    pub(crate) captures: Vec<crate::capture::Capture>,
     completion: Arc<CommandCompletion>,
     recording: bool,
     /// The encoder open on it, while the recorder thread has it.
@@ -391,12 +393,21 @@ pub(crate) struct Encoder {
     /// `ROSEMARY_LATE_WARP`: the pass being recorded, if it may be a scene,
     /// and the buffer at its vertex slot 0, where its camera would be.
     late_warp: Option<crate::latewarp::Candidate>,
+    /// What this pass draws, for rays.
+    caught: Option<gpu::rays::Caught>,
+    /// Whether it draws water, for them as well.
+    water: bool,
+    /// Whether nothing this pass draws is to be seen: `ROSEMARY_POTATO`.
+    left_out: bool,
+    /// `ROSEMARY_SHADOW_EVERY`: the shadow map this pass draws, until its first draw tells
+    /// whether that may stay as it is.
+    shadow: Option<vk::Image>,
     late_warp_buffer: Id,
     /// `ROSEMARY_LAMP_SHADOWS`: what a draw of this pass was lit by.
     lit: Option<crate::shade::Lit>,
     /// `ROSEMARY_TICK_FPS`: the buffers at slots 0, where cameras are, and 1,
     /// where the places of bodies are.
-    redraw_buffers: [[Id; 2]; STAGES],
+    redraw_buffers: [[Id; crate::redraw::MOVING_SLOTS.len()]; STAGES],
     /// The buffers at each vertex slot and their offsets, in a pass into a
     /// drawable whose overlay text a control client wants.
     overlay_buffers: Option<Box<[(Id, u64); SLOTS]>>,
@@ -655,7 +666,7 @@ pub(crate) struct ClearColor {
 }
 
 impl CommandBuffer {
-    pub(super) fn retain(&mut self, object: Id) {
+    pub(crate) fn retain(&mut self, object: Id) {
         if !object.is_null() && self.retained_set.insert(object as usize) {
             self.retained.push(OwnedObjcRef::retain(object));
         }
@@ -672,7 +683,9 @@ impl CommandBuffer {
             return;
         };
         // SAFETY: a texture of this crate's.
-        let usage = unsafe { object::body_ref::<Texture>(texture) }.descriptor.usage;
+        let usage = unsafe { object::body_ref::<Texture>(texture) }
+            .descriptor
+            .usage;
         // What a shader wrote is not known, only what it could.
         let shader_writes = usage & gpu::USAGE_SHADER_WRITE != 0;
         match self

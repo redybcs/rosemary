@@ -1,6 +1,6 @@
 //! Keys, mouse buttons and controller inputs that act as others.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// `from:to` pairs separated by commas. A key is its `SDL_Scancode` in decimal, a mouse button
@@ -35,18 +35,31 @@ fn parse_input(text: &str) -> Option<Input> {
     use crate::keycodes::scancode;
     if let Some(button) = text.strip_prefix("mouse") {
         // A button is a bit of SDL's 32-bit mask.
-        return button.parse().ok().filter(|b| (1..=32).contains(b)).map(Input::Mouse);
+        return button
+            .parse()
+            .ok()
+            .filter(|b| (1..=32).contains(b))
+            .map(Input::Mouse);
     }
     if let Some(code) = text.strip_prefix("pad") {
-        return code.parse().ok().filter(|c| pad::is_input(*c)).map(Input::Pad);
+        return code
+            .parse()
+            .ok()
+            .filter(|c| pad::is_input(*c))
+            .map(Input::Pad);
     }
     let key = text.parse().ok()?;
-    ((scancode::A..scancode::LCTRL).contains(&key) && key != scancode::CAPSLOCK).then_some(Input::Key(key))
+    ((scancode::A..scancode::LCTRL).contains(&key) && key != scancode::CAPSLOCK)
+        .then_some(Input::Key(key))
 }
 
 fn parse(value: &str) -> Option<Pairs> {
     let mut map = Pairs::new();
-    for pair in value.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+    for pair in value
+        .split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+    {
         let (from, to) = pair.split_once(':')?;
         let (from, to) = (parse_input(from.trim())?, parse_input(to.trim())?);
         if map.iter().any(|(taken, _)| *taken == from) {
@@ -80,7 +93,13 @@ pub fn act(input: Input, down: bool, typing: bool) -> Input {
     act_with(map(), &mut held(), input, down, typing)
 }
 
-fn act_with(map: &[(Input, Input)], held: &mut Pairs, input: Input, down: bool, typing: bool) -> Input {
+fn act_with(
+    map: &[(Input, Input)],
+    held: &mut Pairs,
+    input: Input,
+    down: bool,
+    typing: bool,
+) -> Input {
     let Some((_, to)) = map.iter().find(|(from, _)| *from == input) else {
         return input;
     };
@@ -105,11 +124,55 @@ pub fn is_held(input: Input) -> bool {
 
 /// The inputs held as something else.
 pub fn held_as_others() -> Pairs {
-    held().iter().filter(|(from, to)| from != to).copied().collect()
+    held()
+        .iter()
+        .filter(|(from, to)| from != to)
+        .copied()
+        .collect()
+}
+
+/// A key that is the runtime's own while Control is held, and what it does.
+static KEPT: OnceLock<(u32, fn())> = OnceLock::new();
+/// Whether it went down like that and was not yet let go.
+static KEPT_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Have `pressed` called when `scancode` goes down with Control, which the program is not to
+/// see. Only the first such key is kept.
+pub fn keep_with_control(scancode: u32, pressed: fn()) {
+    let _ = KEPT.set((scancode, pressed));
+}
+
+/// What the kept key does, if `scancode` is that.
+fn kept(scancode: u32) -> Option<fn()> {
+    KEPT.get()
+        .filter(|(kept, _)| *kept == scancode)
+        .map(|(_, pressed)| *pressed)
+}
+
+/// Whether a press or release of `scancode` is the runtime's and not the program's.
+pub fn keeps(scancode: u32, modifiers: u16, down: bool, repeat: bool) -> bool {
+    let Some(pressed) = kept(scancode) else {
+        return false;
+    };
+    if !down {
+        return KEPT_HELD.swap(false, Ordering::Relaxed);
+    }
+    if !repeat {
+        use crate::keycodes::keymod::{LCTRL, RCTRL};
+        let kept = modifiers & (LCTRL | RCTRL) != 0;
+        KEPT_HELD.store(kept, Ordering::Relaxed);
+        if kept {
+            pressed();
+        }
+    }
+    KEPT_HELD.load(Ordering::Relaxed)
 }
 
 /// Whether the program sees a key as held; `down` tells whether the keyboard's own is.
 pub fn key_held(scancode: u32, down: impl Fn(u32) -> bool) -> bool {
+    if KEPT_HELD.load(Ordering::Relaxed) && kept(scancode).is_some() {
+        return false;
+    }
     match map().is_empty() {
         true => down(scancode),
         false => key_held_with(&held(), scancode, down),
@@ -118,7 +181,10 @@ pub fn key_held(scancode: u32, down: impl Fn(u32) -> bool) -> bool {
 
 fn key_held_with(held: &[(Input, Input)], scancode: u32, down: impl Fn(u32) -> bool) -> bool {
     let key = Input::Key(scancode);
-    let own = held.iter().find(|(from, _)| *from == key).is_none_or(|(_, to)| *to == key);
+    let own = held
+        .iter()
+        .find(|(from, _)| *from == key)
+        .is_none_or(|(_, to)| *to == key);
     (own && down(scancode))
         || held.iter().any(|(from, to)| {
             *to == key
@@ -134,15 +200,20 @@ pub fn own_buttons(mask: u32) -> u32 {
     if map().is_empty() {
         return mask;
     }
-    held().iter().filter(|(from, to)| from != to).fold(mask, |mask, (from, _)| match from {
-        Input::Mouse(button) => mask & !crate::mouse::mask(*button),
-        _ => mask,
-    })
+    held()
+        .iter()
+        .filter(|(from, to)| from != to)
+        .fold(mask, |mask, (from, _)| match from {
+            Input::Mouse(button) => mask & !crate::mouse::mask(*button),
+            _ => mask,
+        })
 }
 
 /// Whether a controller input is mapped, or mapped to.
 pub fn has_pad() -> bool {
-    map().iter().any(|(from, to)| matches!(from, Input::Pad(_)) || matches!(to, Input::Pad(_)))
+    map()
+        .iter()
+        .any(|(from, to)| matches!(from, Input::Pad(_)) || matches!(to, Input::Pad(_)))
 }
 
 /// The controller inputs held by a key or a mouse button, a bit each.
@@ -187,14 +258,32 @@ mod tests {
 
     #[test]
     fn a_map_is_one_input_to_one_input() {
-        assert_eq!(parse("8:9, 9:8"), Some(vec![(Key(8), Key(9)), (Key(9), Key(8))]));
+        assert_eq!(
+            parse("8:9, 9:8"),
+            Some(vec![(Key(8), Key(9)), (Key(9), Key(8))])
+        );
         assert_eq!(
             parse("mouse4:44,8:mouse1,pad0:pad1,pad43:8"),
-            Some(vec![(Mouse(4), Key(44)), (Key(8), Mouse(1)), (Pad(0), Pad(1)), (Pad(43), Key(8))])
+            Some(vec![
+                (Mouse(4), Key(44)),
+                (Key(8), Mouse(1)),
+                (Pad(0), Pad(1)),
+                (Pad(43), Key(8))
+            ])
         );
         assert_eq!(parse(""), Some(vec![]));
         for bad in [
-            "8", "8:9,8:10", "8:224", "225:8", "57:8", "8:9999", "e:f", "mouse0:8", "mouse33:8", "pad26:8", "pad44:8",
+            "8",
+            "8:9,8:10",
+            "8:224",
+            "225:8",
+            "57:8",
+            "8:9999",
+            "e:f",
+            "mouse0:8",
+            "mouse33:8",
+            "pad26:8",
+            "pad44:8",
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
@@ -205,12 +294,16 @@ mod tests {
         let (map, mut held) = ([(Key(8), Key(9)), (Mouse(4), Key(9))], Pairs::new());
         assert_eq!(act_with(&map, &mut held, Key(10), true, false), Key(10));
         assert_eq!(act_with(&map, &mut held, Key(8), true, false), Key(9));
-        assert!(key_held_with(&held, 9, |code| code == 8) && !key_held_with(&held, 8, |code| code == 8));
+        assert!(
+            key_held_with(&held, 9, |code| code == 8) && !key_held_with(&held, 8, |code| code == 8)
+        );
         // Typing began meanwhile.
         assert_eq!(act_with(&map, &mut held, Key(8), false, true), Key(9));
         assert!(held.is_empty());
         assert_eq!(act_with(&map, &mut held, Key(8), true, true), Key(8));
-        assert!(key_held_with(&held, 8, |code| code == 8) && !key_held_with(&held, 9, |code| code == 8));
+        assert!(
+            key_held_with(&held, 8, |code| code == 8) && !key_held_with(&held, 9, |code| code == 8)
+        );
         assert_eq!(act_with(&map, &mut held, Key(8), false, false), Key(8));
         assert_eq!(act_with(&map, &mut held, Mouse(4), true, false), Key(9));
         assert!(key_held_with(&held, 9, |_| false));
@@ -219,12 +312,45 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_key_is_the_programs_without_control() {
+        use crate::keycodes::keymod::{LCTRL, LSHIFT};
+        static PRESSES: AtomicU64 = AtomicU64::new(0);
+        // No other test asks about this key.
+        const KEY: u32 = 69;
+        keep_with_control(KEY, || _ = PRESSES.fetch_add(1, Ordering::Relaxed));
+        let presses = || PRESSES.load(Ordering::Relaxed);
+        assert!(!keeps(KEY, LSHIFT, true, false) && key_held(KEY, |_| true));
+        // Control comes too late, and the program must see its own press end.
+        assert!(!keeps(KEY, LCTRL, true, true) && !keeps(KEY, LCTRL, false, false));
+        assert_eq!(presses(), 0);
+        assert!(keeps(KEY, LCTRL, true, false) && !key_held(KEY, |_| true));
+        assert!(!keeps(KEY + 1, LCTRL, true, false) && key_held(KEY + 1, |_| true));
+        // Control is let go first.
+        assert!(keeps(KEY, 0, true, true) && keeps(KEY, 0, false, false));
+        assert_eq!(presses(), 1);
+        assert!(!keeps(KEY, 0, true, false) && !keeps(KEY, 0, false, false));
+    }
+
+    #[test]
     fn a_controller_input_reads_as_what_is_mapped_to_it() {
         // A and B swapped, the left stick's right half as the right trigger, a key as Y.
         let right = pad::half(crate::gamepad_axis::LEFT_X, false);
         let trigger = pad::half(crate::gamepad_axis::RIGHT_TRIGGER, false);
-        let map = [(Pad(0), Pad(1)), (Pad(1), Pad(0)), (Pad(right), Pad(trigger)), (Key(8), Pad(3))];
-        let own = |code: u8| if code == 0 { 1.0 } else if code == right { 0.25 } else { 0.0 };
+        let map = [
+            (Pad(0), Pad(1)),
+            (Pad(1), Pad(0)),
+            (Pad(right), Pad(trigger)),
+            (Key(8), Pad(3)),
+        ];
+        let own = |code: u8| {
+            if code == 0 {
+                1.0
+            } else if code == right {
+                0.25
+            } else {
+                0.0
+            }
+        };
         assert_eq!(pad_value_with(&map, 0, 0, own), 0.0);
         assert_eq!(pad_value_with(&map, 0, 1, own), 1.0);
         assert_eq!(pad_value_with(&map, 0, right, own), 0.0);

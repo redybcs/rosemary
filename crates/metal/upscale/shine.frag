@@ -7,7 +7,7 @@
 
 #include "lamp.glsl"
 
-layout(binding = 0, r32f) uniform readonly image2D small;
+layout(binding = 0) uniform texture2D small;
 layout(binding = 6, r32ui) uniform readonly uimage2D brightest;
 layout(binding = 7, rgba16f) uniform readonly image2D glow;
 layout(binding = 8) uniform texture2D scene;
@@ -22,6 +22,8 @@ const float RELIEF = 0.05;
 // where that is less than a pixel it is all too small to see.
 const float GRAIN = 0.035;
 const float ROUGH = 0.42;
+// A texture darker than this stands out no more for it: its noise is no relief.
+const float DARKEST = 0.2;
 const float REFLECTS = 0.04;
 const float FADES = 60.0;
 const float GONE = 140.0;
@@ -56,7 +58,7 @@ void main() {
         ivec2 step = ivec2(i & 1, i >> 1);
         ivec2 beside = clamp(first + step, ivec2(0), half_last);
         vec2 near = mix(1.0 - part, part, vec2(step));
-        float there = away_of(imageLoad(small, beside).x);
+        float there = away_of(texelFetch(small, beside, 0).x);
         float weight = near.x * near.y * max(1.0 - abs(there - away) / (0.03 * away + 0.1), 1e-3);
         uint told = imageLoad(brightest, beside).x;
         glows += imageLoad(glow, beside) * weight;
@@ -95,9 +97,18 @@ void main() {
         // By how its own face is turned the slope is laid out, by the round one it is lit.
         rounded = dot(rounded, normal) > 0.0 ? normalize(rounded) : normal;
         vec3 uneven = rounded;
+        // How far what is seen is from one smooth surface: all of it at an edge.
+        float broken = 1.0;
         if (even) {
-            float mean = height(at) + 0.04;
-            vec2 rise = vec2(height(right) - height(left_of), height(above) - height(below)) / (2.0 * mean) * RELIEF * min(grain, 1.0);
+            float middle = height(at);
+            vec4 around = vec4(height(right), height(left_of), height(above), height(below));
+            // Over five, so that no single texel sparkles.
+            float mean = max((middle + dot(around, vec4(1.0))) / 5.0, DARKEST);
+            // What goes up and down again at once is noise, as in hair, and no slope.
+            float noise = (abs(around.x + around.y - 2.0 * middle) + abs(around.z + around.w - 2.0 * middle)) / mean;
+            float calm = 1.0 / (1.0 + 16.0 * noise * noise);
+            broken = 1.0 - calm;
+            vec2 rise = vec2(around.x - around.y, around.z - around.w) / (2.0 * mean) * RELIEF * min(grain, 1.0) * calm;
             vec3 a = cross(up, normal);
             vec3 b = cross(normal, across);
             float turned = max(dot(across, a), 1e-8);
@@ -116,8 +127,9 @@ void main() {
         vec3 half_way = normalize(to - normalize(here));
         float facing = max(dot(uneven, half_way), 1e-3);
         float met = max(dot(to, half_way), 0.0);
-        // As Roblox's own.
-        float rough = ROUGH * ROUGH * ROUGH * ROUGH;
+        // As Roblox's own, but duller where many slopes are in one pixel (Tokuyoshi and
+        // Kaplanyan 2019), or they would flicker.
+        float rough = ROUGH * ROUGH * ROUGH * ROUGH + 0.18 * broken;
         float spread = (facing * rough - facing) * facing + 1.0;
         float gleam = (rough * rough + rough) / (spread * spread * (met * 3.0 + 0.5) * (facing * 0.75 + 0.25));
         float glancing = 1.0 - met;

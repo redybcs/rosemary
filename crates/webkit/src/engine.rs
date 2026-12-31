@@ -581,11 +581,21 @@ fn watch_glib(api: &wpe::Api) {
     }
     let priority = c_int::MAX;
     let mut timeout: c_int = -1;
-    let empty = libc::pollfd { fd: -1, events: 0, revents: 0 };
+    let empty = libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    };
     let mut fds = vec![empty; 16];
     loop {
         let wanted = unsafe {
-            (api.g_main_context_query)(context, priority, &mut timeout, fds.as_mut_ptr(), fds.len() as c_int)
+            (api.g_main_context_query)(
+                context,
+                priority,
+                &mut timeout,
+                fds.as_mut_ptr(),
+                fds.len() as c_int,
+            )
         };
         let wanted = usize::try_from(wanted).unwrap_or(0);
         if wanted <= fds.len() {
@@ -628,7 +638,11 @@ mod glib_watcher {
                     .name("rosemary-glib-watch".into())
                     .spawn(run);
                 spawned.is_ok().then_some(Watcher {
-                    watch: Mutex::new(Watch { fds: Vec::new(), timeout: -1, generation: 0 }),
+                    watch: Mutex::new(Watch {
+                        fds: Vec::new(),
+                        timeout: -1,
+                        generation: 0,
+                    }),
                     changed: Condvar::new(),
                     interrupt,
                 })
@@ -663,12 +677,20 @@ mod glib_watcher {
             let (mut fds, timeout, generation) = {
                 let mut watch = watcher.watch.lock().unwrap_or_else(|e| e.into_inner());
                 while watch.generation == seen {
-                    watch = watcher.changed.wait(watch).unwrap_or_else(|e| e.into_inner());
+                    watch = watcher
+                        .changed
+                        .wait(watch)
+                        .unwrap_or_else(|e| e.into_inner());
                 }
                 (watch.fds.clone(), watch.timeout, watch.generation)
             };
-            fds.push(libc::pollfd { fd: watcher.interrupt, events: libc::POLLIN, revents: 0 });
-            let polled = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+            fds.push(libc::pollfd {
+                fd: watcher.interrupt,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let polled =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             let interrupted = fds.last().is_some_and(|fd| fd.revents & libc::POLLIN != 0);
             if interrupted {
                 let mut drained: u64 = 0;

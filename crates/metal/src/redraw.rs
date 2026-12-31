@@ -23,7 +23,7 @@
 //! it is told once that has been done.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ use static_init::dynamic;
 use crate::encoder::Submission;
 use crate::gpu::Gpu;
 use crate::latewarp::{CAMERA_BYTES, Camera, Mouse};
+use crate::memory::Going;
 
 #[dynamic]
 static RATE: Option<f64> = std::env::var("ROSEMARY_TICK_FPS")
@@ -52,8 +53,44 @@ pub(crate) fn interval() -> Option<Duration> {
     RATE.map(|rate| Duration::from_secs_f64(1.0 / rate))
 }
 
+/// `ROSEMARY_FRAME_GENERATION=1`: draw frames between the program's own just the same, at
+/// whatever rate it makes those by itself.
+///
+/// None is guessed from two pictures, as other ways of this do: each is drawn from what
+/// the program told of its last, so none is held back for the next and the HUD is whole.
+/// It takes as long as a frame does, of time the device has to spare.
+#[dynamic]
+static GENERATES: bool = std::env::var("ROSEMARY_FRAME_GENERATION").is_ok_and(|value| value == "1");
+
 pub(crate) fn on() -> bool {
-    RATE.is_some()
+    RATE.is_some() || *GENERATES
+}
+
+/// Whether to note where bodies are: for DLSS to know how they moved, too.
+pub(crate) fn tracks() -> bool {
+    on() || crate::dlss::requested() || crate::blur::on()
+}
+
+/// How far apart the program makes its frames, in seconds, when nothing holds it to a
+/// rate, and when it began the last.
+static MADE: Mutex<(f32, Option<Instant>)> = Mutex::new((0.016, None));
+
+/// How far apart they may be for [`MADE`], and how much a new one counts.
+const APART: std::ops::RangeInclusive<f32> = 0.001..=0.1;
+const APART_EASING: f32 = 0.1;
+
+fn note_made(began: Instant) {
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let last = made.1.replace(began);
+    let apart = last.map(|last| began.saturating_duration_since(last).as_secs_f32());
+    if let Some(apart) = apart.filter(|apart| APART.contains(apart)) {
+        made.0 += (apart - made.0) * APART_EASING;
+    }
+}
+
+/// Whether there is room between the program's frames for another, at the display's rate.
+fn has_room(apart: Duration, refresh: Option<Duration>) -> bool {
+    refresh.is_none_or(|refresh| apart > refresh * 5 / 4)
 }
 
 /// The program answers a button or key only frames later: one may have begun before it
@@ -63,20 +100,29 @@ pub(crate) fn on() -> bool {
 struct Early {
     /// How many frames are to begin early for the last button or key.
     asked: u8,
+    /// And how many more once the view turned on: the last of a turn shows a frame later.
+    turning: u8,
+    /// How far the mouse was when the last frame began.
+    mouse: [u32; 2],
     /// How many frames may begin early, as of when.
     left: f32,
     as_of: Option<Instant>,
 }
 
-const MOST_EARLY: f32 = 4.0;
-const TO_ANSWER: u8 = 3;
-const EARLY_PER_SECOND: f32 = 20.0;
+const MOST_EARLY: f32 = 12.0;
+const TO_ANSWER: u8 = 10;
+const EARLY_PER_SECOND: f32 = 60.0;
 /// No frame begins sooner than this after the last.
 pub(crate) const SOONEST: Duration = Duration::from_millis(4);
+/// Nor than this while the view turns: what is missing at the edge is as wide as it turns
+/// in one.
+const SOONEST_TURNING: Duration = Duration::from_millis(2);
 
 static EARLY: (Mutex<Early>, Condvar) = (
     Mutex::new(Early {
         asked: 0,
+        turning: 0,
+        mouse: [0; 2],
         left: MOST_EARLY,
         as_of: None,
     }),
@@ -100,6 +146,39 @@ impl Early {
 pub(crate) fn pressed() {
     if on() && *ON_INPUT {
         EARLY.0.lock().unwrap_or_else(|e| e.into_inner()).asked = TO_ANSWER;
+        EARLY.1.notify_all();
+    }
+}
+
+/// Radians the view may turn past what the program last drew before it is to draw anew:
+/// it draws nothing of what was outside, and a frame drawn again would show that missing.
+const UNSEEN_TURN: f32 = 0.035;
+/// Frames after the last such until all of a turn is drawn.
+const TO_SETTLE: u8 = 2;
+
+/// As many steps of the mouse turn it by that, or zero while that is not known.
+static UNSEEN_STEPS: AtomicU32 = AtomicU32::new(0);
+
+/// Frames begun since that was told: with some, no camera that the mouse turns was drawn of
+/// late, as in a menu.
+static UNTOLD: AtomicU32 = AtomicU32::new(0);
+
+fn turned_unseen(from: [u32; 2]) -> bool {
+    if !*ON_INPUT || UNTOLD.load(Ordering::Relaxed) > 8 {
+        return false;
+    }
+    let most = UNSEEN_STEPS.load(Ordering::Relaxed) as f32;
+    let [yaw, pitch] = steps(crate::latewarp::odometer(), from);
+    most > 0.0 && yaw.hypot(pitch) > most
+}
+
+/// The mouse moved and turns the view.
+pub(crate) fn mouse_moved() {
+    if !on() || !*ON_INPUT || UNSEEN_STEPS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let early = EARLY.0.lock().unwrap_or_else(|e| e.into_inner());
+    if turned_unseen(early.mouse) {
         EARLY.1.notify_all();
     }
 }
@@ -191,27 +270,46 @@ pub(crate) fn wait_until(due: Instant, soonest: Instant) {
     let mut early = EARLY.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let now = Instant::now();
+        let turned = turned_unseen(early.mouse);
         let hurried = early.asked > 0 && early.affords(now);
         if now >= due {
             // The program may have begun this before it was given what came.
             if !hurried {
                 early.asked = 0;
             }
+            early.turning = if turned { TO_SETTLE } else { 0 };
             break;
         }
-        if hurried && now >= soonest {
-            early.left -= 1.0;
-            early.asked -= 1;
+        let turning = turned || early.turning > 0;
+        let soonest = match turning {
+            true => soonest - (SOONEST - SOONEST_TURNING),
+            false => soonest,
+        };
+        if (hurried || turning) && now >= soonest {
+            // A turn is over soon, and is not counted: all of it is to be seen.
+            early.turning = match turned {
+                true => TO_SETTLE,
+                false => early.turning.saturating_sub(1),
+            };
+            if hurried {
+                early.left -= 1.0;
+                early.asked -= 1;
+            }
             crate::latewarp::note_early();
             break;
         }
-        let until = if hurried { soonest.min(due) } else { due };
+        let until = match hurried || turning {
+            true => soonest.min(due),
+            false => due,
+        };
         early = EARLY
             .1
             .wait_timeout(early, until.saturating_duration_since(now))
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
+    early.mouse = crate::latewarp::odometer();
+    UNTOLD.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Queries of a command buffer's timestamps for a frame drawn again: when it
@@ -276,6 +374,20 @@ impl Block {
         })
     }
 
+    /// As [`Self::camera_at`], for what may be bones.
+    ///
+    /// # Safety
+    /// As there.
+    pub(crate) unsafe fn bones_at(
+        at: *mut u8,
+        length: usize,
+        device: (vk::Buffer, u64),
+        copied: bool,
+    ) -> Option<Self> {
+        // SAFETY: the caller's.
+        unsafe { Self::bodies_at(at, length.min(BONES_BYTES), device, copied) }
+    }
+
     fn floats(&self) -> &[f32] {
         // SAFETY: mapped, aligned memory of this length, as `at` was promised.
         unsafe { std::slice::from_raw_parts(self.at as *const f32, self.length / 4) }
@@ -300,6 +412,8 @@ struct Writer {
     times: vk::QueryPool,
     /// Pools of queries the frame counts samples with, each time anew.
     counts: Vec<vk::QueryPool>,
+    /// See [`crate::profile::Profile::again`].
+    timed: Option<(vk::QueryPool, Vec<u32>)>,
 }
 
 impl Writer {
@@ -307,6 +421,7 @@ impl Writer {
         gpu: &'static Gpu,
         times: vk::QueryPool,
         counts: Vec<vk::QueryPool>,
+        timed: Option<(vk::QueryPool, Vec<u32>)>,
     ) -> Result<Self, vk::Result> {
         let device = &gpu.device;
         let pool = vk::CommandPoolCreateInfo::default()
@@ -329,6 +444,7 @@ impl Writer {
                     fence,
                     times,
                     counts,
+                    timed,
                 }),
                 Err(error) => {
                     device.destroy_command_pool(pool, None);
@@ -377,6 +493,11 @@ impl Writer {
             for pool in &self.counts {
                 let all = crate::gpu::OCCLUSION_QUERIES;
                 device.cmd_reset_query_pool(self.commands, *pool, 0, all);
+            }
+            if let Some((pool, slots)) = &self.timed {
+                for slot in slots {
+                    device.cmd_reset_query_pool(self.commands, *pool, *slot, 2);
+                }
             }
             if self.times != vk::QueryPool::null() {
                 let count = TIMES.end - TIMES.start;
@@ -459,8 +580,16 @@ const AXES: std::ops::Range<usize> = 8..12;
 /// Bodies' places in the world, as a frame gives them to its vertex shader: a
 /// run of three rows of four floats each, the last of a row how far along it.
 const PLACE_FLOATS: usize = 12;
+/// Roblox draws many of a kind at once by a place for each, with its size, colour and
+/// so on after it: so many floats in all, and at most 73 of them.
+const INSTANCE_FLOATS: usize = 28;
 /// The most of a buffer searched for them.
-const PLACES_BYTES: usize = 4096;
+const PLACES_BYTES: usize = 73 * INSTANCE_FLOATS * 4;
+/// Someone drawn by one such place bends by bones beside it, each a place of three rows
+/// from there: so many at most.
+const BONES_BYTES: usize = 72 * PLACE_FLOATS * 4;
+/// The vertex slots of a frame's constants, of bodies' places and of their bones.
+pub(crate) const MOVING_SLOTS: [usize; 3] = [0, 1, 10];
 /// A body or camera that went further than this in one frame was put there.
 const LEAP: f32 = 5.0;
 /// A camera whose step changed by this much was put there, unless it goes on so.
@@ -468,21 +597,72 @@ const PUT: f32 = 1.0;
 /// A body whose axes changed by more than this in one frame is another one.
 const SPIN: f32 = 0.35;
 
-/// How many floats at the start of `floats` are places.
-fn places(floats: &[f32]) -> usize {
-    let placed = |place: &&Place| {
-        let rows = place.as_chunks::<4>().0;
-        let along = |a: usize, b: usize| (0..3).map(|i| rows[a][i] * rows[b][i]).sum::<f32>();
-        place.iter().all(|value| value.is_finite())
-            && (0..3).all(|row| (along(row, row) - 1.0).abs() < 0.02)
-            && [(0, 1), (0, 2), (1, 2)]
-                .iter()
-                .all(|&(a, b)| along(a, b).abs() < 0.02)
-            && rows.iter().any(|row| row[3].abs() > 1.0)
+/// The places `floats` begins with, each by where it is: one after another, or each at
+/// the start of an instance.
+fn places(floats: &[f32]) -> impl Iterator<Item = (usize, &Place)> {
+    let place = |at: usize| floats.get(at..)?.first_chunk::<PLACE_FLOATS>();
+    let placed =
+        |place: &&Place| rigid(place) && position(place).iter().any(|along| along.abs() > 1.0);
+    let next = |at: usize| place(at).filter(placed).is_some();
+    let apart = match !next(PLACE_FLOATS) && next(INSTANCE_FLOATS) {
+        true => INSTANCE_FLOATS,
+        false => PLACE_FLOATS,
     };
-    let (all, _) = floats.as_chunks::<PLACE_FLOATS>();
-    all.iter().take_while(placed).count() * PLACE_FLOATS
+    (0..)
+        .step_by(apart)
+        .map_while(move |at| Some((at, place(at).filter(placed)?)))
 }
+
+/// Whether its axes are as long as one and square to each other.
+fn rigid(place: &Place) -> bool {
+    let rows = place.as_chunks::<4>().0;
+    let along = |a: usize, b: usize| (0..3).map(|i| rows[a][i] * rows[b][i]).sum::<f32>();
+    place.iter().all(|value| value.is_finite())
+        && (0..3).all(|row| (along(row, row) - 1.0).abs() < 0.02)
+        && [(0, 1), (0, 2), (1, 2)]
+            .iter()
+            .all(|&(a, b)| along(a, b).abs() < 0.02)
+}
+
+/// The bones `floats` begins with.
+fn bones(floats: &[f32]) -> Vec<Place> {
+    let all = floats.as_chunks::<PLACE_FLOATS>().0;
+    all.iter().copied().take_while(rigid).collect()
+}
+
+/// Bones that lie together in memory, and how each bends.
+struct Bent {
+    places: Vec<Place>,
+    limbs: Vec<Limb>,
+}
+
+/// How `now` goes on from the bones a frame before, which were `was`: `None` if those are
+/// someone else's. What someone wears bends with them, bone by bone.
+fn bend(now: &[Place], was: &Bent, pace: f32, hurried: bool) -> Option<Vec<Limb>> {
+    let apart = |(a, b): (&Place, &Place)| (length(minus(position(a), position(b))), spun(a, b));
+    let same = now.len() == was.places.len()
+        && now
+            .iter()
+            .zip(&was.places)
+            .map(apart)
+            .all(|(far, spun)| far < BONE_STEP && spun <= SPIN);
+    if !same {
+        return None;
+    }
+    if hurried {
+        return Some(was.limbs.clone());
+    }
+    let still = ([0.0; 3], [0.0; 3], 0.0);
+    let limb = |((now, then), limb): ((&Place, &Place), &Limb)| {
+        let seen = Swing::between(now, then, still).map(Swing::default(), |v, _| v * pace);
+        limb.next(seen)
+    };
+    let places = now.iter().zip(&was.places).zip(&was.limbs);
+    Some(places.map(limb).collect())
+}
+
+/// Studs a bone may go in a frame beside the body it is in.
+const BONE_STEP: f32 = 1.0;
 
 type Vector = [f32; 3];
 type Place = [f32; PLACE_FLOATS];
@@ -510,8 +690,9 @@ struct Motion {
     /// What it turns about.
     centre: Vector,
     went: Vector,
-    /// Radians it turned by, about the world's up.
+    /// Radians it goes on turning by, about the world's up, and those it did turn by.
     yaw: f32,
+    seen_yaw: f32,
     /// It turns with the camera, so with the mouse and not on by itself.
     with_camera: bool,
     /// How far off the frame before had it when this one took over: where it
@@ -524,6 +705,8 @@ struct Motion {
     yaw_rate: f32,
     /// It is held before the camera, as a hand is in first person.
     held: bool,
+    /// How it goes was read, not told from where it was.
+    read: bool,
 }
 
 /// What is held is nearer to the camera than this, or turns as it does: an
@@ -587,7 +770,11 @@ struct Sorted<'a> {
 
 impl<'a> Sorted<'a> {
     fn new(places: &'a [Place]) -> Self {
-        let mut order: Vec<usize> = (0..places.len()).collect();
+        Self::only(places, (0..places.len()).collect())
+    }
+
+    /// Of just some of them.
+    fn only(places: &'a [Place], mut order: Vec<usize>) -> Self {
         order.sort_unstable_by(|&a, &b| places[a][3].total_cmp(&places[b][3]));
         Self { places, order }
     }
@@ -619,15 +806,17 @@ fn moving(
     eye: Vector,
     going: impl Fn(usize) -> bool,
 ) -> Vec<Vec<usize>> {
-    let still = |place: &Place| {
+    let still = |(index, place): (usize, &Place)| {
         // Less than anyone could see from where the camera is.
         let least = (UNSEEN_STEP * length(minus(position(place), eye))).max(1e-4);
-        before
-            .near(position(place), least)
-            .any(|at| spun(place, &before.places[at]) < least && !going(at))
+        let same = |at: usize| spun(place, &before.places[at]) < least && !going(at);
+        // Most are drawn in the order they were.
+        before.places.get(index).is_some_and(|was| {
+            length(minus(position(was), position(place))) <= least && same(index)
+        }) || before.near(position(place), least).any(same)
     };
-    let mut left: Vec<bool> = now.iter().map(|place| !still(place)).collect();
-    let sorted = Sorted::new(now);
+    let mut left: Vec<bool> = now.iter().enumerate().map(|at| !still(at)).collect();
+    let sorted = Sorted::only(now, (0..now.len()).filter(|&at| left[at]).collect());
     let mut bodies = Vec::new();
     for first in 0..now.len() {
         if !std::mem::take(&mut left[first]) {
@@ -651,6 +840,101 @@ struct Way {
     same: Vec<(usize, Vector, usize)>,
     went: Vector,
     centre: Vector,
+    /// How far it goes and turns in a frame, where the program says so.
+    goes: Option<(Vector, f32)>,
+    /// Which body memory says it is.
+    of: Option<u64>,
+}
+
+/// How far the `body` among `now` goes in `seconds` by what is `going`, if any of that is
+/// a part of it: which may be a little further by now than it was drawn.
+fn goes(
+    now: &[Place],
+    (of, body): (Option<u64>, &[usize]),
+    going: &[Going],
+    seconds: f32,
+) -> Option<(Vector, f32)> {
+    /// So many of its parts tell.
+    const TELLING_PARTS: usize = 8;
+    if going.is_empty() {
+        return None;
+    }
+    let some = body.iter().step_by(body.len().div_ceil(TELLING_PARTS));
+    let near: Vec<&Going> = some
+        .filter_map(|&part| {
+            let far = |going: &&Going| length(minus(going.at, position(&now[part])));
+            let its = |going: &&Going| of.is_none_or(|of| going.body == of);
+            let near = going
+                .iter()
+                .filter(its)
+                .min_by(|a, b| far(a).total_cmp(&far(b)))?;
+            let further = 1.5 * seconds * length(near.speed);
+            (!near.sent && far(&near) < 0.05 + further).then_some(near)
+        })
+        .collect();
+    (!near.is_empty()).then(|| {
+        let speed = middle(near.iter().map(|going| going.speed));
+        let turn = median(near.iter().map(|going| going.turn).collect());
+        (speed.map(|v| v * seconds), turn * seconds)
+    })
+}
+
+/// Which body memory says something is, if it does, and its parts.
+type Body = (Option<u64>, Vec<usize>);
+
+/// The `body` among `now` as the bodies it is, where what is `going` tells of more than
+/// one: two who stand close move apart all the same. What is worn goes with the nearest.
+/// A frame is `seconds` long.
+fn apart(now: &[Place], body: Vec<usize>, going: &[Going], seconds: f32) -> Vec<Body> {
+    /// So many of what goes tell how long ago it was drawn.
+    const TELLING: usize = 32;
+    let ends = |least: bool| -> Vector {
+        std::array::from_fn(|axis| {
+            let along = body.iter().map(|&part| position(&now[part])[axis]);
+            match least {
+                true => along.fold(f32::INFINITY, f32::min) - 1.0,
+                false => along.fold(f32::NEG_INFINITY, f32::max) + 1.0,
+            }
+        })
+    };
+    let (first, last) = (ends(true), ends(false));
+    let within = |v: Vector| (0..3).all(|axis| (first[axis]..=last[axis]).contains(&v[axis]));
+    let among: Vec<&Going> = going.iter().filter(|going| within(going.at)).collect();
+    if among.iter().all(|going| going.body == among[0].body) {
+        return vec![(among.first().map(|going| going.body), body)];
+    }
+    // All of it went on since it was drawn, for as long: by how long most of it lies on
+    // something that was.
+    let was = |going: &Going, ago: f32| -> Vector {
+        std::array::from_fn(|axis| going.at[axis] - going.speed[axis] * ago)
+    };
+    let telling = || among.iter().step_by(among.len().div_ceil(TELLING));
+    let off = |ago: f32| -> f32 {
+        let nearest = |at: Vector| {
+            let far = body
+                .iter()
+                .map(|&part| length(minus(at, position(&now[part]))));
+            far.fold(f32::INFINITY, f32::min)
+        };
+        telling().map(|going| nearest(was(going, ago))).sum()
+    };
+    let ago = (0..=6)
+        .map(|quarter| quarter as f32 * 0.25 * seconds)
+        .map(|ago| (off(ago), ago))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(0.0, |(_, ago)| ago);
+    let were: Vec<(Vector, u64)> = among.iter().map(|g| (was(g, ago), g.body)).collect();
+    let mut bodies: Vec<Body> = Vec::new();
+    for part in body {
+        let far = |(at, _): &&(Vector, u64)| length(minus(*at, position(&now[part])));
+        let of = were.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+        let of = of.map(|(_, body)| *body);
+        match bodies.iter_mut().find(|(body, _)| *body == of) {
+            Some((_, parts)) => parts.push(part),
+            None => bodies.push((of, vec![part])),
+        }
+    }
+    bodies
 }
 
 /// A step of this much of how far off it is, is some hundredths of a pixel.
@@ -738,6 +1022,8 @@ fn way(now: &[Place], body: &[usize], before: &Sorted, went: &[Motion]) -> Optio
         went: middle(steady.iter().map(|(_, gone)| *gone)),
         centre: middle(same.iter().map(|&(part, ..)| position(&now[part]))),
         same,
+        goes: None,
+        of: None,
     })
 }
 
@@ -768,6 +1054,17 @@ fn motion(
             yaw * camera.pace,
         ),
     };
+    // What stands by its speed and moves all the same is moved by something else.
+    let read = way
+        .goes
+        .filter(|goes| was.read || length(goes.0) + goes.1.abs() > 0.0);
+    let went = read.map_or(went, |goes| goes.0);
+    // A game may set how something stands, and what is read is not how that turns.
+    let alike = |turn: f32| (turn - turned).abs() < 0.5 * turn.abs().max(turned.abs());
+    let turned = match read {
+        Some((_, turn)) if alike(turn) => turn,
+        _ => turned,
+    };
     let turning = camera.yaw.abs() > LEAST_TURN;
     let turns_too = (yaw - camera.yaw).abs() < 0.25 * camera.yaw.abs();
     let mut motion = Motion {
@@ -775,8 +1072,10 @@ fn motion(
         // Exactly as the camera, or it would shake before it.
         went: if followed { camera.went } else { went },
         yaw: turned,
+        seen_yaw: yaw,
         with_camera: followed && turning && turns_too,
         held: false,
+        read: read.is_some(),
         ..Motion::default()
     };
     // Held, it goes as the camera does, or stands before it if neither goes.
@@ -840,11 +1139,14 @@ fn motion(
     let (yaw_off, _) = off(&motion, before.moment, camera.moment);
     if yaw_off.abs() < MOST_TURN_EASED && !motion.held {
         let (soon, _) = off(&motion, before.soon, camera.soon);
-        (motion.yaw_off, motion.yaw_rate) = (yaw_off, glide(yaw_off, soon, EASING));
+        (motion.yaw_off, motion.yaw_rate) = (yaw_off, glide(yaw_off, soon, camera.moment.easing));
     }
     let (_, is) = off(&motion, before.moment, camera.moment);
     let (_, soon) = off(&motion, before.soon, camera.soon);
-    let easing = if motion.held { QUICK_EASING } else { EASING };
+    let easing = match motion.held {
+        true => QUICK_EASING,
+        false => camera.moment.easing,
+    };
     (motion.off, motion.off_rate) = eased(is, soon, easing);
     motion
 }
@@ -987,6 +1289,23 @@ struct Limb {
 /// A limb may swing this much more or less from one frame to the next.
 const SWING_CHANGE: f32 = 0.15;
 
+impl Limb {
+    /// The limb a frame later, that was `seen` to swing so.
+    fn next(&self, seen: Swing) -> Self {
+        let was = self.seen;
+        let change = seen.map(was, |a, b| a - b).size();
+        let sure = change < SWING_CHANGE.max(seen.size().max(was.size()) / 2.0);
+        Self {
+            seen,
+            // What it did over the last frame, and as it changed since.
+            on: match sure && was != Swing::default() {
+                true => seen.map(was, |a, b| a + (a - b) / 2.0),
+                false => Swing::default(),
+            },
+        }
+    }
+}
+
 /// How `part` moves beside its body, which went this `way` and has this `motion`.
 fn limb(
     part: &Place,
@@ -1017,11 +1336,20 @@ fn limb(
             }
         });
     }
-    // Too soon after the last, nothing may have moved yet.
+    let body = (way.centre, way.went, motion.seen_yaw);
+    // Too soon after the last to tell how it swings: it goes on as it did.
     if camera.hurried {
-        return Limb::default();
+        return before
+            .near(minus(position(part), body.1), 1.0)
+            .map(|then| {
+                let was = &before.places[then];
+                let far = length(minus(minus(position(part), body.1), position(was)));
+                (far + spun(part, was), then)
+            })
+            .filter(|(unlike, _)| *unlike <= SPIN)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or_else(Limb::default, |(_, then)| limbs[then]);
     }
-    let body = (way.centre, way.went, motion.yaw / pace);
     before
         .near(minus(position(part), body.1), 1.0)
         .filter(|&then| spun(part, &before.places[then]) <= SPIN)
@@ -1029,20 +1357,10 @@ fn limb(
             let seen = Swing::between(part, &before.places[then], body)
                 .map(Swing::default(), |v, _| v * pace);
             let was = limbs[then].seen;
-            (seen.map(was, |a, b| a - b).size(), seen, was)
+            (seen.map(was, |a, b| a - b).size(), seen, then)
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or_else(Limb::default, |(change, seen, was)| {
-            let sure = change < SWING_CHANGE.max(seen.size().max(was.size()) / 2.0);
-            Limb {
-                seen,
-                // What it did over the last frame, and as it changed since.
-                on: match sure && was != Swing::default() {
-                    true => seen.map(was, |a, b| a + (a - b) / 2.0),
-                    false => Swing::default(),
-                },
-            }
-        })
+        .map_or_else(Limb::default, |(_, seen, then)| limbs[then].next(seen))
 }
 
 /// What a command buffer that draws a frame has shown of it so far.
@@ -1059,9 +1377,95 @@ pub(crate) struct Drawing {
     cameras: Vec<Block>,
     /// By buffer and offset.
     bodies: crate::hash::FastMap<(vk::Buffer, u64), Block>,
+    /// In the order they were drawn, which is much the same from frame to frame.
+    bones: Vec<Block>,
     /// The scene's camera, how far the mouse was when it was set, and the
     /// drawable the frame goes into.
     pub(crate) frame: Option<(Camera, [u32; 2], vk::Image)>,
+    /// `ROSEMARY_DLSS`: what that is told of the frame.
+    pub(crate) told: Vec<Told>,
+    /// How bodies moved in it, once that was asked for.
+    pub(crate) movers: Option<Vec<Mover>>,
+    /// Its commands made what the next frame uses, so they are not to run again.
+    pub(crate) once: bool,
+    /// `ROSEMARY_DLSS5`: which of the runs goes on from the scene once that is painted.
+    pub(crate) painted: Option<(usize, crate::neural::Replay)>,
+}
+
+/// See [`crate::dlss::Told`], whose buffer the command buffer keeps.
+pub(crate) struct Told {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) was: Option<Camera>,
+    pub(crate) movers: Vec<Mover>,
+}
+
+/// What DLSS is told of a frame each time that is drawn: where the camera and bodies are
+/// by then, and where they were in the picture shown before the frame.
+struct Telling {
+    block: Block,
+    was: Option<Camera>,
+    /// And how each goes on.
+    movers: Vec<(Mover, Motion, Swing)>,
+}
+
+/// A frame as it was drawn last: its camera, and where bodies were by then that the
+/// program had elsewhere.
+struct Drawn {
+    number: u64,
+    at: Instant,
+    camera: Camera,
+    places: Vec<(Place, Place)>,
+}
+
+impl Telling {
+    /// Of the frame of this `number`, as it is drawn at `moment` from `camera`.
+    fn now(&self, number: u64, camera: &Camera, moment: Moment) -> Vec<f32> {
+        /// Of the last frame, and of the one before, which may be drawn a last time after.
+        static DRAWN: Mutex<[Option<Drawn>; 2]> = Mutex::new([None, None]);
+        let place = |(mover, motion, swing): &(Mover, Motion, Swing)| {
+            carried(&swing.on(&mover.now, moment.ahead), motion, moment)
+        };
+        let places: Vec<_> = self.movers.iter().map(|m| (m.0.now, place(m))).collect();
+        let now = Instant::now();
+        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let at = (number % 2) as usize;
+        let before = drawn[1 - at].as_ref().filter(|b| b.number + 1 == number);
+        let since = |drawn: Option<&Drawn>, then: fn(&Mover) -> Place, was: Option<Camera>| {
+            let was_at = |place: Place| {
+                let known = drawn.and_then(|d| d.places.iter().find(|(then, _)| *then == place));
+                known.map_or(place, |(_, drawn)| *drawn)
+            };
+            let both = self.movers.iter().zip(&places);
+            let movers: Vec<_> = both
+                .map(|((mover, ..), (_, now))| Mover {
+                    now: *now,
+                    was: was_at(then(mover)),
+                })
+                .collect();
+            let was = was.map(|was| drawn.map_or(was, |drawn| drawn.camera));
+            let was = was.unwrap_or(*camera);
+            let seconds = drawn.map_or(usual(), |drawn| now.saturating_duration_since(drawn.at));
+            crate::dlss::told(camera, &was, &movers, seconds.as_secs_f32())
+        };
+        let mut told = since(before, |mover| mover.was, self.was);
+        // What is painted goes on from what was last, also if that was this same frame.
+        if crate::neural::requested() {
+            let last = drawn[at].as_ref().filter(|last| last.number == number);
+            let painted = match last {
+                Some(_) => since(last, |mover| mover.now, Some(*camera)),
+                None => told.clone(),
+            };
+            told.resize(crate::dlss::MOVED_BYTES / 4, 0.0);
+            told.extend(painted);
+        }
+        drawn[at] = Some(Drawn {
+            number,
+            at: now,
+            camera: *camera,
+            places,
+        });
+        told
+    }
 }
 
 /// The program's last frame, to tell how things move.
@@ -1074,6 +1478,13 @@ struct Before {
     /// Of each of the places.
     motions: Vec<Motion>,
     limbs: Vec<Limb>,
+    bent: Vec<Bent>,
+    /// The cameras of the last while and when their frames began, the newest last.
+    cameras: VecDeque<(Camera, Instant)>,
+    /// For [`control::bodies`]: which body each is by memory, one of its parts, how many it
+    /// has, and whether the camera follows it.
+    seen: Vec<(Option<u64>, usize, usize, bool)>,
+    every: Duration,
 }
 
 /// Seconds in which most of what a guess was wrong by is made up for.
@@ -1081,6 +1492,10 @@ struct Before {
 /// A new frame is never quite where the last was carried to, and going there
 /// at once would shake the picture at the program's own rate.
 const EASING: f32 = 0.03;
+/// What goes faster or slower all at once by more than this a second sets off or stops,
+/// and does so for this long as far as is seen.
+const SETS_OFF: f32 = 4.0;
+const SETTING_OFF: Duration = Duration::from_millis(80);
 /// As that, for what the program works out anew for every frame, and evenly: where the
 /// camera points, how far it magnifies, and what is held before it.
 const QUICK_EASING: f32 = 0.008;
@@ -1117,6 +1532,8 @@ struct View {
     /// by keys or a scene of its own, and what of that it goes on by.
     turned: [f32; 2],
     turns: [f32; 2],
+    /// How much older its turn is, in frames, when a game eases it.
+    turn_age: f32,
     /// How far the camera goes in a frame, but for its turning.
     moved: Vector,
     /// By which power of e it magnified in a frame, and does in the next.
@@ -1129,6 +1546,11 @@ struct View {
     /// When it took over from the frame before, and how far off that was then:
     /// where it was, and its yaw and pitch.
     since: Instant,
+    /// [`EASING`], or less of it where the program's frames come sooner and what it follows
+    /// sets off, for that to be seen.
+    easing: f32,
+    /// When it last did.
+    set_off: Option<Instant>,
     off: Vector,
     turn_off: [f32; 2],
     /// As [`Motion::off_rate`].
@@ -1165,6 +1587,8 @@ impl Easing {
 struct Moment {
     /// In frames.
     ahead: f32,
+    /// As [`View::easing`], and by that.
+    easing: f32,
     off: Easing,
     /// By [`QUICK_EASING`].
     quick: Easing,
@@ -1198,7 +1622,8 @@ impl View {
         let eased = now.saturating_duration_since(self.since).as_secs_f32();
         let mut moment = Moment {
             ahead: ahead.clamp(-0.5, 1.75),
-            off: Easing::after(eased, EASING),
+            easing: self.easing,
+            off: Easing::after(eased, self.easing),
             quick: Easing::after(eased, QUICK_EASING),
             camera_yaw: 0.0,
             from: self.camera,
@@ -1218,7 +1643,7 @@ impl View {
             let since = mouse.reading[axis].wrapping_sub(self.odometer[axis]) as i32 as f32;
             self.gains.map_or(0.0, |gains| {
                 gains[axis] * (since + mouse.behind[axis] + self.unused[axis])
-            }) + self.turns[axis] * moment.ahead
+            }) + self.turns[axis] * (moment.ahead + self.turn_age)
                 + moment.quick.left(self.turn_off[axis], self.turn_rate[axis])
         });
         if [yaw, pitch] != [0.0; 2] {
@@ -1257,7 +1682,7 @@ impl View {
             let is = self.at(now + SOON * i as u32, mouse).0;
             minus(was[i].position, is.position)
         });
-        (self.off, self.off_rate) = eased(off, soon, EASING);
+        (self.off, self.off_rate) = eased(off, soon, self.easing);
         let [off, soon] = [0, 1].map(|i| {
             let is = self.at(now + SOON * i as u32, mouse).0;
             (was[i].fy / is.fy).ln()
@@ -1370,7 +1795,14 @@ impl Orbit {
     /// Look for what `camera`, which has just taken this `step`, orbits among
     /// bodies by their centres and how each went, and say which it is once that
     /// is sure.
-    fn see(&mut self, camera: &Camera, step: Step, bodies: &[(Vector, Vector)]) -> Option<usize> {
+    /// A frame that came too soon after the last may show nobody move.
+    fn see(
+        &mut self,
+        camera: &Camera,
+        step: Step,
+        bodies: &[(Vector, Vector)],
+        hurried: bool,
+    ) -> Option<usize> {
         let near = |centre: &Vector| match self.body {
             Some((was, _)) => length(minus(*centre, was)),
             None => 0.0,
@@ -1387,7 +1819,7 @@ impl Orbit {
                     .unwrap()
             });
         let Some((body, (centre, went), at)) = seen else {
-            self.unseen += 1;
+            self.unseen += u32::from(!hurried);
             if self.unseen >= UNSEEN {
                 self.lose();
             }
@@ -1491,6 +1923,16 @@ struct Turning {
     gains: Option<[f32; 2]>,
     /// How far the mouse was where the camera had been turned to.
     used: [u32; 2],
+    /// How often of late it had not turned by what it was given a while before, from 0 to
+    /// 1, and whether that is because a game eases it: then the mouse does not tell where it
+    /// is by now.
+    unlike: f32,
+    eased: bool,
+    /// How far it turned over the last while, and the mouse moved, in radians and steps: what
+    /// one turns it by, near enough, also where a game eases it.
+    far: [f32; 2],
+    /// Where the mouse was for the frames of the last while, the newest last.
+    lately: VecDeque<(Instant, [u32; 2])>,
 }
 
 /// So many frames are kept, to agree.
@@ -1503,6 +1945,10 @@ const NO_TURN: f32 = 2e-4;
 fn steps(now: [u32; 2], then: [u32; 2]) -> [f32; 2] {
     std::array::from_fn(|axis| now[axis].wrapping_sub(then[axis]) as i32 as f32)
 }
+
+/// A camera later than this behind the mouse is eased: Roblox's own was 36 ms late at 60
+/// frames a second, and one that is eased 95.
+const EASED: Duration = Duration::from_millis(60);
 
 impl Turning {
     /// What a step turned it by about `axis` in most of the last frames, and how many
@@ -1536,6 +1982,36 @@ impl Turning {
         self.given.clear();
         self.given.push_back(given);
         self.used = given;
+        self.lately.clear();
+    }
+
+    /// Tell whether a game eases it, of which [`Self::see`] said that `left` was not the
+    /// mouse's doing.
+    fn judge(&mut self, left: [f32; 2], began: Instant) {
+        let Some(&given) = self.given.back() else {
+            return;
+        };
+        self.lately.push_back((began, given));
+        // With fewer of the program's frames in that time it is late by more.
+        let long = EASED.max(usual() * 3);
+        let old = |(at, _): &(Instant, _)| began.saturating_duration_since(*at) > long * 2;
+        while self.lately.front().is_some_and(old) {
+            self.lately.pop_front();
+        }
+        // By how far it turned sideways only: up and down it stops at a limit.
+        let since = |then: [u32; 2]| steps(given, then)[0].abs();
+        // Where the mouse was that long ago.
+        let ago = |(at, _): &&(Instant, _)| began.saturating_duration_since(*at) >= long;
+        let Some(&(_, then)) = self.lately.iter().rev().find(ago) else {
+            return;
+        };
+        if since(then) < 2.0 * TELLING_STEPS {
+            return;
+        }
+        let unlike = since(self.used) > since(then) || left[0].abs() > NO_TURN;
+        self.unlike += (f32::from(unlike) - self.unlike) / 16.0;
+        // A gun that kicks or is raised is unlike it for some frames, and no more.
+        self.eased = self.unlike > if self.eased { 0.1 } else { 0.5 };
     }
 
     /// The camera `turned` by this many radians of yaw and pitch for a frame, for which
@@ -1638,7 +2114,17 @@ static BEFORE: Mutex<Option<Before>> = Mutex::new(None);
 
 /// How long the program's frames are apart.
 fn usual() -> Duration {
-    interval().unwrap_or(Duration::from_millis(16))
+    interval().unwrap_or_else(|| {
+        Duration::from_secs_f32(MADE.lock().unwrap_or_else(|e| e.into_inner()).0)
+    })
+}
+
+/// How much longer or shorter than usual a frame took that began `every` after the last,
+/// as what to multiply its steps by; and whether it came too soon to tell how things go.
+fn paced(every: Duration) -> (f32, bool) {
+    let usual = usual();
+    let pace = usual.as_secs_f32() / every.clamp(usual / 2, usual * 3).as_secs_f32();
+    (pace, every < usual * 3 / 4)
 }
 
 /// How the frame after `before` goes on from there, by now: one seen by
@@ -1651,7 +2137,7 @@ fn follow(
     places: Vec<Place>,
     (began, now): (Instant, Instant),
     (mouse, gains): (&Mouse, Option<Option<[f32; 2]>>),
-    readings: &[[u32; 2]],
+    (readings, going): (&[[u32; 2]], &[Going]),
 ) -> Before {
     let mut orbit = before.map(|before| before.orbit).unwrap_or_default();
     let mut turning = before
@@ -1665,6 +2151,7 @@ fn follow(
         gains: gains.flatten(),
         turned: [0.0; 2],
         turns: [0.0; 2],
+        turn_age: 0.0,
         moved: [0.0; 3],
         zoomed: 0.0,
         zooms: 0.0,
@@ -1672,11 +2159,18 @@ fn follow(
         zoom_rate: 0.0,
         began,
         since: now,
+        easing: EASING,
+        set_off: None,
         off: [0.0; 3],
         turn_off: [0.0; 2],
         off_rate: [0.0; 3],
         turn_rate: [0.0; 2],
     };
+    let mut cameras = before
+        .filter(|before| !camera.cut_from(&before.view.camera))
+        .map(|before| before.cameras.clone())
+        .unwrap_or_default();
+    let (mut told, mut apart_by) = (Vec::new(), Duration::ZERO);
     let mut motions = vec![Motion::default(); places.len()];
     let mut limbs = vec![Limb::default(); places.len()];
     let before = before.filter(|before| !camera.cut_from(&before.view.camera));
@@ -1684,16 +2178,21 @@ fn follow(
         let was = &before.view.camera;
         let usual = usual();
         let every = began.saturating_duration_since(before.view.began);
-        let pace = usual.as_secs_f32() / every.clamp(usual / 2, usual * 3).as_secs_f32();
         // Too soon after the last to tell how things go: they go on as they did.
-        let hurried = every < usual * 3 / 4;
+        let (pace, hurried) = paced(every);
         // Nor may it have moved its bodies yet: its camera is carried on, and who
         // ran before it stays there.
-        let going = |at: usize| hurried && before.motions[at].went != [0.0; 3];
+        let was_going = |at: usize| hurried && before.motions[at].went != [0.0; 3];
         let sorted = Sorted::new(&before.places);
-        let ways: Vec<(Vec<usize>, Way)> = moving(&places, &sorted, camera.position, going)
+        let ways: Vec<(Vec<usize>, Way)> = moving(&places, &sorted, camera.position, was_going)
             .into_iter()
-            .filter_map(|body| way(&places, &body, &sorted, &before.motions).map(|way| (body, way)))
+            .flat_map(|body| apart(&places, body, going, usual.as_secs_f32()))
+            .filter_map(|(of, body)| {
+                let mut way = way(&places, &body, &sorted, &before.motions)?;
+                way.of = of;
+                way.goes = goes(&places, (of, &body), going, usual.as_secs_f32());
+                Some((body, way))
+            })
             .collect();
         let bodies: Vec<_> = ways.iter().map(|(_, way)| (way.centre, way.went)).collect();
         let step = Step {
@@ -1707,19 +2206,44 @@ fn follow(
             .is_some_and(|last| length(minus(step.position, last.position)) > PUT);
         orbit.learn(step);
         let yaw = crate::latewarp::wrap_angle(facing(camera.right) - facing(was.right));
-        let followed = orbit.see(&camera, step, &bodies);
+        let followed = orbit.see(&camera, step, &bodies, hurried);
         view.stands = orbit.stands();
         let [back, right] = view.stands;
         let moved: Vector =
             std::array::from_fn(|i| step.position[i] - back * step.back[i] - right * step.right[i]);
+        // One that came too soon after the last still tells how the camera goes, by one
+        // that is long enough ago, where there are several such: after one alone what it follows
+        // may not have moved yet.
+        let since =
+            |(_, at): &&(Camera, Instant)| began.saturating_duration_since(*at) >= usual * 3 / 4;
+        let since = cameras.iter().rev().find(since).filter(|_| hurried);
+        let several = |&(_, at): &(Camera, Instant)| began.saturating_duration_since(at) < usual;
+        let since = since.filter(|_| cameras.iter().rev().nth(1).is_some_and(several));
+        let since = since.map(|(camera, at)| (camera, paced(began.duration_since(*at)).0));
         if length(moved) <= LEAP {
             // Who runs forward runs where the camera looks.
             let then = about_up(before.view.moved, yaw);
-            let moved = moved.map(|v| v * pace);
-            view.moved = match hurried || put && length(minus(moved, then)) > PUT {
+            let raw = moved;
+            let moved: Vector = match since {
+                Some((from, pace)) => std::array::from_fn(|i| {
+                    let turned = back * (camera.back[i] - from.back[i])
+                        + right * (camera.right[i] - from.right[i]);
+                    (camera.position[i] - from.position[i] - turned) * pace
+                }),
+                None => moved.map(|v| v * pace),
+            };
+            view.moved = match hurried && since.is_none() || put && length(minus(moved, then)) > PUT
+            {
                 true => then,
                 false => evened(moved, then),
             };
+            // It goes as who it follows does, if it did so far.
+            if let Some(way) = followed.map(|at| &ways[at].1)
+                && let Some((goes, _)) = way.goes
+                && length(minus(raw, way.went)) < 0.05
+            {
+                view.moved = goes;
+            }
         }
         let turned = [
             crate::latewarp::wrap_angle(camera.yaw() - was.yaw()),
@@ -1732,10 +2256,43 @@ fn follow(
         }
         if let Some(usual) = gains {
             alone = turning.see(odometer, turned, usual, readings);
-            view.gains = turning.gains;
-            view.unused = steps(odometer, turning.used);
+            turning.judge(alone, began);
+            let moved = steps(odometer, before.view.odometer);
+            for (far, by) in turning.far.iter_mut().zip([turned, moved]) {
+                *far = *far * 0.98 + by[0].hypot(by[1]);
+            }
+            if turning.eased {
+                alone = turned;
+                view.gains = None;
+            } else {
+                view.gains = turning.gains;
+                view.unused = steps(odometer, turning.used);
+            }
         }
-        if hurried {
+        // And so with how it turns, where that is not the mouse's doing.
+        let eased = gains.is_some() && turning.eased;
+        let since = if eased {
+            // Each eased turn is as of the frame before. A single early frame
+            // gives a poor speed, so measure over at least half a usual frame.
+            view.turn_age = every.div_duration_f32(usual).min(1.25) - 0.5;
+            let past = cameras.iter().rev();
+            past.clone()
+                .zip(past.skip(1))
+                .find_map(|((from, _), (_, at))| {
+                    let span = before.view.began.saturating_duration_since(*at);
+                    (span >= usual / 2).then(|| (from, usual.div_duration_f32(span)))
+                })
+        } else {
+            since.filter(|_| view.gains.is_none())
+        };
+        let (too_soon, alone, turning_pace) = match since {
+            Some((from, pace)) => {
+                let yaw = crate::latewarp::wrap_angle(camera.yaw() - from.yaw());
+                (false, [yaw, camera.pitch() - from.pitch()], pace)
+            }
+            None => (hurried, alone, pace),
+        };
+        if too_soon {
             (view.turned, view.turns) = (before.view.turned, before.view.turns);
             for axis in 0..2 {
                 // It has stopped, or it would have gone on by some.
@@ -1744,12 +2301,17 @@ fn follow(
                 }
             }
         } else {
-            view.turned = alone.map(|turned| turned * pace);
+            view.turned = alone.map(|turned| turned * turning_pace);
             view.turns = std::array::from_fn(|axis| {
                 let (now, then) = (view.turned[axis], before.view.turned[axis]);
+                // One of several that came soon differs little from the last, and is measured
+                // over much the same while.
+                if since.is_some() && !eased {
+                    return before.view.turns[axis] + (now - before.view.turns[axis]) * 0.3;
+                }
                 // It goes on where it did much the same the frame before.
                 match (now - then).abs() <= now.abs().max(then.abs()) / 2.0 {
-                    true if before.view.turns[axis] != 0.0 => {
+                    true if !eased && before.view.turns[axis] != 0.0 => {
                         before.view.turns[axis] + (now - before.view.turns[axis]) * 0.5
                     }
                     true => now,
@@ -1773,6 +2335,15 @@ fn follow(
                 let on = before.view.turns[axis] / pace;
                 alone[axis].abs() > KICK && (alone[axis] - on).abs() > KICK
             });
+        let changed = length(minus(view.moved, before.view.moved));
+        view.set_off = match changed > SETS_OFF * usual.as_secs_f32() {
+            true => Some(began),
+            false => before.view.set_off,
+        };
+        let lately = |at: Instant| began.saturating_duration_since(at) < SETTING_OFF;
+        if view.set_off.is_some_and(lately) {
+            view.easing = EASING * every.div_duration_f32(usual).clamp(0.2, 1.0);
+        }
         view.take_over(&before.view, now, mouse, kicked);
         let then = Then {
             places: &before.places,
@@ -1790,6 +2361,13 @@ fn follow(
             moment: view.at(now, mouse).1,
             soon: view.at(now + SOON, mouse).1,
         };
+        apart_by = every;
+        if control::requested() {
+            let of = ways.iter().enumerate();
+            told.extend(
+                of.map(|(i, (body, way))| (way.of, body[0], body.len(), followed == Some(i))),
+            );
+        }
         for (i, (body, way)) in ways.iter().enumerate() {
             let motion = motion(&places, way, then, &sorted, seen, followed == Some(i));
             for &part in body {
@@ -1799,6 +2377,10 @@ fn follow(
         }
         crate::latewarp::note_eased(length(view.off), view.turn_off, every > usual * 5 / 4);
     }
+    if cameras.len() == 16 {
+        cameras.pop_front();
+    }
+    cameras.push_back((camera, began));
     Before {
         number,
         view,
@@ -1807,7 +2389,108 @@ fn follow(
         places,
         motions,
         limbs,
+        bent: Vec::new(),
+        cameras,
+        seen: told,
+        every: apart_by,
     }
+}
+
+/// Tell a client of `ROSEMARY_CONTROL_SOCKET` how what `frame` shows moves.
+fn tell(frame: &Before, going: &[Going]) {
+    use control::bodies::{Bodies, Followed, Other, tell};
+    /// Bodies by what memory calls them, in the order they were seen.
+    static KNOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let known = &mut *KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let second = 1.0 / usual().as_secs_f32();
+    let seen = frame.seen.iter().find(|(.., followed)| *followed);
+    let followed = seen.map(|&(_, part, ..)| Followed {
+        place: frame.motions[part].centre,
+        speed: frame.motions[part].went.map(|v| v * second),
+        turn: frame.motions[part].yaw * second,
+    });
+    let mut others = Vec::new();
+    for &(of, part, parts, followed) in &frame.seen {
+        let Some(of) = of.filter(|_| !followed) else {
+            continue;
+        };
+        let id = known
+            .iter()
+            .position(|body| *body == of)
+            .unwrap_or_else(|| {
+                known.push(of);
+                known.len() - 1
+            });
+        let motion = &frame.motions[part];
+        others.push(Other {
+            id: id as u32,
+            speed: length(motion.went) * second,
+            turn: motion.yaw * second,
+            off: length(motion.off),
+            parts: parts as u32,
+            sent: going.iter().any(|going| going.body == of && going.sent),
+        });
+    }
+    tell(Bodies {
+        time: 0,
+        frame: frame.number,
+        every: frame.every.as_secs_f32() * 1000.0,
+        eased: frame.turning.eased,
+        camera_off: length(frame.view.off),
+        camera_turn_off: frame.view.turn_off[0]
+            .hypot(frame.view.turn_off[1])
+            .to_degrees(),
+        followed,
+        others,
+    });
+}
+
+/// The bones of a frame, each by how it goes on from `before`, `pace` as in [`paced`].
+fn bent(now: Vec<Vec<Place>>, before: &[Bent], (pace, hurried): (f32, bool)) -> Vec<Bent> {
+    let mut on = 0;
+    now.into_iter()
+        .map(|places| {
+            // Where the last was found, on from there: someone may have come or gone.
+            let limbs = (0..before.len()).find_map(|step| {
+                let at = (on + step) % before.len();
+                let limbs = bend(&places, &before[at], pace, hurried)?;
+                on = at + 1;
+                Some(limbs)
+            });
+            let limbs = limbs.unwrap_or_else(|| vec![Limb::default(); places.len()]);
+            Bent { places, limbs }
+        })
+        .collect()
+}
+
+/// Where part of a body is and where it was, for a shader to tell what moved there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Mover {
+    pub(crate) now: Place,
+    pub(crate) was: Place,
+}
+
+/// So many of them, the nearest first.
+pub(crate) const MOVERS: usize = 64;
+
+/// What moved since the places `before`, seen from `eye`.
+fn movers(now: &[Place], before: &[Place], eye: Vector) -> Vec<Mover> {
+    let sorted = Sorted::new(before);
+    let went = vec![Motion::default(); before.len()];
+    let far = |mover: &Mover| length(minus(position(&mover.now), eye));
+    let mut movers: Vec<_> = moving(now, &sorted, eye, |_| false)
+        .iter()
+        .filter_map(|body| way(now, body, &sorted, &went))
+        .flat_map(|way| way.same)
+        .map(|(part, _, then)| Mover {
+            now: now[part],
+            was: before[then],
+        })
+        .collect();
+    movers.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    movers.truncate(MOVERS);
+    movers
 }
 
 impl Drawing {
@@ -1818,21 +2501,54 @@ impl Drawing {
     }
 
     pub(crate) fn note_bodies(&mut self, block: Block) {
-        if self.running {
+        if self.running || !on() {
             self.bodies.insert((block.buffer, block.offset), block);
         }
     }
 
+    pub(crate) fn note_bones(&mut self, block: Block) {
+        if self.running && !self.bones.contains(&block) {
+            self.bones.push(block);
+        }
+    }
+
+    /// How bodies moved since the frame before, as `camera` sees them, for DLSS.
+    pub(crate) fn movers(&mut self, camera: &Camera) -> Vec<Mover> {
+        static LAST: Mutex<(Vec<Place>, Option<Camera>)> = Mutex::new((Vec::new(), None));
+        let mut known = crate::hash::FastMap::default();
+        let bodies = match on() {
+            true => self.bodies.clone(),
+            false => std::mem::take(&mut self.bodies),
+        };
+        for block in bodies.values() {
+            for (_, place) in places(block.floats()) {
+                known.insert(place.map(f32::to_bits), *place);
+            }
+        }
+        let now: Vec<Place> = known.into_values().collect();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = last
+            .1
+            .replace(*camera)
+            .is_none_or(|was| camera.cut_from(&was));
+        let before = std::mem::replace(&mut last.0, now);
+        match cut {
+            true => Vec::new(),
+            false => movers(&last.0, &before, camera.position),
+        }
+    }
+
     /// The frame this drew, to be drawn again.
-    /// `times` are its command buffer's timestamps, and `counts` the pools of
-    /// queries it counts samples with.
+    /// `times` are its command buffer's timestamps, `counts` the pools of
+    /// queries it counts samples with, and `timed` those its passes are timed with.
     pub(crate) fn hold(
         self,
         gpu: &'static Gpu,
         times: vk::QueryPool,
         counts: Vec<vk::QueryPool>,
+        timed: Option<(vk::QueryPool, Vec<u32>)>,
     ) -> Option<Held> {
-        let (camera, odometer, image) = self.frame?;
+        let (camera, odometer, image) = self.frame.filter(|_| !self.once)?;
         if self.runs.is_empty() || !self.drawn.contains(&image) {
             crate::gpu::report_once(
                 "Frames are not drawn again: their last pass goes on from what cannot be",
@@ -1849,6 +2565,13 @@ impl Drawing {
             crate::gpu::report_once("Frames are not drawn again: no camera found in their buffers");
             return None;
         }
+        // Held or not, for how far apart they are to be known.
+        if RATE.is_none() {
+            note_made(Instant::now());
+            if !has_room(usual(), crate::latewarp::refresh_interval()) {
+                return None;
+            }
+        }
         let (drawable, began) = crate::present::hold(image).or_else(|| {
             crate::gpu::report_once("Frames are not drawn again: their drawable is gone");
             None
@@ -1860,10 +2583,8 @@ impl Drawing {
         // Runs may go on into one another, so each place once.
         let mut found = BTreeMap::new();
         for block in self.bodies.values().filter(|block| block.buffer == written) {
-            let floats = block.floats();
-            let run = floats[..places(floats)].as_chunks::<PLACE_FLOATS>().0;
-            for (at, place) in run.iter().enumerate() {
-                let bytes = at * PLACE_FLOATS * 4;
+            for (at, place) in places(block.floats()) {
+                let bytes = at * 4;
                 let block = Block {
                     at: block.at + bytes,
                     length: PLACE_FLOATS * 4,
@@ -1891,16 +2612,54 @@ impl Drawing {
         let now = Instant::now();
         let began = began.unwrap_or(now);
         let (mouse, gains) = (crate::latewarp::mouse(), crate::latewarp::turning());
-        let frame = follow(
+        let going = crate::memory::going();
+        let mut frame = follow(
             before.as_ref(),
             number,
             (camera, odometer),
             places,
             (began, now),
             (&mouse, gains),
-            &crate::latewarp::readings(),
+            (&crate::latewarp::readings(), &going),
         );
+        if control::requested() {
+            tell(&frame, &going);
+        }
+        let [turned, moved] = frame.turning.far;
+        let unseen = match gains.is_some() && turned > 0.0 {
+            true => (UNSEEN_TURN * moved / turned) as u32,
+            false => 0,
+        };
+        UNSEEN_STEPS.store(unseen, Ordering::Relaxed);
+        UNTOLD.store(0, Ordering::Relaxed);
         let view = frame.view;
+        let bones: Vec<Block> = self
+            .bones
+            .into_iter()
+            .filter(|block| block.buffer == written)
+            .collect();
+        let taken = before
+            .as_ref()
+            .map(|before| paced(began.saturating_duration_since(before.view.began)));
+        frame.bent = bent(
+            bones
+                .iter()
+                .map(|block| self::bones(block.floats()))
+                .collect(),
+            before.as_ref().map_or(&[], |before| &before.bent),
+            taken.unwrap_or((1.0, false)),
+        );
+        let bones = bones
+            .into_iter()
+            .zip(&frame.bent)
+            .filter(|(_, bent)| bent.limbs.iter().any(|limb| limb.on != Swing::default()))
+            .map(|(block, bent)| {
+                let length = size_of_val(bent.places.as_slice());
+                let swings = bent.places.iter().zip(&bent.limbs);
+                let swings = swings.map(|(place, limb)| (*place, limb.on)).collect();
+                (Block { length, ..block }, swings)
+            })
+            .collect();
         let bodies = blocks
             .into_iter()
             .map(|(block, at)| {
@@ -1915,25 +2674,55 @@ impl Drawing {
                 *motion != Motion::default() || *swing != Swing::default()
             })
             .collect();
+        let telling = self.told.into_iter().map(|told| {
+            let goes = |mover: Mover| {
+                let at = known.get(&mover.now.map(f32::to_bits));
+                at.map_or((mover, Motion::default(), Swing::default()), |&at| {
+                    (mover, frame.motions[at], frame.limbs[at].on)
+                })
+            };
+            Telling {
+                block: Block {
+                    at: 0,
+                    length: crate::dlss::MOVED_BYTES,
+                    buffer: told.buffer,
+                    offset: 0,
+                    copied: true,
+                },
+                was: told.was,
+                movers: told.movers.into_iter().map(goes).collect(),
+            }
+        });
+        let telling = telling.collect();
         *last = Some(frame);
         drop(last);
-        let writer = Writer::new(gpu, times, counts);
-        let back = Writer::new(gpu, vk::QueryPool::null(), Vec::new());
+        let writer = Writer::new(gpu, times, counts, timed);
+        let back = Writer::new(gpu, vk::QueryPool::null(), Vec::new(), None);
         let held = Held {
             gpu,
             runs: self.runs,
+            painted: self.painted,
             view,
             cameras,
             bodies,
+            bones,
+            telling,
+            eyes: {
+                let (image, format, size) = crate::present::image_of(drawable);
+                crate::stereo::eyes(gpu, image, format, size)
+            },
             drawable,
             number,
+            held_at: Instant::now(),
             writer: std::mem::ManuallyDrop::new(writer.ok()?),
             back: std::mem::ManuallyDrop::new(back.ok()?),
         };
         held.back.write(held.as_left()).ok()?;
         // The program's own showing of it is from the newest camera too, or it
-        // would step back from the last one drawn between.
-        held.writer.write(held.now()).ok()?;
+        // would step back from the last one drawn between. Aimed at now it would stand
+        // still for a refresh, and the next go twice as far.
+        let late = *UNTIL_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        held.writer.write(held.after(0, late)).ok()?;
         Some(held)
     }
 }
@@ -2058,15 +2847,22 @@ pub(crate) struct Held {
     gpu: &'static Gpu,
     /// See [`Drawing::runs`]; never empty.
     runs: Vec<vk::CommandBuffer>,
+    painted: Option<(usize, crate::neural::Replay)>,
     view: View,
     /// Where the camera is, and what the program wrote there.
     cameras: Vec<(Block, Vec<f32>)>,
     /// Where bodies' places are, what the program wrote, and how each moved
     /// since the frame before.
     bodies: Vec<(Block, Place, Motion, Swing)>,
+    /// And their bones, all that lie together.
+    bones: Vec<(Block, Vec<(Place, Swing)>)>,
+    telling: Vec<Telling>,
+    /// `ROSEMARY_STEREO`: what draws it twice.
+    eyes: Option<crate::stereo::Eyes>,
     /// Held, as [`crate::present::hold`] holds it.
     drawable: usize,
     number: u64,
+    held_at: Instant,
     /// Dropped by [`Held::run`], once what it wrote is done with.
     writer: std::mem::ManuallyDrop<Writer>,
     /// As that, for what the program wrote: see [`RESTORE`].
@@ -2119,13 +2915,36 @@ impl Held {
             .bodies
             .iter()
             .map(|(block, place, ..)| (block, place.to_vec()));
-        cameras.chain(bodies)
+        let bones = self.bones.iter().map(|(block, bones)| {
+            let as_left = bones.iter().flat_map(|(place, _)| *place);
+            (block, as_left.collect())
+        });
+        cameras.chain(bodies).chain(bones)
     }
 
     /// What to write for the frame as it would be now: the camera, then what
-    /// lies beside it.
-    fn now(&self) -> impl Iterator<Item = (&Block, Vec<f32>)> {
-        let (camera, moment) = self.view.at(Instant::now(), &crate::latewarp::mouse());
+    /// lies beside it. For `eye`, if there are two.
+    fn now(&self, eye: usize) -> impl Iterator<Item = (&Block, Vec<f32>)> {
+        self.after(eye, 0.0)
+    }
+
+    /// As [`Self::now`], so many seconds from now.
+    fn after(&self, eye: usize, seconds: f32) -> impl Iterator<Item = (&Block, Vec<f32>)> {
+        let mut mouse = crate::latewarp::mouse();
+        for (behind, speed) in mouse.behind.iter_mut().zip(crate::latewarp::velocity()) {
+            *behind += speed * seconds;
+        }
+        let then = Instant::now() + Duration::from_secs_f32(seconds);
+        let (camera, moment) = self.view.at(then, &mouse);
+        if crate::motion_log::on() {
+            let followed = self.followed(moment);
+            crate::motion_log::drawn(self.number, &camera, moment.ahead, followed);
+        }
+        // Without what puts both side by side there is one, in the middle.
+        let camera = match &self.eyes {
+            Some(_) => crate::stereo::eye(&camera, eye),
+            None => camera,
+        };
         let cameras = self
             .cameras
             .iter()
@@ -2137,7 +2956,39 @@ impl Held {
                 let place = swing.on(place, moment.ahead);
                 (block, carried(&place, motion, moment).to_vec())
             });
-        cameras.chain(bodies)
+        let bones = self.bones.iter().map(move |(block, bones)| {
+            let bend = |(place, swing): &(Place, Swing)| swing.on(place, moment.ahead);
+            (block, bones.iter().flat_map(bend).collect())
+        });
+        let telling = self.telling.iter().map(move |telling| {
+            let told = telling.now(self.number, &camera, moment);
+            (&telling.block, told)
+        });
+        cameras.chain(bodies).chain(bones).chain(telling)
+    }
+
+    /// `ROSEMARY_STEREO`: what shows its first drawing, which is one eye's alone, to both.
+    pub(crate) fn stereo_first(&self) -> Option<vk::CommandBuffer> {
+        self.eyes.as_ref().map(|eyes| eyes.put[0])
+    }
+
+    /// Where who the camera orbits is at `moment`: the middle of all that moves
+    /// as one there.
+    fn followed(&self, moment: Moment) -> Option<Vector> {
+        let (camera, [back, right]) = (&self.view.camera, self.view.stands);
+        let pivot = std::array::from_fn(|i| {
+            camera.position[i] - back * camera.back[i] - right * camera.right[i]
+        });
+        let off = |motion: &Motion| length(minus(motion.centre, pivot));
+        let (_, _, nearest, _) = self
+            .bodies
+            .iter()
+            .filter(|(_, _, motion, _)| !motion.held && off(motion) < HELD)
+            .min_by(|a, b| off(&a.2).total_cmp(&off(&b.2)))?;
+        let parts = self.bodies.iter().filter(|b| b.2.centre == nearest.centre);
+        Some(middle(parts.map(|(_, place, motion, _)| {
+            position(&carried(place, motion, moment))
+        })))
     }
 
     /// Show it as it is drawn by now, trying for `long`: the window may be busy
@@ -2152,6 +3003,9 @@ impl Held {
         }
         *LAST_SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         crate::latewarp::note_redraw();
+        crate::motion_log::shown(self.number);
+        let (image, _, size) = crate::present::image_of(self.drawable);
+        crate::motion_clip::shown(self.gpu, image, size);
         true
     }
 
@@ -2159,6 +3013,11 @@ impl Held {
     /// It is done with being drawn the first time.
     /// `told` is whether the program knows that.
     fn run(&mut self, told: bool) {
+        {
+            let took = self.held_at.elapsed().as_secs_f32().min(0.01);
+            let mut usual = UNTIL_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            *usual += (took - *usual) * 0.1;
+        }
         let writer = &self.writer;
         let current =
             || self.current() && (told || !waited_for()) && !STOPPED.load(Ordering::Acquire);
@@ -2171,26 +3030,44 @@ impl Held {
         };
         let mut shown_once = false;
         // Held to fewer frames than this holds it to, it is to do less.
-        let limited = crate::present::paced_at() > interval();
-        if let (Some(refresh), Some(interval)) = (crate::latewarp::refresh_interval(), interval())
+        let limited = RATE.is_some() && crate::present::paced_at() > interval();
+        let interval = usual();
+        if let Some(refresh) = crate::latewarp::refresh_interval()
             && !limited
         {
             // It was drawn in place of a frame between, which would now be late.
             let last = *LAST_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-            if last.is_none_or(|last| last.elapsed() >= refresh) {
+            // Of two eyes it is neither.
+            if self.eyes.is_none() && last.is_none_or(|last| last.elapsed() >= refresh) {
                 shown_once |= self.show(refresh / 2);
             }
             let mut next = tick_after(Instant::now(), refresh);
             let frame: Vec<_> = std::iter::once(writer.commands)
                 .chain(self.runs.iter().copied())
                 .collect();
-            while next < deadline(interval) && current() {
+            // The writer's commands are ahead of the runs.
+            let painted = self.painted.as_ref().map(|(at, _)| at + 1);
+            // For each eye, with what puts it into its half at the end.
+            let frames: Vec<_> = match &self.eyes {
+                Some(eyes) => eyes.put.map(|put| [&frame[..], &[put]].concat()).into(),
+                None => vec![frame],
+            };
+            'ticks: while next < deadline(interval) && current() {
                 sleep_while(current, next);
                 next = tick_after(next.max(Instant::now()), refresh);
-                if writer.write(self.now()).is_err()
-                    || !self.gpu.submit_again(&frame, writer.fence, current)
-                {
-                    break;
+                for (eye, frame) in frames.iter().enumerate() {
+                    if eye > 0 && self.gpu.wait(writer.fence).is_err() {
+                        return;
+                    }
+                    let (scene, rest) = frame.split_at(painted.unwrap_or(frame.len()));
+                    let again = || self.painted.as_ref().map(|(_, replay)| replay.again());
+                    if writer.write(self.now(eye)).is_err()
+                        || !self
+                            .gpu
+                            .submit_again_in_two(scene, rest, writer.fence, current, again)
+                    {
+                        break 'ticks;
+                    }
                 }
                 // Behind it on the queue, so it need not be waited for first.
                 shown_once |= self.show(refresh / 2);
@@ -2240,6 +3117,10 @@ fn tick_after(now: Instant, refresh: Duration) -> Instant {
 
 /// When a frame was last shown.
 static LAST_SHOWN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Seconds from when a frame is held until it can be shown the first time, as the last few
+/// had it: the device draws all of it then.
+static UNTIL_SHOWN: Mutex<f32> = Mutex::new(0.0);
 
 static WAITING: (Mutex<VecDeque<Submission>>, Condvar) =
     (Mutex::new(VecDeque::new()), Condvar::new());
@@ -2422,7 +3303,25 @@ mod tests {
             press();
             early += u32::from(begun(Duration::ZERO) < long / 2);
         }
-        assert!((8..=17).contains(&early), "{early}");
+        let most = MOST_EARLY + 0.6 * EARLY_PER_SECOND;
+        assert!(
+            (most / 2.0..=most + 2.0).contains(&(early as f32)),
+            "{early}"
+        );
+
+        // Turned past what was drawn, it begins at once, and so do two more.
+        EARLY.0.lock().unwrap().asked = 0;
+        UNSEEN_STEPS.store(100, Ordering::Relaxed);
+        UNTOLD.store(0, Ordering::Relaxed);
+        let mouse = |by: u32| crate::latewarp::odometer().map(|at| at.wrapping_sub(by));
+        EARLY.0.lock().unwrap().mouse = mouse(50);
+        assert!(begun(Duration::ZERO) >= long, "it is all drawn");
+        EARLY.0.lock().unwrap().mouse = mouse(200);
+        for _ in 0..3 {
+            assert!(begun(Duration::ZERO) < long / 2);
+        }
+        assert!(begun(Duration::ZERO) >= long, "the turn is over");
+        UNSEEN_STEPS.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -2483,6 +3382,7 @@ mod tests {
         let camera = looking(0.0, [0.0, 100.0, 0.0]);
         Moment {
             ahead,
+            easing: EASING,
             off: Easing { off, glide: 0.0 },
             quick: Easing { off, glide: 0.0 },
             camera_yaw,
@@ -2595,7 +3495,7 @@ mod tests {
                 places,
                 (at(ms), at(taken)),
                 (&mouse(taken), Some(Some([GAIN, -GAIN]))),
-                &[],
+                (&[], &[]),
             ));
             on = on.max(taken);
         }
@@ -2626,6 +3526,46 @@ mod tests {
         let (strayed, uneven) = run(|s| 0.8 * (s * 4.0).sin(), true);
         eprintln!("and pressing buttons: strayed {strayed}, uneven {uneven}");
         assert!(strayed < 0.15 && uneven < 0.003, "{strayed} {uneven}");
+    }
+
+    /// A game has its camera swing about someone nobody sees, and begins its frames early as
+    /// long as that goes on: how far what is drawn is from where the game has it.
+    #[test]
+    fn a_camera_does_not_drift_off_through_early_frames() {
+        let start = Instant::now();
+        let at = |ms: f32| start + Duration::from_secs_f32(ms / 1000.0);
+        let mouse = Mouse {
+            reading: [0; 2],
+            behind: [0.0; 2],
+        };
+        let swung = |ms: f32| {
+            let yaw = 5.0 * (ms - 480.0).max(0.0) / 1000.0;
+            let from = about_up([0.0, 1.5, 12.0], yaw);
+            looking(yaw, [from[0], 4.5, from[2]])
+        };
+        let mut last: Option<Before> = None;
+        let (mut ms, mut on, mut off) = (0.0f32, 0.0f32, 0.0f32);
+        for number in 0..100u64 {
+            ms += if number < 30 { 16.0 } else { 4.0 };
+            let taken = ms + 2.0;
+            while let Some(frame) = last.as_ref().filter(|_| on < taken) {
+                let drawn = frame.view.at(at(on), &mouse).0.position;
+                off = off.max(length(minus(drawn, swung(ms).position)));
+                on += 2.0;
+            }
+            last = Some(follow(
+                last.as_ref(),
+                number,
+                (swung(ms), [0; 2]),
+                Vec::new(),
+                (at(ms), at(taken)),
+                (&mouse, None),
+                (&[], &[]),
+            ));
+        }
+        // It goes 60 studs a second.
+        eprintln!("early frames: off by at most {off}");
+        assert!(off < 1.5, "{off}");
     }
 
     /// Who runs, turning as `yaw` has it, with arms and legs that swing twice a second:
@@ -2697,7 +3637,7 @@ mod tests {
                 parts(ms),
                 (at(ms), at(taken)),
                 (&mouse, None),
-                &[],
+                (&[], &[]),
             ));
             on = on.max(taken);
         }
@@ -2713,6 +3653,102 @@ mod tests {
             }
         }
         worst
+    }
+
+    /// The mouse swings, and a game's camera follows it bit by bit: how unevenly what is
+    /// drawn between turns from one refresh to the next, against how fast it goes.
+    #[test]
+    fn a_camera_a_game_eases_is_even() {
+        const GAIN: f32 = 2e-5;
+        let start = Instant::now();
+        let at = |ms: f32| start + Duration::from_secs_f32(ms / 1000.0);
+        let mouse = |ms: f32| [(16000.0 * (ms * 0.005).sin()) as i32 as u32, 0u32];
+        let (mut last, mut on, mut eased) = (None::<Before>, 0.0f32, 0.0f32);
+        let mut shown = Vec::new();
+        for number in 0..400u64 {
+            let ms = 16.0 * number as f32;
+            let taken = ms + 4.0;
+            while let Some(frame) = last.as_ref().filter(|_| on < taken) {
+                let mouse = Mouse {
+                    reading: mouse(on),
+                    behind: [0.0; 2],
+                };
+                shown.push((on, frame.view.at(at(on), &mouse).0.yaw()));
+                on += 2.0;
+            }
+            let to = mouse(ms)[0] as i32 as f32 * GAIN;
+            eased += (to - eased) * 0.16;
+            let readings: Vec<_> = (0..64)
+                .rev()
+                .map(|ago| mouse(ms - 2.0 * ago as f32))
+                .collect();
+            last = Some(follow(
+                last.as_ref(),
+                number,
+                (looking(eased, [0.0, 5.0, 0.0]), mouse(ms)),
+                Vec::new(),
+                (at(ms), at(taken)),
+                (
+                    &Mouse {
+                        reading: mouse(taken),
+                        behind: [0.0; 2],
+                    },
+                    Some(Some([GAIN, -GAIN])),
+                ),
+                (&readings, &[]),
+            ));
+            on = on.max(taken);
+        }
+        let turn = crate::latewarp::wrap_angle;
+        let shown: Vec<_> = shown.into_iter().filter(|(ms, _)| *ms > 1500.0).collect();
+        let steps: Vec<f32> = shown
+            .windows(2)
+            .map(|two| turn(two[1].1 - two[0].1))
+            .collect();
+        let fastest = steps.iter().fold(0.0f32, |most, step| most.max(step.abs()));
+        let uneven = steps.windows(2).map(|two| (two[1] - two[0]).abs());
+        let uneven = uneven.fold(0.0, f32::max);
+        eprintln!("eased: a step of at most {fastest}, uneven by {uneven}");
+        assert!(uneven < 0.001 && fastest < 0.0031, "{uneven} {fastest}");
+    }
+
+    #[test]
+    fn an_eased_turn_stays_even_when_frames_come_early() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mouse = Mouse {
+            reading: [0; 2],
+            behind: [0.0; 2],
+        };
+        let (mut last, mut ms, mut previous) = (None::<Before>, 0, 0);
+        for number in 0..40 {
+            // The game turns at six radians a second, up to the frame before.
+            let camera = looking(0.006 * previous as f32, [0.0; 3]);
+            let mut frame = follow(
+                last.as_ref(),
+                number,
+                (camera, mouse.reading),
+                Vec::new(),
+                (at(ms), at(ms + 2)),
+                (&mouse, Some(None)),
+                (&[], &[]),
+            );
+            frame.turning.eased = true;
+            let every = match number % 10 {
+                0..=4 => 16,
+                5..=7 => 4,
+                _ => 2,
+            };
+            if number >= 10 {
+                let yaw = |t| frame.view.at(at(t), &mouse).0.yaw();
+                for t in (ms + 2..ms + 2 + every).step_by(2) {
+                    let step = crate::latewarp::wrap_angle(yaw(t + 2) - yaw(t));
+                    assert!((step - 0.012).abs() < 0.001, "{t}: {step}");
+                }
+            }
+            last = Some(frame);
+            (previous, ms) = (ms, ms + every);
+        }
     }
 
     /// A camera that the mouse does not turn, as a key held from a second in does, for
@@ -2745,7 +3781,7 @@ mod tests {
                     Vec::new(),
                     (at(ms), at(taken)),
                     (&mouse, gains),
-                    &[],
+                    (&[], &[]),
                 ));
                 on = on.max(taken);
             }
@@ -2820,7 +3856,7 @@ mod tests {
                 vec![placed(0.0, [0.0, 3.0, z])],
                 (at(ms), at(taken)),
                 (&mouse, Some(Some([1e-5, -1e-5]))),
-                &[],
+                (&[], &[]),
             ));
         }
         eprintln!("stopping: {past} too far, for {settled} ms");
@@ -2846,7 +3882,12 @@ mod tests {
             let at = about_up([0.0, 1.5, 12.0], yaw);
             let camera = looking(yaw, [at[0], 4.5, at[2]]);
             let bodies = [others[0], others[1], [0.0, 3.0, 0.0]].map(|at| (at, [0.0; 3]));
-            seen = orbit.see(&camera, stepped(last.replace(camera), &camera), &bodies);
+            seen = orbit.see(
+                &camera,
+                stepped(last.replace(camera), &camera),
+                &bodies,
+                false,
+            );
         }
         assert_eq!(seen, Some(2));
         let [back, right] = orbit.stands();
@@ -2859,7 +3900,7 @@ mod tests {
             let camera = looking(yaw, [0.0, 4.5, 30.0]);
             let step = stepped(last.replace(camera), &camera);
             let bodies = [([0.0, 3.0, 0.0], [0.0; 3])];
-            assert_eq!(orbit.see(&camera, step, &bodies), None);
+            assert_eq!(orbit.see(&camera, step, &bodies, false), None);
             assert_eq!(orbit.stands(), [0.0; 2], "it swings about who it aims at");
         }
     }
@@ -2913,7 +3954,7 @@ mod tests {
                 places,
                 (at(ms), at(taken)),
                 (&mouse(taken), Some(Some([GAIN, -GAIN]))),
-                &[],
+                (&[], &[]),
             ));
             on = on.max(taken);
         }
@@ -2984,7 +4025,7 @@ mod tests {
                 places,
                 (at(ms), at(taken)),
                 (&mouse(taken), Some(Some([GAIN, -GAIN]))),
-                &[],
+                (&[], &[]),
             ));
             on = on.max(taken);
         }
@@ -3064,7 +4105,7 @@ mod tests {
                 places,
                 (at(ms), at(taken)),
                 (&mouse(taken), Some(Some([GAIN, -GAIN]))),
-                &[],
+                (&[], &[]),
             ));
             on = on.max(taken);
         }
@@ -3072,6 +4113,51 @@ mod tests {
         assert!(strayed.iter().all(|&far| far < 0.05), "{strayed:?}");
         assert!(swayed < 0.3, "{swayed}");
         assert!(left < 0.05, "{left}");
+    }
+
+    /// Two people wave, each by bones of their own, and the first of them leaves.
+    #[test]
+    fn bones_bend_on_also_when_someone_leaves() {
+        let arm = |phase: f32| {
+            let angle = 0.5 * (phase * 0.25).sin();
+            vec![
+                placed(0.0, [0.0; 3]),
+                placed(angle, [0.4, 0.5 + 0.1 * angle, 0.0]),
+            ]
+        };
+        let other = |phase: f32| vec![placed(1.5, [0.0; 3]), arm(phase * 0.5).remove(1)];
+        let mut last = Vec::new();
+        let (mut ahead, mut left) = (0.0f32, 0.0f32);
+        for frame in 0..40 {
+            let now = frame as f32;
+            let all = match frame < 20 {
+                true => vec![other(now), arm(now)],
+                false => vec![arm(now)],
+            };
+            last = super::bent(all, &last, (1.0, false));
+            let arms = last.last().unwrap();
+            let bone = arms.limbs[1].on.on(&arms.places[1], 0.5);
+            let truth = arm(now + 0.5)[1];
+            if frame > 3 {
+                ahead = ahead.max(super::spun(&bone, &truth));
+                left = left.max(super::spun(&arms.places[1], &truth));
+            }
+        }
+        eprintln!("bones off by {ahead} carried on, {left} left as they were");
+        assert!(ahead < left / 5.0, "{ahead} against {left}");
+        // Nor does one that stays still.
+        let still = vec![placed(0.3, [0.2; 3])];
+        let first = super::bent(vec![still.clone()], &[], (1.0, false));
+        let next = super::bent(vec![still], &first, (1.0, false));
+        assert_eq!(next[0].limbs[0].on, super::Swing::default());
+    }
+
+    #[test]
+    fn frames_are_made_between_those_with_room_for_them() {
+        let ms = Duration::from_millis;
+        assert!(super::has_room(ms(8), Some(ms(2))));
+        assert!(!super::has_room(ms(2), Some(ms(2))));
+        assert!(super::has_room(ms(2), None));
     }
 
     #[test]
@@ -3082,7 +4168,21 @@ mod tests {
         ]
         .concat();
         floats.extend([0.25; 24]);
-        assert_eq!(places(&floats), 24);
+        let at = |floats: &[f32]| places(floats).map(|(at, _)| at).collect::<Vec<_>>();
+        assert_eq!(at(&floats), [0, 12]);
+        assert_eq!(at(&[0.25; 24]), []);
+        // Of many drawn at once, each has more after its place.
+        let instances: Vec<f32> = (0..73)
+            .flat_map(|i| {
+                let place = placed(0.1, [i as f32 + 2.0, 3.0, 0.0]);
+                place
+                    .into_iter()
+                    .chain([1.0; INSTANCE_FLOATS - PLACE_FLOATS])
+            })
+            .collect();
+        assert_eq!(instances.len() * 4, PLACES_BYTES);
+        let all: Vec<_> = (0..73).map(|i| i * INSTANCE_FLOATS).collect();
+        assert_eq!(at(&instances), all);
     }
 
     #[test]
@@ -3252,5 +4352,144 @@ mod tests {
         let bytes: Vec<_> = after.iter().flat_map(|f| f.to_le_bytes()).collect();
         assert!(Camera::recognize(&bytes).is_some(), "still a camera");
         assert_eq!(turned(&before, &from, &from), before);
+    }
+
+    /// What DLSS is told of two frames, each drawn more than once: it goes from where the
+    /// first was drawn last to wherever the second is by now.
+    #[test]
+    fn dlss_is_told_of_the_picture_shown_before_the_frame() {
+        let camera = |x: f32| Camera {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            back: [0.0, 0.0, 1.0],
+            position: [x, 0.0, 0.0],
+            fx: 1.0,
+            fy: 1.0,
+            near: 0.1,
+        };
+        let place = |x: f32| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -9.0];
+        let telling = |x: f32| Telling {
+            block: Block {
+                at: 0,
+                length: 0,
+                buffer: vk::Buffer::null(),
+                offset: 0,
+                copied: true,
+            },
+            was: Some(camera(x - 1.0)),
+            movers: vec![(
+                Mover {
+                    now: place(x),
+                    was: place(x - 1.0),
+                },
+                Motion {
+                    went: [1.0, 0.0, 0.0],
+                    ..Motion::default()
+                },
+                Swing::default(),
+            )],
+        };
+        let moment = |ahead: f32| Moment {
+            ahead,
+            easing: EASING,
+            off: Easing::after(1.0, EASING),
+            quick: Easing::after(1.0, QUICK_EASING),
+            camera_yaw: 0.0,
+            from: camera(0.0),
+            to: camera(0.0),
+        };
+        // The cameras' places are the fourth row and the eighth, and then the body's.
+        let told = |telling: &Telling, number: u64, at: f32, ahead: f32| {
+            let told = telling.now(number, &camera(at), moment(ahead));
+            [told[12], told[28], told[48 + 3], told[48 + 12 + 3]]
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| {
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3),
+                "{a:?} {b:?}"
+            );
+        };
+        let (first, second) = (telling(1.0), telling(2.0));
+        // Nothing is known of the frame before but what the program had.
+        near(told(&first, 100, 1.0, 0.0), [1.0, 0.0, 1.0, 0.0]);
+        near(told(&first, 100, 1.6, 0.6), [1.6, 0.0, 1.6, 0.0]);
+        near(told(&second, 101, 2.0, 0.0), [2.0, 1.6, 2.0, 1.6]);
+        // The first may be drawn once more after that.
+        near(told(&first, 100, 1.7, 0.7), [1.7, 0.0, 1.7, 0.0]);
+        near(told(&second, 101, 2.5, 0.5), [2.5, 1.7, 2.5, 1.7]);
+    }
+
+    /// Who turns back is carried on by the speed that was read, where two frames tell the way
+    /// it went; and what nothing was read of goes on as it did.
+    #[test]
+    fn who_turns_back_is_carried_on_by_the_speed_that_is_read() {
+        let place = |x: f32| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, -9.0];
+        let speed = 16.0;
+        let now = [place(1.0), place(50.0)];
+        let back = Going {
+            at: [1.0, 4.0, -9.0],
+            speed: [-speed, 0.0, 0.0],
+            turn: 3.0,
+            body: 1,
+            sent: false,
+        };
+        let near = |a: Option<(Vector, f32)>, b: Vector| {
+            let (went, turned) = a.unwrap();
+            length(minus(went, b)) < 1e-4 && (turned - 3.0 / 120.0).abs() < 1e-6
+        };
+        let step = speed / 120.0;
+        assert!(near(
+            goes(&now, (None, &[0]), &[back], 1.0 / 120.0),
+            [-step, 0.0, 0.0]
+        ));
+        // It may have gone on since it was drawn, by a frame but not by several.
+        let later = |by: f32| Going {
+            at: [1.0 - by, 4.0, -9.0],
+            ..back
+        };
+        assert!(goes(&now, (None, &[0]), &[later(step)], 1.0 / 120.0).is_some());
+        assert_eq!(
+            goes(&now, (None, &[0]), &[later(step * 3.0)], 1.0 / 120.0),
+            None
+        );
+        assert_eq!(goes(&now, (None, &[1]), &[back], 1.0 / 120.0), None);
+        assert_eq!(goes(&now, (None, &[0]), &[], 1.0 / 120.0), None);
+        // Another's is moved by what the server says.
+        let sent = Going { sent: true, ..back };
+        assert_eq!(goes(&now, (None, &[0]), &[sent], 1.0 / 120.0), None);
+    }
+
+    /// Two who stand shoulder to shoulder, each with a hat that nothing is told of.
+    #[test]
+    fn who_stands_close_is_still_another() {
+        let place = |x: f32, y: f32| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0];
+        let now = [
+            place(0.0, 3.0),
+            place(2.0, 3.0),
+            place(0.1, 5.0),
+            place(2.1, 5.0),
+        ];
+        let part = |x: f32, body: u64| Going {
+            at: [x, 3.0, 0.0],
+            speed: [0.0; 3],
+            turn: 0.0,
+            body,
+            sent: false,
+        };
+        let all = vec![0, 1, 2, 3];
+        let frame = 1.0 / 60.0;
+        let two = apart(&now, all.clone(), &[part(0.0, 7), part(2.0, 8)], frame);
+        assert_eq!(two, [(Some(7), vec![0, 2]), (Some(8), vec![1, 3])]);
+        // One in the other, and both a frame further on than they were drawn.
+        let within = [place(0.0, 3.0), place(0.2, 3.0)];
+        let on = |x: f32, body: u64| Going {
+            speed: [18.0, 0.0, 0.0],
+            ..part(x + 18.0 * frame, body)
+        };
+        let two = apart(&within, vec![0, 1], &[on(0.0, 7), on(0.2, 8)], frame);
+        assert_eq!(two, [(Some(7), vec![0]), (Some(8), vec![1])]);
+        for (of, one) in [(None, vec![]), (Some(7), vec![part(0.0, 7), part(2.0, 7)])] {
+            assert_eq!(apart(&now, all.clone(), &one, frame), [(of, all.clone())]);
+        }
     }
 }

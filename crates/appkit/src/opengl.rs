@@ -3536,7 +3536,8 @@ pub(crate) mod chrome_blit {
             unsafe {
                 (gl.BindTexture)(TEXTURE_2D, entry.texture);
                 (gl.BindFramebuffer)(READ_FRAMEBUFFER, entry.framebuffer);
-                if entry.generation != image.generation || entry.size != (image.width, image.height) {
+                if entry.generation != image.generation || entry.size != (image.width, image.height)
+                {
                     (gl.BindBuffer)(PIXEL_UNPACK_BUFFER, 0);
                     (gl.PixelStorei)(UNPACK_ALIGNMENT, 4);
                     (gl.PixelStorei)(UNPACK_ROW_LENGTH, 0);

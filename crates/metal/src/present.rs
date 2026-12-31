@@ -119,17 +119,14 @@ pub(crate) enum Timing {
     AfterMinimumDuration(f64),
 }
 
-/// Three drawable images let the guest record ahead without ever writing an
-/// image which an earlier presentation still consumes.
-const DRAWABLES_IN_FLIGHT: usize = 3;
-
-/// How many drawables a layer's ring has. Two, the fewest Metal allows, under a
-/// frame generation layer: its present waits for every frame already given to
-/// the device, so a third only arrives in time to be dropped for a newer one.
-fn drawables_in_flight() -> usize {
+/// How many drawables a layer's ring has: its `maximumDrawableCount`, but two,
+/// the fewest Metal allows, under a frame generation layer: its present waits
+/// for every frame already given to the device, so a third only arrives in time
+/// to be dropped for a newer one.
+fn drawables_in_flight(layer: Id) -> usize {
     match crate::swapchain::frame_generation_layer() {
         true => 2,
-        false => DRAWABLES_IN_FLIGHT,
+        false => send_u64(layer, "maximumDrawableCount") as usize,
     }
 }
 
@@ -263,6 +260,8 @@ fn pace() {
         .chain(asked)
         .reduce(f64::max);
     let Some(interval) = others.into_iter().chain(tick).reduce(f64::max) else {
+        // Or each frame from here on would seem to have begun when the last such did.
+        *PACED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     };
     let interval = std::time::Duration::from_secs_f64(interval);
@@ -338,6 +337,7 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
             .unwrap_or(crate::swapchain::COMMON_REFRESH_RATE);
         std::time::Duration::from_secs_f32(1.0 / rate)
     });
+    let count = drawables_in_flight(receiver);
     // Before the cache is locked, which finishing a copied source needs.
     crate::swapchain::retire_copied();
     retire_stale(&mut CACHE.0.lock().expect("drawable cache")).release();
@@ -346,7 +346,9 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
         .iter_mut()
         .filter(|entry| entry.layer == receiver as usize)
     {
-        if (entry.width, entry.height, entry.pixel_format) != (width, height, pixel_format) {
+        if (entry.width, entry.height, entry.pixel_format) != (width, height, pixel_format)
+            || entry.slots.len() != count
+        {
             entry.stale = true;
         }
     }
@@ -358,7 +360,6 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
     let at = match current {
         Some(at) => at,
         None => {
-            let count = drawables_in_flight();
             let mut slots = Vec::with_capacity(count);
             for _ in 0..count {
                 let Some(drawable) =
@@ -814,6 +815,16 @@ pub(crate) fn hold(image: vk::Image) -> Option<(usize, Option<std::time::Instant
     })
 }
 
+/// The image of a drawable that is held.
+pub(crate) fn image_of(drawable: usize) -> (vk::Image, vk::Format, (u32, u32)) {
+    // SAFETY: a drawable of this crate's, which its holder retains, as it does its texture.
+    let image = unsafe {
+        let texture = object::body_ref::<Drawable>(drawable as Id).texture;
+        &object::body_ref::<Texture>(texture).image
+    };
+    (image.image, image.format, (image.width, image.height))
+}
+
 fn hold_where(wanted: impl Fn(usize) -> bool) -> Option<(usize, Option<std::time::Instant>)> {
     let mut cache = CACHE.0.lock().expect("drawable cache");
     let slot = cache
@@ -1017,6 +1028,7 @@ pub(crate) fn enqueue(drawable: Id) {
         objc::arc::release(drawable);
         return;
     }
+    crate::gpu_overlay::note_frame();
     // SAFETY: a drawable of this crate's, checked above.
     let gpu = unsafe { object::body::<Drawable>(drawable) }.gpu;
     let presenter = &gpu.presenter;
@@ -1628,7 +1640,9 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
         .expect("drawable presentation")
         .held_until
         .take();
+    let (image, _, size) = image_of(drawable as usize);
     if crate::redraw::shows_instead(drawable as usize) {
+        crate::motion_log::own(image, false);
         complete(drawable);
         record_shown(described.layer as usize, handed_over);
         return PresentAttempt::Handled;
@@ -1637,6 +1651,8 @@ pub(crate) fn enqueue_swapchain(drawable: Id) -> PresentAttempt {
     match result {
         PresentAttempt::Deferred | PresentAttempt::DeferredBusy => set_shown(described, None),
         PresentAttempt::Handled | PresentAttempt::Readback => {
+            crate::motion_log::own(image, true);
+            crate::motion_clip::shown(described.gpu, image, size);
             record_shown(described.layer as usize, held_until.unwrap_or(handed_over))
         }
         PresentAttempt::Scheduled(_) => unreachable!("only timing schedules a drawable"),
@@ -2138,6 +2154,7 @@ fn blit_to_window(
         .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0)
         && !appkit::window::shows_guest_alpha(window);
     sdl3::video::present_window(window, |surface| {
+        crate::swapchain::hdr::refuse("a window can only be shown from copies in memory");
         let clip = appkit::window::presentation_clip(window).unwrap_or(sdl3::Rect {
             x: 0,
             y: 0,
@@ -2332,7 +2349,6 @@ pub(crate) fn install() {
     appkit::layer::add_metal_dealloc_hook(forget_layer);
     methods!(layer, {
         "nextDrawable" => next_drawable, c"@16@0:8";
-        "setMaximumDrawableCount:" => crate::no_op, c"v24@0:8Q16";
     });
 }
 

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::Window;
@@ -95,14 +95,37 @@ pub fn claim(window: u32) {
     push([Step::Claim(window)]);
 }
 
+/// Told of the claimer's motion as it is queued, ahead of the program, and of its keys and
+/// buttons.
+static LISTENERS: OnceLock<(fn(f32, f32), fn())> = OnceLock::new();
+
+/// Tell `moved` of the claimer's motion and `pressed` of its keys and buttons, as [`crate::wayland::motion`] does of the host's.
+pub fn listen(moved: fn(f32, f32), pressed: fn()) {
+    let _ = LISTENERS.set((moved, pressed));
+}
+
 /// Queue `inputs`; `taken` is told once the program has been given them all.
 pub fn send(inputs: Vec<Input>, taken: Sender<()>) {
+    let listeners = LISTENERS.get();
+    if let Some((moved, _)) = listeners {
+        for input in &inputs {
+            if let Input::MoveBy(dx, dy) = input {
+                moved(*dx, *dy);
+            }
+        }
+    }
+    let press = |input: &Input| matches!(input, Input::Key { .. } | Input::Button { .. });
+    let pressed = listeners.filter(|_| inputs.iter().any(press));
     push(
         inputs
             .into_iter()
             .map(Step::Input)
             .chain([Step::Mark(taken)]),
     );
+    // Once the program can take it in the frame this begins.
+    if let Some((_, pressed)) = pressed {
+        pressed();
+    }
 }
 
 /// Drop what the program has not been given yet, let go of everything held

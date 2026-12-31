@@ -133,6 +133,11 @@ pub(crate) struct RenderDynamicState {
 }
 
 impl RenderDynamicState {
+    /// Whether it draws triangles, one after another, that hide what is behind them.
+    pub fn is_solid(&self) -> bool {
+        self.depth_write && self.topology == vk::PrimitiveTopology::TRIANGLE_LIST
+    }
+
     /// Record what differs from `previous`, everything where nothing is known
     /// to have been recorded.
     pub fn record(&self, gpu: &Gpu, command_buffer: vk::CommandBuffer, previous: Option<&Self>) {
@@ -284,6 +289,12 @@ pub(crate) struct RenderPipeline {
     pub depth_format: vk::Format,
     pub stencil_format: vk::Format,
     pub samples: vk::SampleCountFlags,
+    /// Whether its vertex shader says where each corner went, for rays.
+    traced: bool,
+    /// Whether it draws water that rays are to be cast from.
+    pub water: bool,
+    /// Whether what it draws is not to be seen: `ROSEMARY_POTATO`.
+    pub left_out: bool,
     alpha_to_coverage: bool,
     alpha_to_one: bool,
     rasterization: bool,
@@ -299,6 +310,11 @@ pub(crate) struct RenderPipeline {
 }
 
 impl RenderPipeline {
+    /// Whether rays are to meet what it draws.
+    pub fn is_traced(&self) -> bool {
+        self.traced && self.colors.first().is_some_and(|color| !color.blending)
+    }
+
     /// The vertex stream and its attributes, of a pipeline with only one.
     pub fn vertex_input(
         &self,
@@ -356,7 +372,22 @@ impl RenderPipeline {
         if descriptor.alpha_to_one && !gpu.alpha_to_one {
             return Err("alphaToOneEnabled needs the Vulkan alphaToOne feature".into());
         }
-        let vertex_module = gpu.create_shader_module(&vertex.words, &vertex.name)?;
+        let plain = |words: &[u32]| {
+            crate::potato::on()
+                .then(|| crate::potato::plain(words))
+                .flatten()
+        };
+        let vertex_plain = plain(&vertex.words);
+        let vertex_words = vertex_plain.as_deref().unwrap_or(&vertex.words);
+        let telling = (gpu::rays::on() && gpu.casts_rays())
+            .then(|| gpu::rays::telling(vertex_words))
+            .flatten();
+        let water = crate::shade::wants_bounce() && crate::gloss::is_water(&fragment.words);
+        // Rays meet all of a leaf, also where it is not. And what is seen in water comes
+        // from its surface, which waves.
+        let traced = telling.is_some() && !crate::potato::is_cut_out(&fragment.words) && !water;
+        let vertex_words = telling.as_deref().unwrap_or(vertex_words);
+        let vertex_module = gpu.create_shader_module(vertex_words, &vertex.name)?;
         let linked =
             super::link::link_varyings(&vertex.varyings, &fragment.varyings, &fragment.words);
         let fragment_words = linked.as_deref().unwrap_or(&fragment.words);
@@ -364,6 +395,22 @@ impl RenderPipeline {
             .then(|| super::clusters::keep_within(fragment_words))
             .flatten();
         let fragment_words = kept.as_deref().unwrap_or(fragment_words);
+        let fragment_plain = plain(fragment_words);
+        let fragment_words = fragment_plain.as_deref().unwrap_or(fragment_words);
+        let crisp = crate::crisp::on()
+            .then(|| crate::crisp::crisper(fragment_words))
+            .flatten()
+            .or_else(|| crate::clouds::finer(fragment_words));
+        let fragment_words = crisp.as_deref().unwrap_or(fragment_words);
+        let hides = descriptor
+            .colors
+            .first()
+            .is_some_and(|color| !color.blending)
+            && !descriptor.alpha_to_coverage;
+        let glossy = (crate::shade::wants_bounce() && gpu::rays::on())
+            .then(|| crate::gloss::telling(gpu, fragment_words, hides))
+            .flatten();
+        let fragment_words = glossy.as_deref().unwrap_or(fragment_words);
         let fragment_module = gpu.create_shader_module(fragment_words, &fragment.name)?;
         let layouts = layouts_for(gpu, &[&vertex.resources, &fragment.resources])?;
 
@@ -515,6 +562,9 @@ impl RenderPipeline {
             depth_format,
             stencil_format,
             samples,
+            traced,
+            water,
+            left_out: crate::potato::on() && crate::potato::is_sky(&fragment.words),
             alpha_to_coverage: descriptor.alpha_to_coverage,
             alpha_to_one: descriptor.alpha_to_one,
             rasterization: descriptor.rasterization,

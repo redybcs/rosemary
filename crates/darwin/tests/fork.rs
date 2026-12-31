@@ -27,7 +27,10 @@ fn a_fork_child_does_not_inherit_a_held_mach_lock() {
     let fork: unsafe extern "C" fn() -> libc::pid_t =
         unsafe { std::mem::transmute(address as usize) };
 
-    let symbol = SymbolRef { name: "_madvise", ..symbol };
+    let symbol = SymbolRef {
+        name: "_madvise",
+        ..symbol
+    };
     let address = darwin::provider().resolve(&symbol).expect("_madvise").addr;
     // SAFETY: `_madvise` is published as `int madvise(void *, size_t, int)`.
     let madvise: unsafe extern "C" fn(*mut libc::c_void, usize, i32) -> i32 =

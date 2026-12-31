@@ -45,7 +45,9 @@ impl State {
 /// processes in different ones cannot name each other.
 pub fn namespace() -> Option<u64> {
     #[cfg(target_os = "linux")]
-    return Some(std::os::unix::fs::MetadataExt::ino(&std::fs::metadata("/proc/self/ns/pid").ok()?));
+    return Some(std::os::unix::fs::MetadataExt::ino(
+        &std::fs::metadata("/proc/self/ns/pid").ok()?,
+    ));
     #[cfg(not(target_os = "linux"))]
     None
 }

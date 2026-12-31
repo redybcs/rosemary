@@ -118,7 +118,13 @@ struct RegistryListener {
     global_remove: unsafe extern "C" fn(*mut c_void, Proxy, u32),
 }
 
-unsafe extern "C" fn global(data: *mut c_void, _: Proxy, name: u32, interface: *const c_char, _: u32) {
+unsafe extern "C" fn global(
+    data: *mut c_void,
+    _: Proxy,
+    name: u32,
+    interface: *const c_char,
+    _: u32,
+) {
     if data.is_null() || interface.is_null() {
         return;
     }
@@ -136,7 +142,10 @@ unsafe extern "C" fn global(data: *mut c_void, _: Proxy, name: u32, interface: *
 
 unsafe extern "C" fn global_remove(_: *mut c_void, _: Proxy, _: u32) {}
 
-static REGISTRY_LISTENER: RegistryListener = RegistryListener { global, global_remove };
+static REGISTRY_LISTENER: RegistryListener = RegistryListener {
+    global,
+    global_remove,
+};
 
 /// The globals this module binds, on an event queue of its own.
 #[derive(Clone, Copy)]
@@ -213,7 +222,11 @@ impl Runtime {
             let subcompositor = bind(globals.subcompositor, c.subcompositor as *const c_void);
             let viewporter = bind(globals.viewporter, (&raw const VIEWPORTER_INTERFACE).cast());
             (c.proxy_destroy)(registry);
-            if compositor.is_null() || shm.is_null() || subcompositor.is_null() || viewporter.is_null() {
+            if compositor.is_null()
+                || shm.is_null()
+                || subcompositor.is_null()
+                || viewporter.is_null()
+            {
                 return None;
             }
             Some(Self {
@@ -336,10 +349,25 @@ pub(crate) fn create(window: Window) -> Option<(*mut c_void, *mut c_void)> {
             }
             return None;
         }
-        (c.marshal)(subsurface, SUBSURFACE_SET_POSITION, std::ptr::null(), 1, 0, 0i32, 0i32);
+        (c.marshal)(
+            subsurface,
+            SUBSURFACE_SET_POSITION,
+            std::ptr::null(),
+            1,
+            0,
+            0i32,
+            0i32,
+        );
         (c.marshal)(subsurface, SUBSURFACE_SET_DESYNC, std::ptr::null(), 1, 0);
         // An empty input region: the pointer passes through to SDL's surface.
-        (c.marshal)(surface, SURFACE_SET_INPUT_REGION, std::ptr::null(), 1, 0, region);
+        (c.marshal)(
+            surface,
+            SURFACE_SET_INPUT_REGION,
+            std::ptr::null(),
+            1,
+            0,
+            region,
+        );
         (c.marshal)(region, 0, std::ptr::null(), 1, DESTROY);
         (c.marshal)(surface, SURFACE_COMMIT, std::ptr::null(), 1, 0);
         Present {
@@ -628,9 +656,26 @@ unsafe fn set_opaque_region(rt: &Runtime, surface: Proxy, size: Option<(i32, i32
             return;
         }
         if let Some((width, height)) = size {
-            (c.marshal)(region, REGION_ADD, std::ptr::null(), 1, 0, 0i32, 0i32, width, height);
+            (c.marshal)(
+                region,
+                REGION_ADD,
+                std::ptr::null(),
+                1,
+                0,
+                0i32,
+                0i32,
+                width,
+                height,
+            );
         }
-        (c.marshal)(surface, SURFACE_SET_OPAQUE_REGION, std::ptr::null(), 1, 0, region);
+        (c.marshal)(
+            surface,
+            SURFACE_SET_OPAQUE_REGION,
+            std::ptr::null(),
+            1,
+            0,
+            region,
+        );
         (c.marshal)(region, 0, std::ptr::null(), 1, DESTROY);
     }
 }

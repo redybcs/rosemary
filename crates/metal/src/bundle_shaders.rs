@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use metal_translate::ir::{ResourceKind, Stage};
+use metal_translate::{EntryArtifact, TranslateError, TranslatedLibrary};
+
 const MAGIC: &[u8; 4] = b"MTLB";
 /// Offset of the library's total length, a little-endian `u64`.
 const LENGTH_OFFSET: usize = 16;
@@ -61,10 +64,75 @@ fn find_files(path: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+/// What changes a program's shaders or goes by how they look, and which it knows. They are
+/// of Roblox, whose updates may change them.
+const KNOWN: [(&str, fn(&EntryArtifact) -> bool); 9] = [
+    ("lit lamp by lamp: lamp shadows, shine, glow", |entry| {
+        entry.stage == Stage::Fragment && [7, 12, 13].iter().all(|index| reads(entry, *index))
+    }),
+    ("lights by block: ROSEMARY_TICK_FPS", |entry| {
+        crate::pipeline::clusters::keep_within(&entry.words).is_some()
+    }),
+    ("where corners go: ROSEMARY_RAY_TRACING", |entry| {
+        entry.stage == Stage::Vertex && crate::gpu::rays::telling(&entry.words).is_some()
+    }),
+    ("cut out of a texture: ROSEMARY_RAY_TRACING", |entry| {
+        crate::potato::is_cut_out(&entry.words)
+    }),
+    ("fog, lamps and bloom: ROSEMARY_POTATO", |entry| {
+        crate::potato::plain(&entry.words).is_some()
+    }),
+    ("sky: ROSEMARY_POTATO", |entry| {
+        crate::potato::is_sky(&entry.words)
+    }),
+    ("how smooth surfaces are: ROSEMARY_OVERDRIVE", |entry| {
+        entry.stage == Stage::Fragment && crate::gloss::knows(&entry.words)
+    }),
+    ("blur of shadows: ROSEMARY_SHADOW_SHARPNESS", |entry| {
+        entry.stage == Stage::Fragment && crate::crisp::knows(&entry.words)
+    }),
+    ("clouds: ROSEMARY_CLOUD_DETAIL", |entry| {
+        entry.stage == Stage::Fragment && crate::clouds::knows(&entry.words)
+    }),
+];
+
+fn reads(entry: &EntryArtifact, texture: u32) -> bool {
+    let mut resources = entry.resources.iter();
+    resources.any(|r| r.kind == ResourceKind::Texture && r.metal_index == texture)
+}
+
+/// How many of the shaders under `path` each effect made for Roblox's knows: with none,
+/// that does nothing any more.
+pub fn check(path: &Path) -> Result<Vec<(&'static str, usize)>, String> {
+    let counts = KNOWN.map(|_| AtomicUsize::new(0));
+    each(path, |library| {
+        for entry in library.iter().flat_map(|library| &library.entries) {
+            for ((_, knows), count) in KNOWN.iter().zip(&counts) {
+                count.fetch_add(usize::from(knows(entry)), Ordering::Relaxed);
+            }
+        }
+    })?;
+    let counts = counts.map(AtomicUsize::into_inner);
+    Ok(KNOWN.iter().map(|(name, _)| *name).zip(counts).collect())
+}
+
 /// Translate every library under `path` into the shader cache, for the device
 /// a guest gets by default. Returns how many modules were translated or
 /// already cached, and how many the translator refused.
 pub fn translate(path: &Path) -> Result<(usize, usize), String> {
+    let refused = AtomicUsize::new(0);
+    let modules = each(path, |library| {
+        refused.fetch_add(usize::from(library.is_err()), Ordering::Relaxed);
+    })?;
+    let refused = refused.into_inner();
+    Ok((modules - refused, refused))
+}
+
+/// Have `done` see every module under `path`, translated, and count them.
+fn each(
+    path: &Path,
+    done: impl Fn(Result<TranslatedLibrary, TranslateError>) + Sync,
+) -> Result<usize, String> {
     let target = &crate::vulkan::adapters()?
         .first()
         .ok_or("no Vulkan adapter to translate for")?
@@ -85,22 +153,18 @@ pub fn translate(path: &Path) -> Result<(usize, usize), String> {
         return Err(format!("no Metal shader library under {}", path.display()));
     }
     let next = AtomicUsize::new(0);
-    let refused = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
             scope.spawn(|| {
                 while let Some(air) = modules.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let input = metal_translate::AirInput::Bitcode(air);
-                    if metal_translate::translate_cached(input, target).is_err() {
-                        refused.fetch_add(1, Ordering::Relaxed);
-                    }
+                    done(metal_translate::translate_cached(input, target));
                 }
             });
         }
     });
     metal_translate::cache::flush();
-    let refused = refused.into_inner();
-    Ok((modules.len() - refused, refused))
+    Ok(modules.len())
 }
 
 #[cfg(test)]

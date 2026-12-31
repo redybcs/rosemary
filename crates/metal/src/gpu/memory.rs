@@ -340,7 +340,10 @@ impl Gpu {
                     flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
                 })
                 .fold((0, 0), |(used, most), heap| {
-                    (used + budget.heap_usage[heap], most + budget.heap_budget[heap])
+                    (
+                        used + budget.heap_usage[heap],
+                        most + budget.heap_budget[heap],
+                    )
                 })
         });
     }

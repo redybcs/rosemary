@@ -1441,7 +1441,6 @@ pub unsafe extern "C" fn CFStringGetCharactersPtr(s: CFTypeRef) -> *const u16 {
     unsafe { string::as_string(s) }.map_or(std::ptr::null(), |s| s.characters_ptr())
 }
 
-
 /// `void CFStringAppendCharacters(CFMutableStringRef, const UniChar *, CFIndex)`.
 pub unsafe extern "C" fn CFStringAppendCharacters(
     target: CFTypeRef,
@@ -2149,7 +2148,6 @@ pub unsafe extern "C" fn CFStringCreateArrayBySeparatingStrings(
     }
     array
 }
-
 
 /// `CFRange` is flattened to its two `CFIndex` fields by both 64-bit ABIs.
 pub unsafe extern "C" fn CFStringCompareWithOptions(

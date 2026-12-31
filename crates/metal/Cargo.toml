@@ -19,10 +19,12 @@ metal_translate.workspace = true
 rspirv.workspace = true
 sha2.workspace = true
 appkit.workspace = true
+chrome.workspace = true
 control.workspace = true
 sdl3.workspace = true
 starnix.workspace = true
 static_init.workspace = true
+zlib-rs.workspace = true
 
 [build-dependencies]
 half.workspace = true

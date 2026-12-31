@@ -207,7 +207,10 @@ pub fn after_launch(work: fn()) {
 
 pub(crate) fn finished_launching() {
     darwin::appmailbox::consume(arrived);
-    let pending = AFTER_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let pending = AFTER_LAUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     for work in pending.into_iter().flatten() {
         work();
     }

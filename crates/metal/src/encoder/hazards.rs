@@ -281,8 +281,8 @@ pub(super) struct LazyPass {
     /// Whether a texture an earlier pass wrote has been bound since this
     /// pass was last ordered after the passes before it.
     pub read_hazard: bool,
-    /// `ROSEMARY_METAL_PROFILE`: what it is totalled under.
-    pub label: Option<std::sync::Arc<str>>,
+    /// `ROSEMARY_METAL_PROFILE` and `ROSEMARY_GPU_OVERLAY`: what it is totalled under.
+    pub label: Option<crate::profile::PassLabel>,
     /// The depth attachment, where it changes layout for the pass.
     pub depth: Option<PassDepth>,
 }
@@ -634,49 +634,7 @@ impl Encoder {
         let must_flush = self.must_flush(lazy);
         let command = self.command();
         if lazy.begun {
-            if !must_flush {
-                return true;
-            }
-            // A query must end in the pass it began in; the rest of its draws
-            // are counted by another, which the results add up.
-            if let Some(run) = command
-                .occlusion
-                .end(&command.gpu.device, command.command_buffer)
-            {
-                self.visibility_run = Some(run);
-            }
-            let lazy = self.lazy.as_mut().expect("a lazy pass");
-            lazy.end(command.gpu, command.command_buffer);
-            // What the pass drew so far is what its continuation loads.
-            for &(image, aspect) in &self.attachments {
-                command
-                    .hazards
-                    .note_written(image, aspect, ATTACHMENT_WRITES);
-            }
-            command.flush_hazards();
-            let lazy = self.lazy.as_mut().expect("a lazy pass");
-            lazy.read_hazard = false;
-            lazy.attach_depth(command.gpu, command.command_buffer);
-            let resumed = lazy
-                .target
-                .resume(command.gpu, command.command_buffer, lazy.area);
-            match resumed {
-                Ok(()) => stats::count(Counter::PassSplits),
-                Err(reason) => {
-                    // Beginning the original pass again would clear what it
-                    // drew, so the rest of the pass is dropped instead.
-                    gpu::trace(format!(
-                        "render pass continuation creation failed, dropping the rest of the \
-                         pass: {reason}"
-                    ));
-                    self.lazy = None;
-                    self.in_render_pass = false;
-                    self.visibility_run = None;
-                    visibility::resolve(self);
-                    return false;
-                }
-            }
-            return true;
+            return !must_flush || self.split_pass(|_| ());
         }
         let rereads = self
             .attachments
@@ -707,10 +665,60 @@ impl Encoder {
         lazy.begun = true;
         lazy.attach_depth(command.gpu, command.command_buffer);
         if let (Some(profile), Some(label)) = (&command.profile, &lazy.label) {
-            profile.begin_pass(&command.gpu.device, command.command_buffer, label);
+            let again = command.drawing.running;
+            profile.begin_pass(&command.gpu.device, command.command_buffer, label, again);
         }
         lazy.target
             .begin(command.gpu, command.command_buffer, lazy.area, false);
+        true
+    }
+
+    /// End a lazy pass which has begun, record what goes `between`, and
+    /// continue it.
+    ///
+    /// `false` where the pass could not continue, and records nothing more.
+    pub(super) fn split_pass(&mut self, between: impl FnOnce(&mut CommandBuffer)) -> bool {
+        let command = self.command();
+        // A query must end in the pass it began in; the rest of its draws
+        // are counted by another, which the results add up.
+        if let Some(run) = command
+            .occlusion
+            .end(&command.gpu.device, command.command_buffer)
+        {
+            self.visibility_run = Some(run);
+        }
+        let lazy = self.lazy.as_mut().expect("a lazy pass");
+        lazy.end(command.gpu, command.command_buffer);
+        // What the pass drew so far is what its continuation loads.
+        for &(image, aspect) in &self.attachments {
+            command
+                .hazards
+                .note_written(image, aspect, ATTACHMENT_WRITES);
+        }
+        command.flush_hazards();
+        between(command);
+        let lazy = self.lazy.as_mut().expect("a lazy pass");
+        lazy.read_hazard = false;
+        lazy.attach_depth(command.gpu, command.command_buffer);
+        let resumed = lazy
+            .target
+            .resume(command.gpu, command.command_buffer, lazy.area);
+        match resumed {
+            Ok(()) => stats::count(Counter::PassSplits),
+            Err(reason) => {
+                // Beginning the original pass again would clear what it
+                // drew, so the rest of the pass is dropped instead.
+                gpu::trace(format!(
+                    "render pass continuation creation failed, dropping the rest of the \
+                     pass: {reason}"
+                ));
+                self.lazy = None;
+                self.in_render_pass = false;
+                self.visibility_run = None;
+                visibility::resolve(self);
+                return false;
+            }
+        }
         true
     }
 

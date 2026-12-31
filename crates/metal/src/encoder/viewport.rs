@@ -13,6 +13,8 @@ pub(super) struct ViewportState {
     scissors: Scissors,
     /// `ROSEMARY_DLSS`: how far every viewport is moved, in pixels.
     jitter: [f32; 2],
+    /// `ROSEMARY_WORLD_SCALE`: how much smaller each is, across and down.
+    scale: [f32; 2],
     dirty: bool,
 }
 
@@ -22,6 +24,7 @@ impl Default for ViewportState {
             viewports: Vec::new(),
             scissors: Scissors::Broadcast(vk::Rect2D::default()),
             jitter: [0.0; 2],
+            scale: [1.0; 2],
             dirty: true,
         }
     }
@@ -40,13 +43,14 @@ impl ViewportState {
             }],
             scissors: Scissors::Broadcast(area),
             jitter: [0.0; 2],
+            scale: [1.0; 2],
             dirty: true,
         }
     }
 
-    pub(super) fn set_jitter(&mut self, jitter: [f32; 2]) {
-        self.dirty |= self.jitter != jitter;
-        self.jitter = jitter;
+    pub(super) fn set_moved(&mut self, jitter: [f32; 2], scale: [f32; 2]) {
+        self.dirty |= (self.jitter, self.scale) != (jitter, scale);
+        (self.jitter, self.scale) = (jitter, scale);
     }
 
     pub(super) fn set_one(&mut self, viewport: vk::Viewport) {
@@ -85,14 +89,23 @@ impl ViewportState {
                 self.viewports.len()
             );
         }
-        let moved;
-        let viewports = if self.jitter == [0.0; 2] {
-            &self.viewports
+        let (moved, smaller): (Vec<_>, Vec<_>);
+        let (viewports, scissors) = if (self.jitter, self.scale) == ([0.0; 2], [1.0; 2]) {
+            (self.viewports.as_slice(), scissors)
         } else {
-            let [x, y] = self.jitter;
-            let shift = |v: &vk::Viewport| v.x(v.x + x).y(v.y + y);
+            let ([x, y], [across, down]) = (self.jitter, self.scale);
+            let shift = |v: &vk::Viewport| {
+                v.x(v.x * across + x)
+                    .y(v.y * down + y)
+                    .width(v.width * across)
+                    .height(v.height * down)
+            };
             moved = self.viewports.iter().map(shift).collect();
-            &moved
+            smaller = scissors
+                .iter()
+                .map(|&rect| scaled(rect, self.scale))
+                .collect();
+            (moved.as_slice(), smaller.as_slice())
         };
         // SAFETY: recording owned arrays whose counts fit the enabled device limit.
         unsafe {
@@ -100,6 +113,21 @@ impl ViewportState {
             device.cmd_set_scissor(command, 0, scissors);
         }
         self.dirty = false;
+    }
+}
+
+/// All of `rect` in a picture `by` as large.
+fn scaled(rect: vk::Rect2D, by: [f32; 2]) -> vk::Rect2D {
+    let along = |from: i32, length: u32, by: f32| {
+        let first = (from as f32 * by).floor() as i32;
+        let end = ((from as f32 + length as f32) * by).ceil() as i32;
+        (first, (end - first) as u32)
+    };
+    let (x, width) = along(rect.offset.x, rect.extent.width, by[0]);
+    let (y, height) = along(rect.offset.y, rect.extent.height, by[1]);
+    vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D { width, height },
     }
 }
 

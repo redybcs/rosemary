@@ -12,6 +12,8 @@
 //! `ROSEMARY_HUD_IMAGE` and `ROSEMARY_HUD_POSITION` are a second picture of the
 //! same kind, so a launcher can keep a panel up while it shows a notice.
 //! `Shift` + `F12` hides or shows it, so a player can put the panel away.
+//!
+//! The panel of [`crate::gpu_overlay`] goes over both, the same way.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -27,6 +29,11 @@ pub(super) const HUD_POSITION_ENV: &str = "ROSEMARY_HUD_POSITION";
 /// variables. Drawn in this order, so a later one lies over an earlier one.
 pub(super) const SLOTS: [(&str, &str); 2] =
     [(IMAGE_ENV, POSITION_ENV), (HUD_IMAGE_ENV, HUD_POSITION_ENV)];
+
+/// The slot of [`crate::gpu_overlay`]'s panel, which comes from no file.
+const PANEL_SLOT: usize = SLOTS.len();
+/// How many pictures there may be over a frame.
+pub(super) const PICTURES: usize = PANEL_SLOT + 1;
 
 /// The slot the hide key acts on.
 const HUD_SLOT: usize = 1;
@@ -51,11 +58,11 @@ const OPAQUE_ENOUGH: u8 = 128;
 
 /// The picture as read from the file. `generation` changes whenever the file
 /// does, so a swapchain knows to upload it again.
-pub(super) struct Badge {
+pub(crate) struct Badge {
     pub generation: u64,
     pub width: u32,
     pub height: u32,
-    rgba: Vec<u8>,
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +128,10 @@ fn path(slot: usize) -> Option<&'static std::path::Path> {
 }
 
 pub(super) fn position(slot: usize) -> Position {
+    if slot == PANEL_SLOT {
+        // A program's own menu is at the top more often.
+        return Position::BottomLeft;
+    }
     static POSITIONS: std::sync::OnceLock<[Position; SLOTS.len()]> = std::sync::OnceLock::new();
     POSITIONS.get_or_init(|| SLOTS.map(|(_, variable)| parse_position(variable)))[slot]
 }
@@ -148,6 +159,10 @@ fn eased(since: Instant) -> f32 {
 
 /// The picture of `slot` to show now, if any.
 pub(super) fn current(slot: usize) -> Option<Shown> {
+    if slot == PANEL_SLOT {
+        let badge = crate::gpu_overlay::panel()?;
+        return Some(Shown { badge, shown: 1.0 });
+    }
     let path = path(slot)?;
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard[slot].get_or_insert_with(|| State {
@@ -233,7 +248,7 @@ fn read(
 }
 
 /// Width, height and RGBA bytes of a `P7` `RGB_ALPHA` PAM with maxval 255.
-fn parse_pam(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn parse_pam(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let end = bytes.windows(7).position(|w| w == b"ENDHDR\n")?;
     let header = std::str::from_utf8(&bytes[..end]).ok()?;
     let mut lines = header.lines().filter(|line| !line.starts_with('#'));
@@ -256,8 +271,10 @@ fn parse_pam(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let start = end + "ENDHDR\n".len();
-    let length = width as usize * height as usize * TEXEL_BYTES;
-    let rgba = bytes.get(start..start + length)?.to_vec();
+    let length = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(TEXEL_BYTES)?;
+    let rgba = bytes.get(start..)?.get(..length)?.to_vec();
     Some((width, height, rgba))
 }
 

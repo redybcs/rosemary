@@ -11,9 +11,9 @@ pub mod desktop;
 #[cfg(not(windows))]
 mod glx;
 pub mod gpu_memory;
+pub mod input_map;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
-pub mod input_map;
 pub mod keycodes;
 pub mod mouse;
 pub mod pointer;
@@ -22,15 +22,15 @@ pub mod wayland;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_frame;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub mod x11_frame;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub mod wayland_present;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_overlay;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_present;
 #[cfg(windows)]
 mod wgl;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod x11_frame;
 pub mod x11_mask;
 
 pub mod init {
@@ -1363,7 +1363,11 @@ pub unsafe fn gamepad_axis(gamepad: Gamepad, axis: c_int) -> i16 {
     if !input_map::has_pad() || !(0..gamepad_axis::COUNT).contains(&axis) {
         return unsafe { own_axis(gamepad, axis) };
     }
-    let half = |negative| input_map::pad_value(input_map::pad::half(axis, negative), |code| unsafe { pad_input(gamepad, code) });
+    let half = |negative| {
+        input_map::pad_value(input_map::pad::half(axis, negative), |code| unsafe {
+            pad_input(gamepad, code)
+        })
+    };
     ((half(false) - half(true)) * f32::from(i16::MAX)) as i16
 }
 
@@ -1376,7 +1380,9 @@ pub unsafe fn gamepad_button(gamepad: Gamepad, button: c_int) -> bool {
     if !input_map::has_pad() || !(0..gamepad_button::COUNT).contains(&button) {
         return unsafe { own_button(gamepad, button) };
     }
-    input_map::is_pressed(input_map::pad_value(button as u8, |code| unsafe { pad_input(gamepad, code) }))
+    input_map::is_pressed(input_map::pad_value(button as u8, |code| unsafe {
+        pad_input(gamepad, code)
+    }))
 }
 
 /// How far one of a gamepad's own inputs is pressed, 0 to 1, by its [`input_map::pad`] number.
@@ -1388,7 +1394,8 @@ pub unsafe fn pad_input(gamepad: Gamepad, code: u8) -> f32 {
     match code.checked_sub(input_map::pad::AXES) {
         None => f32::from(u8::from(unsafe { own_button(gamepad, c_int::from(code)) })),
         Some(half) => {
-            let value = f32::from(unsafe { own_axis(gamepad, c_int::from(half / 2)) }) / f32::from(i16::MAX);
+            let value = f32::from(unsafe { own_axis(gamepad, c_int::from(half / 2)) })
+                / f32::from(i16::MAX);
             (if half % 2 == 0 { value } else { -value }).clamp(0.0, 1.0)
         }
     }
@@ -1861,7 +1868,8 @@ mod tests {
     #[test]
     fn a_mapped_gamepad_input_reads_as_the_other() {
         // The bottom button as the right one, and the left stick to the right as the right trigger.
-        if !crate::isolated::run_here_with_env(&[(crate::input_map::ENV, "pad0:pad1,pad32:pad42")]) {
+        if !crate::isolated::run_here_with_env(&[(crate::input_map::ENV, "pad0:pad1,pad32:pad42")])
+        {
             return;
         }
         if !available() || !virtual_joystick::available() {
@@ -1882,15 +1890,27 @@ mod tests {
         // SAFETY: both are open.
         unsafe {
             virtual_joystick::set_axis(joystick, gamepad_axis::RIGHT_TRIGGER, i16::MIN);
-            assert!(virtual_joystick::set_button(joystick, gamepad_button::SOUTH, true));
-            assert!(virtual_joystick::set_axis(joystick, gamepad_axis::LEFT_X, i16::MAX));
+            assert!(virtual_joystick::set_button(
+                joystick,
+                gamepad_button::SOUTH,
+                true
+            ));
+            assert!(virtual_joystick::set_axis(
+                joystick,
+                gamepad_axis::LEFT_X,
+                i16::MAX
+            ));
             pump();
             assert!(!gamepad_button(gamepad, gamepad_button::SOUTH));
             assert!(gamepad_button(gamepad, gamepad_button::EAST));
             assert_eq!(gamepad_axis(gamepad, gamepad_axis::LEFT_X), 0);
             assert_eq!(gamepad_axis(gamepad, gamepad_axis::RIGHT_TRIGGER), i16::MAX);
             // The half that isn't mapped.
-            assert!(virtual_joystick::set_axis(joystick, gamepad_axis::LEFT_X, i16::MIN));
+            assert!(virtual_joystick::set_axis(
+                joystick,
+                gamepad_axis::LEFT_X,
+                i16::MIN
+            ));
             pump();
             assert_eq!(gamepad_axis(gamepad, gamepad_axis::LEFT_X), -i16::MAX);
             assert_eq!(gamepad_axis(gamepad, gamepad_axis::RIGHT_TRIGGER), 0);
@@ -3710,7 +3730,11 @@ pub mod video {
 
         /// A Vulkan surface on `wl_surface`, made through the loader SDL loaded.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        fn create_wayland_surface(instance: u64, display: *mut c_void, wl_surface: *mut c_void) -> Option<u64> {
+        fn create_wayland_surface(
+            instance: u64,
+            display: *mut c_void,
+            wl_surface: *mut c_void,
+        ) -> Option<u64> {
             #[repr(C)]
             struct WaylandSurfaceCreateInfo {
                 s_type: u32,
@@ -3721,9 +3745,14 @@ pub mod video {
             }
             const STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
             const SUCCESS: i32 = 0;
-            type GetInstanceProcAddr = unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *mut c_void;
-            type CreateWaylandSurface =
-                unsafe extern "C" fn(*mut c_void, *const WaylandSurfaceCreateInfo, *const c_void, *mut u64) -> i32;
+            type GetInstanceProcAddr =
+                unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *mut c_void;
+            type CreateWaylandSurface = unsafe extern "C" fn(
+                *mut c_void,
+                *const WaylandSurfaceCreateInfo,
+                *const c_void,
+                *mut u64,
+            ) -> i32;
             let loader = super::api()?.SDL_Vulkan_GetVkGetInstanceProcAddr?;
             // SAFETY: SDL hands back the loaded loader's vkGetInstanceProcAddr, and the
             // instance enables VK_KHR_wayland_surface whenever the host offers it.
@@ -3733,7 +3762,10 @@ pub mod video {
                     return None;
                 }
                 let get: GetInstanceProcAddr = std::mem::transmute(get);
-                let create = get(instance as *mut c_void, c"vkCreateWaylandSurfaceKHR".as_ptr());
+                let create = get(
+                    instance as *mut c_void,
+                    c"vkCreateWaylandSurfaceKHR".as_ptr(),
+                );
                 if create.is_null() {
                     return None;
                 }
@@ -3746,7 +3778,13 @@ pub mod video {
                     surface: wl_surface,
                 };
                 let mut surface = 0u64;
-                (create(instance as *mut c_void, &info, std::ptr::null(), &mut surface) == SUCCESS && surface != 0)
+                (create(
+                    instance as *mut c_void,
+                    &info,
+                    std::ptr::null(),
+                    &mut surface,
+                ) == SUCCESS
+                    && surface != 0)
                     .then_some(surface)
             }
         }
@@ -6511,7 +6549,9 @@ pub mod video {
     /// Whether SDL is showing its cursor, rather than hiding it.
     pub fn cursor_visible() -> bool {
         // SAFETY: a plain read of SDL's mouse state.
-        api().and_then(|api| api.SDL_CursorVisible).is_some_and(|f| unsafe { f() })
+        api()
+            .and_then(|api| api.SDL_CursorVisible)
+            .is_some_and(|f| unsafe { f() })
     }
 
     pub fn set_cursor_visible(visible: bool) -> bool {
@@ -6637,11 +6677,19 @@ pub mod video {
     }
 
     fn srgb_to_linear(v: f32) -> f32 {
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
     }
 
     fn linear_to_srgb(v: f32) -> f32 {
-        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+        if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
     }
 
     #[cfg(test)]
@@ -6656,7 +6704,10 @@ pub mod video {
                 let a = f32::from(alpha) / 255.0;
                 let shown = linear_to_srgb(srgb_to_linear(f32::from(pixel[0]) / 255.0) * a) * 255.0;
                 let wanted = f32::from(colour) * a;
-                assert!((shown - wanted).abs() < 1.0, "{colour} at {alpha}: {shown}, not {wanted}");
+                assert!(
+                    (shown - wanted).abs() < 1.0,
+                    "{colour} at {alpha}: {shown}, not {wanted}"
+                );
             }
         }
     }
@@ -6763,9 +6814,12 @@ pub mod video {
         let Some(api) = api() else {
             return;
         };
-        let (Some(get), Some(set), Some(make), Some(free)) =
-            (api.SDL_GetCursor, api.SDL_SetCursor, api.SDL_CreateSystemCursor, api.SDL_DestroyCursor)
-        else {
+        let (Some(get), Some(set), Some(make), Some(free)) = (
+            api.SDL_GetCursor,
+            api.SDL_SetCursor,
+            api.SDL_CreateSystemCursor,
+            api.SDL_DestroyCursor,
+        ) else {
             return;
         };
         // SDL skips setting the cursor it thinks is already set, so another goes first.
@@ -6786,7 +6840,7 @@ pub mod video {
         }
     }
 
-pub fn set_cursor(cursor: Cursor) -> bool {
+    pub fn set_cursor(cursor: Cursor) -> bool {
         if let Some(done) = crate::desktop::set_cursor(cursor) {
             return done;
         }
@@ -7177,8 +7231,16 @@ pub fn set_cursor(cursor: Cursor) -> bool {
         let (surface, toplevel) = unsafe {
             let id = props(window);
             (
-                get(id, c"SDL.window.wayland.xdg_surface".as_ptr(), std::ptr::null_mut()),
-                get(id, c"SDL.window.wayland.xdg_toplevel".as_ptr(), std::ptr::null_mut()),
+                get(
+                    id,
+                    c"SDL.window.wayland.xdg_surface".as_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                get(
+                    id,
+                    c"SDL.window.wayland.xdg_toplevel".as_ptr(),
+                    std::ptr::null_mut(),
+                ),
             )
         };
         (!surface.is_null() && !toplevel.is_null()).then_some((surface, toplevel))
@@ -7519,10 +7581,14 @@ pub mod audio {
                 "opened at {} Hz for {} channel(s), on a device at {}",
                 spec.freq,
                 spec.channels,
-                format_of(device).map_or("an unknown rate".into(), |d| format!("{} Hz for {}", d.freq, d.channels))
+                format_of(device).map_or("an unknown rate".into(), |d| format!(
+                    "{} Hz for {}",
+                    d.freq, d.channels
+                ))
             ),
         };
-        static LAST: std::sync::Mutex<[String; 2]> = std::sync::Mutex::new([const { String::new() }; 2]);
+        static LAST: std::sync::Mutex<[String; 2]> =
+            std::sync::Mutex::new([const { String::new() }; 2]);
         let recording = device == DEFAULT_RECORDING;
         let last = &mut LAST.lock().expect("audio log")[usize::from(recording)];
         if *last != state {

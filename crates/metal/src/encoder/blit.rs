@@ -456,6 +456,16 @@ fn record_copy_buffer_to_texture_options(
             ),
         );
     }
+    if crate::materials::on() && !from.inner.contents.is_null() {
+        // SAFETY: the buffer is mapped, and holds this much from there.
+        let bytes = unsafe {
+            let begin = from.inner.contents.add(source_offset as usize);
+            std::slice::from_raw_parts(begin, total as usize)
+        };
+        if let Some(other) = crate::materials::uploaded(to, &checked, bytes, bytes_per_row) {
+            return record_material(encoder, destination, other);
+        }
+    }
     let (buffer, source_offset) = command.copy_source(source, source_offset, total);
     if buffer == vk::Buffer::null() {
         return refuse("copyFromBuffer:toTexture:", UNREACHABLE);
@@ -479,6 +489,41 @@ fn record_copy_buffer_to_texture_options(
                 &[copy],
             );
         }
+    });
+}
+
+/// Copy a picture of [`crate::materials`] in place of what a program does.
+fn record_material(encoder: &mut Encoder, destination: Id, other: crate::materials::Upload) {
+    if other.copies.is_empty() {
+        return;
+    }
+    let command = encoder.command();
+    let length = other.bytes.len() as u64;
+    let Some((buffer, offset, target)) = command.arena.reserve_snapshot(command.gpu, length) else {
+        return refuse("a material", "there is no memory to upload it from");
+    };
+    // SAFETY: memory reserved for this many bytes, and a texture of this crate's.
+    let to = unsafe {
+        std::ptr::copy_nonoverlapping(other.bytes.as_ptr(), target, other.bytes.len());
+        object::body_ref::<Texture>(destination)
+    };
+    encoder.track_copy(
+        Operand::Buffer(buffer, offset, length),
+        Operand::Texture(destination, to.image.image, Texels::all(&to.image)),
+    );
+    let mut copies = other.copies;
+    for copy in &mut copies {
+        copy.buffer_offset += offset;
+    }
+    // SAFETY: recording into this command buffer; the image is in GENERAL.
+    encoder.record_named("blit material", || unsafe {
+        command.gpu.device.cmd_copy_buffer_to_image(
+            command.command_buffer,
+            buffer,
+            to.image.image,
+            vk::ImageLayout::GENERAL,
+            &copies,
+        );
     });
 }
 

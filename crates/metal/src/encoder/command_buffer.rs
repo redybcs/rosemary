@@ -67,6 +67,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             batches: Vec::new(),
             waits: Vec::new(),
             drawing: Default::default(),
+            paintings: Vec::new(),
             descriptor_pools: Vec::new(),
             written_sets: Default::default(),
             hazards: Hazards::default(),
@@ -152,6 +153,9 @@ pub(super) unsafe extern "C" fn command_buffer_dealloc(receiver: Id, _sel: Sel) 
         ));
         for pool in command.occlusion.take_pools() {
             gpu.release_occlusion_pool(pool);
+        }
+        if let Some(profile) = command.profile.take() {
+            profile.finish(gpu, false);
         }
         command.retained.clear();
         for drawable in handle.presents.drain(..) {
@@ -587,8 +591,12 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         .filter(|drawing| !drawing.running)
         // Without them it would read what the program writes for its next.
         .filter(|_| command.makes_own_copies)
-        .filter(|_| command.profile.is_none() && command.captures.is_empty())
-        .and_then(|drawing| drawing.hold(gpu, command.timestamps, command.occlusion.pools()));
+        .filter(|_| command.profile.is_none() || !crate::profile::enabled())
+        .filter(|_| command.captures.is_empty())
+        .and_then(|drawing| {
+            let timed = command.profile.as_ref().map(|profile| profile.again());
+            drawing.hold(gpu, command.timestamps, command.occlusion.pools(), timed)
+        });
     // Later submissions, and the presentation of what this one drew, see
     // everything it wrote.
     command.flush_hazards();
@@ -624,6 +632,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         signals: Vec::new(),
     });
     let first = held.as_ref().map(crate::redraw::Held::first);
+    let stereo = held.as_ref().and_then(crate::redraw::Held::stereo_first);
     let waits_for_event = batches.iter().any(|batch| !batch.waits.is_empty());
     let mut submission = Some(Submission {
         gpu,
@@ -651,6 +660,7 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
         framebuffers: std::mem::take(&mut command.framebuffers),
         secondaries: std::mem::take(&mut command.secondaries),
         captures: std::mem::take(&mut command.captures),
+        paintings: Vec::new(),
         completed_handlers,
         presents,
         object: OwnedObjcRef::retain(receiver),
@@ -699,6 +709,9 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     {
         batches.insert(at, gpu::Batch::plain(before));
     }
+    if let Some(put) = stereo {
+        batches.push(gpu::Batch::plain(put));
+    }
     // SAFETY: recording began when the command buffer was made.
     if let Err(error) = unsafe { gpu.device.end_command_buffer(command.command_buffer) } {
         gpu::trace(format!("vkEndCommandBuffer failed with {error:?}"));
@@ -726,7 +739,9 @@ pub(super) fn finish_recording(receiver: Id, packet: CommitPacket) {
     let commit = gpu::Commit {
         batches,
         fence: command.fence,
-        submitted: Box::new(move |serial, result, signal| {
+        paintings: std::mem::take(&mut command.paintings),
+        submitted: Box::new(move |serial, result, signal, paintings| {
+            submission.paintings = paintings;
             let object = submission.object.as_id();
             if let (Some(held), Ok(())) = (&submission.held, &result) {
                 held.queued();
@@ -965,6 +980,65 @@ impl CommandBuffer {
             self.leave_redrawing();
             self.drawing.drawn.retain(|drawn| *drawn != to);
         }
+    }
+
+    /// See [`crate::redraw::Drawing::movers`].
+    pub(crate) fn movers(&mut self, camera: &crate::latewarp::Camera) -> Vec<crate::redraw::Mover> {
+        if self.drawing.movers.is_none() {
+            self.drawing.movers = Some(self.drawing.movers(camera));
+        }
+        self.drawing.movers.clone().unwrap_or_default()
+    }
+
+    /// All of the frame that asks how bodies moved in it has.
+    pub(crate) fn forget_movers(&mut self) {
+        self.drawing.movers = None;
+    }
+
+    /// Keep what DLSS was given for the scene that has just been through it.
+    pub(crate) fn note_dlss(&mut self) {
+        let Some(recorded) = crate::dlss::recorded() else {
+            return;
+        };
+        self.drawing.once |= recorded.once;
+        if let Some(told) = recorded.told {
+            self.drawing.told.push(crate::redraw::Told {
+                buffer: told.buffer.buffer,
+                was: told.was,
+                movers: told.movers,
+            });
+            self.arena.staging.push(told.buffer);
+        }
+    }
+
+    /// Have the device raise the first of these once all recorded so far is done, and go on
+    /// with what is recorded next once the host has raised the other. No encoder may be
+    /// open. `false`, with nothing changed, if that cannot be.
+    pub(crate) fn wait_for_host(
+        &mut self,
+        raise: vk::Semaphore,
+        wait: vk::Semaphore,
+        replay: &crate::neural::Replay,
+    ) -> bool {
+        let before = self.command_buffer;
+        let raise = gpu::EventSignal {
+            semaphore: raise,
+            value: 0,
+            submitted_value: None,
+        };
+        let usage = match self.drawing.running {
+            true => vk::CommandBufferUsageFlags::empty(),
+            false => vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+        };
+        split(self, vec![raise], vec![(wait, 0)], usage);
+        let waits = self.command_buffer != before;
+        if waits && self.drawing.running {
+            self.drawing.painted = Some((self.drawing.runs.len(), replay.clone()));
+            self.drawing.runs.push(self.command_buffer);
+        }
+        // Drawn again without, it would flicker.
+        self.drawing.once |= waits && !self.drawing.running;
+        waits
     }
 
     fn go_on_redrawing(&mut self) {

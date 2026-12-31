@@ -65,6 +65,26 @@ It is the camera's place and not the character's. With the late warp on, the
 picture is turned from it by whatever the mouse did since. The user's own mouse
 does not count while a client has the input.
 
+### `bodies`
+
+How the camera and the characters move, and how well that is drawn, where
+`ROSEMARY_TICK_FPS` or `ROSEMARY_FRAME_GENERATION` draws frames between the
+program's own: to find out why something looks wrong. An error before the first
+such frame.
+
+```
+ok time=80362257298412 frame=5120 every=16.6 camera=direct camera_off=0.02 camera_turn_off=0.1 place=20.1,-14.8,-42 speed=16,0,0.2 turn=0 others=none
+```
+
+`every` is how many milliseconds after the last the program's frame began.
+`camera` is `eased` if the game does not turn it at once by the mouse.
+`camera_off` and `camera_turn_off` are how far from where the program has it by
+now the camera was drawn, in the world's units and in degrees. `place`, `speed`
+and `turn` (radians a second) are of who the camera follows, if that is known.
+
+`others` are the other bodies in the frame, for a build that can tell them apart.
+This one cannot, and says `none`.
+
 ### `overlay X Y WIDTH HEIGHT`, `overlay hide`, `overlay show`
 
 Text a program draws over its finished frame in a draw of its own, such as a
@@ -101,7 +121,9 @@ One input a line, up to 256 in a packet, which the program gets in order:
 
 The reply, `ok time=...`, comes once the program's event loop has taken all of
 it, or is an error after two seconds if it is not reading input; the input then
-stays queued.
+stays queued. With `soon` as the packet's first line it comes at once, for motion
+as often as a mouse sends it: a program held to 60 frames a second takes input
+only that often.
 
 The first input claims the window for the client. Until it lets go:
 
@@ -120,9 +142,18 @@ the input, and ends with `limit off`, `release` or the connection.
 Input is still taken once a frame by a program that draws on its event loop's
 thread, so at 60 a reply to an input can take 17 ms.
 
+### `clip /PATH`, `clip off`
+
+Write every picture shown to a file, to look at how a game moves in slow motion:
+a screen recorder misses most where they go straight to the display. Each is
+eight bytes of time, in the machine's own order, and then 800 by 450 pixels of
+four bytes, red first. At most 4000 are written, some 6 GB, and it slows the
+program down meanwhile. It needs no claim on the input, and ends with
+`clip off`, `release` or the connection.
+
 ### `release`
 
-Let go of every key and button the client holds, lift its limit, show the overlay and give the
+Let go of every key and button the client holds, lift its limit, end its clip, show the overlay and give the
 window back.
 Closing the connection, or the client dying, does the same. A client that is
 alive but stuck keeps what it holds.

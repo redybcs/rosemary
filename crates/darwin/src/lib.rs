@@ -97,13 +97,13 @@ pub mod oslog;
 pub mod pam;
 pub mod passthrough;
 pub mod passwd;
+#[cfg(target_os = "linux")]
+pub mod placement;
 pub mod plist;
 pub mod poll;
 pub mod printf_l;
 pub mod process;
 pub mod progname;
-#[cfg(target_os = "linux")]
-pub mod placement;
 pub mod pthread;
 pub mod random;
 pub mod regex;

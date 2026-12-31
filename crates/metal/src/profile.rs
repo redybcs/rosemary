@@ -10,6 +10,9 @@
 //! `ROSEMARY_METAL_PROFILE=passes` takes turns between that and whole render
 //! passes, each with how many vertices and pixels it shaded. A pass is timed
 //! from when all before it was done, so passes add up to the frame.
+//!
+//! `ROSEMARY_GPU_OVERLAY` times whole passes just so, without counting what they
+//! shaded: see [`crate::gpu_overlay`]. With both, only whole passes are timed.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,6 +23,7 @@ use ash::vk;
 use static_init::dynamic;
 
 use crate::gpu::Gpu;
+use crate::gpu_overlay::{self, Part};
 
 /// Queries per command buffer: a draw takes two. Draws past it go untimed and
 /// are counted, so a total which leaves them out says so.
@@ -33,7 +37,7 @@ pub fn enabled() -> bool {
     *ON
 }
 
-/// Statistics queries per command buffer, one a pass.
+/// Whole passes timed per command buffer, and queries of their statistics.
 const PASSES: u32 = 256;
 const STATISTICS: vk::QueryPipelineStatisticFlags = vk::QueryPipelineStatisticFlags::from_raw(
     vk::QueryPipelineStatisticFlags::VERTEX_SHADER_INVOCATIONS.as_raw()
@@ -47,7 +51,8 @@ fn passes() -> bool {
         std::env::var("ROSEMARY_METAL_PROFILE").is_ok_and(|value| value.trim() == "passes");
     #[dynamic]
     static START: Instant = Instant::now();
-    *ASKED && (START.elapsed().as_secs() / REPORT_INTERVAL.as_secs()).is_multiple_of(2)
+    gpu_overlay::on()
+        || *ASKED && (START.elapsed().as_secs() / REPORT_INTERVAL.as_secs()).is_multiple_of(2)
 }
 
 /// Labels of translated entry points, by the artifact's address.
@@ -118,15 +123,28 @@ pub fn named(name: &'static str) -> Arc<str> {
     )
 }
 
+/// What a pass is totalled under, for either of those who want to know.
+pub(crate) type PassLabel = (Arc<str>, Part);
+
+struct Pass {
+    /// Its first timestamp.
+    slot: u32,
+    label: PassLabel,
+    draws: u32,
+    /// Whether it may be drawn again with its frame.
+    again: bool,
+}
+
 pub(crate) struct Profile {
     pool: vk::QueryPool,
     next: AtomicU32,
     spans: Mutex<Vec<(u32, Arc<str>)>>,
-    /// If this is of whole passes, their statistics.
+    /// Whether this is of whole passes.
+    whole: bool,
+    /// And their statistics, for `ROSEMARY_METAL_PROFILE`.
     statistics: Option<vk::QueryPool>,
     draws: AtomicU32,
-    /// Per pass, its first timestamp, and how many draws it had.
-    passes: Mutex<Vec<(u32, Arc<str>, u32)>>,
+    passes: Mutex<Vec<Pass>>,
 }
 
 static POOLS: Mutex<Vec<vk::QueryPool>> = Mutex::new(Vec::new());
@@ -152,7 +170,7 @@ impl Profile {
     /// A profile for a primary command buffer, reset at the start of its
     /// recording, which is outside any pass and ahead of every secondary.
     pub(crate) fn begin(gpu: &Gpu, command: vk::CommandBuffer) -> Option<Arc<Profile>> {
-        if !enabled() || gpu.timestamp_period() == 0.0 {
+        if !(enabled() || gpu_overlay::on()) || gpu.timestamp_period() == 0.0 {
             return None;
         }
         let pool = POOLS.lock().expect("profile pools").pop().or_else(|| {
@@ -162,28 +180,35 @@ impl Profile {
             // SAFETY: a well-formed create info on this live device.
             unsafe { gpu.device.create_query_pool(&info, None) }.ok()
         })?;
+        let statistics = (enabled() && passes()).then(|| statistics_pool(gpu, command));
+        let statistics = statistics.flatten();
+        let whole = gpu_overlay::on() || statistics.is_some();
+        let used = if whole { PASSES * 2 } else { QUERIES };
         // SAFETY: recording into a command buffer which has just begun.
-        unsafe { gpu.device.cmd_reset_query_pool(command, pool, 0, QUERIES) };
+        unsafe { gpu.device.cmd_reset_query_pool(command, pool, 0, used) };
         Some(Arc::new(Profile {
             pool,
             next: AtomicU32::new(0),
             spans: Mutex::new(Vec::new()),
-            statistics: passes().then(|| statistics_pool(gpu, command)).flatten(),
+            whole,
+            statistics,
             draws: AtomicU32::new(0),
             passes: Mutex::new(Vec::new()),
         }))
     }
 
-    /// A render pass is about to begin in `command`, outside any other.
+    /// A render pass is about to begin in `command`, outside any other, which may
+    /// run `again`.
     pub(crate) fn begin_pass(
         &self,
         device: &ash::Device,
         command: vk::CommandBuffer,
-        label: &Arc<str>,
+        label: &PassLabel,
+        again: bool,
     ) {
-        let Some(statistics) = self.statistics else {
+        if !self.whole {
             return;
-        };
+        }
         let mut passes = self.passes.lock().expect("profile passes");
         let query = passes.len() as u32;
         if query == PASSES {
@@ -195,78 +220,113 @@ impl Profile {
         unsafe {
             let done = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
             device.cmd_write_timestamp(command, done, self.pool, slot);
-            device.cmd_begin_query(command, statistics, query, vk::QueryControlFlags::empty());
+            if let Some(statistics) = self.statistics {
+                let flags = vk::QueryControlFlags::empty();
+                device.cmd_begin_query(command, statistics, query, flags);
+            }
         }
         self.draws.store(0, Ordering::Relaxed);
         self.next.store(slot, Ordering::Relaxed);
-        passes.push((slot, Arc::clone(label), 0));
+        passes.push(Pass {
+            slot,
+            label: label.clone(),
+            draws: 0,
+            again,
+        });
+    }
+
+    /// The pool, and the first of the two timestamps of each pass which may be
+    /// drawn again: they are to be reset before it is.
+    pub(crate) fn again(&self) -> (vk::QueryPool, Vec<u32>) {
+        let passes = self.passes.lock().expect("profile passes");
+        let again = passes.iter().filter(|pass| pass.again);
+        (self.pool, again.map(|pass| pass.slot).collect())
     }
 
     /// The pass that [`Self::begin_pass`] began last has ended.
     pub(crate) fn end_pass(&self, device: &ash::Device, command: vk::CommandBuffer) {
-        let Some(statistics) = self.statistics else {
+        if !self.whole {
             return;
-        };
+        }
         let mut passes = self.passes.lock().expect("profile passes");
         let query = passes.len() as u32;
-        let Some((slot, _, draws)) = passes.last_mut() else {
+        let Some(pass) = passes.last_mut() else {
             return;
         };
         // Past the last query, passes begin none.
-        if self.next.swap(*slot + 2, Ordering::Relaxed) != *slot {
+        if self.next.swap(pass.slot + 2, Ordering::Relaxed) != pass.slot {
             return;
         }
-        *draws = self.draws.load(Ordering::Relaxed);
+        pass.draws = self.draws.load(Ordering::Relaxed);
         // SAFETY: as when it began, in the same command buffer.
         unsafe {
-            device.cmd_end_query(command, statistics, query - 1);
+            if let Some(statistics) = self.statistics {
+                device.cmd_end_query(command, statistics, query - 1);
+            }
             let done = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
-            device.cmd_write_timestamp(command, done, self.pool, *slot + 1);
+            device.cmd_write_timestamp(command, done, self.pool, pass.slot + 1);
         }
     }
 
-    /// Total the passes, and what the device did between them.
-    fn finish_passes(&self, gpu: &Gpu, statistics: vk::QueryPool, completed: bool) {
+    /// Total the passes, and what the device did between them, once: what is
+    /// drawn again after that is not counted. The submission has completed.
+    pub(crate) fn read_passes(&self, gpu: &Gpu) {
         let passes = std::mem::take(&mut *self.passes.lock().expect("profile passes"));
+        if passes.is_empty() {
+            return;
+        }
         let mut ticks = vec![0u64; passes.len() * 2];
         let mut counts = vec![[0u64; 2]; passes.len()];
+        let flags = vk::QueryResultFlags::TYPE_64;
+        let device = &gpu.device;
         // SAFETY: the submission completed, so every pass's queries have
         // results.
-        let read = completed
-            && !passes.is_empty()
-            && unsafe {
-                let flags = vk::QueryResultFlags::TYPE_64;
-                let device = &gpu.device;
-                device
-                    .get_query_pool_results(self.pool, 0, &mut ticks, flags)
-                    .and_then(|()| device.get_query_pool_results(statistics, 0, &mut counts, flags))
-            }
-            .is_ok();
-        if read {
-            let bits = gpu.timestamp_valid_bits();
-            let nanos = |from, to| {
-                crate::encoder::timestamp_delta(ticks[from], ticks[to], bits) as f64
-                    * gpu.timestamp_period()
-            };
-            let mut totals = PASS_TOTALS.lock().expect("profile totals");
-            let totals = totals.get_or_insert_with(HashMap::new);
-            for (i, (slot, label, draws)) in passes.into_iter().enumerate() {
-                let slot = slot as usize;
-                if i > 0 {
-                    let entry = totals.entry(named("(between passes)")).or_default();
-                    entry.nanos += nanos(slot - 1, slot);
-                    entry.count += 1;
-                }
-                let entry = totals.entry(label).or_default();
-                entry.nanos += nanos(slot, slot + 1);
-                entry.count += 1;
-                entry.draws += u64::from(draws);
-                entry.vertices += counts[i][0];
-                entry.pixels += counts[i][1];
-            }
+        let read = unsafe {
+            device
+                .get_query_pool_results(self.pool, 0, &mut ticks, flags)
+                .and_then(|()| match self.statistics {
+                    Some(pool) => device.get_query_pool_results(pool, 0, &mut counts, flags),
+                    None => Ok(()),
+                })
+        };
+        if read.is_err() {
+            return;
         }
-        let mut pools = STATISTICS_POOLS.lock().expect("profile pools");
-        pools.push(statistics);
+        let bits = gpu.timestamp_valid_bits();
+        let nanos = |from, to| {
+            crate::encoder::timestamp_delta(ticks[from], ticks[to], bits) as f64
+                * gpu.timestamp_period()
+        };
+        if gpu_overlay::on() {
+            let mut parts = gpu_overlay::Times::default();
+            for pass in &passes {
+                let slot = pass.slot as usize;
+                if slot > 0 {
+                    parts[Part::Effects as usize] += nanos(slot - 1, slot);
+                }
+                parts[pass.label.1 as usize] += nanos(slot, slot + 1);
+            }
+            gpu_overlay::add(parts);
+        }
+        if !enabled() {
+            return;
+        }
+        let mut totals = PASS_TOTALS.lock().expect("profile totals");
+        let totals = totals.get_or_insert_with(HashMap::new);
+        for (pass, counts) in passes.into_iter().zip(counts) {
+            let slot = pass.slot as usize;
+            if slot > 0 {
+                let entry = totals.entry(named("(between passes)")).or_default();
+                entry.nanos += nanos(slot - 1, slot);
+                entry.count += 1;
+            }
+            let entry = totals.entry(pass.label.0).or_default();
+            entry.nanos += nanos(slot, slot + 1);
+            entry.count += 1;
+            entry.draws += u64::from(pass.draws);
+            entry.vertices += counts[0];
+            entry.pixels += counts[1];
+        }
     }
 
     /// Time `body`, recorded into `command`, under `label`.
@@ -277,7 +337,7 @@ impl Profile {
         label: &Arc<str>,
         body: impl FnOnce(),
     ) {
-        if self.statistics.is_some() {
+        if self.whole {
             self.draws.fetch_add(1, Ordering::Relaxed);
             return body();
         }
@@ -314,10 +374,19 @@ impl Profile {
 
     /// Total the retired spans and give the pool back.
     pub(crate) fn finish(&self, gpu: &Gpu, completed: bool) {
-        if let Some(statistics) = self.statistics {
-            self.finish_passes(gpu, statistics, completed);
+        if self.whole {
+            if completed {
+                self.read_passes(gpu);
+            }
+            STATISTICS_POOLS
+                .lock()
+                .expect("profile pools")
+                .extend(self.statistics);
             POOLS.lock().expect("profile pools").push(self.pool);
-            return report();
+            if enabled() {
+                report();
+            }
+            return;
         }
         let spans = std::mem::take(&mut *self.spans.lock().expect("profile spans"));
         let used = self.next.load(Ordering::Relaxed).min(QUERIES);

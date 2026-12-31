@@ -222,7 +222,7 @@ fn smoothed(
 
 /// Odometer steps per second over the last `VELOCITY_WINDOW`; zero once the
 /// mouse has stopped, since no report means no motion.
-fn velocity() -> [f32; 2] {
+pub(crate) fn velocity() -> [f32; 2] {
     let now = std::time::Instant::now();
     let reading = odometer();
     let motion = MOTION.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,6 +251,12 @@ pub(crate) fn watching() -> bool {
         || control::requested()
         || crate::redraw::on()
         || crate::shade::on()
+        || crate::world::on()
+        || crate::potato::on()
+        || crate::quality::on()
+        || crate::blur::on()
+        || crate::photo::on()
+        || crate::gpu_overlay::on()
 }
 
 /// Odometer steps per unit of host relative motion: fixed point, so the
@@ -344,7 +350,14 @@ fn delivery() -> std::sync::MutexGuard<'static, Delivered> {
 fn arrived(dx: f32, dy: f32) {
     // A free cursor turns no camera, and nor does the user's mouse while a
     // client of `ROSEMARY_CONTROL_SOCKET` has the window's input.
-    if !appkit::screen::pointer_is_captured() || sdl3::claim::active() {
+    if !sdl3::claim::active() {
+        on_its_way(dx, dy);
+    }
+}
+
+/// Someone who has the window's input moved the mouse, and the program is yet to know.
+fn on_its_way(dx: f32, dy: f32) {
+    if !appkit::screen::pointer_is_captured() {
         return;
     }
     let mut delivery = delivery();
@@ -396,6 +409,8 @@ fn moved(dx: f32, dy: f32) {
         motion.pop_front();
     }
     motion.push_back((std::time::Instant::now(), odometer()));
+    drop(motion);
+    crate::redraw::mouse_moved();
 }
 
 pub(crate) fn odometer() -> [u32; 2] {
@@ -576,6 +591,7 @@ pub(crate) struct Scene {
     /// The texture it is the image of, and whether shaders may read that.
     pub(crate) depth_texture: usize,
     pub(crate) samples_depth: bool,
+    pub(crate) one_sample: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
     /// How far DLSS had the viewport moved, in pixels.
@@ -584,7 +600,10 @@ pub(crate) struct Scene {
 
 /// A render pass being recorded that has a scene's shape.
 pub(crate) struct Candidate {
-    scene: Scene,
+    pub(crate) scene: Scene,
+    color_texture: usize,
+    /// `ROSEMARY_WORLD_SCALE`: the size it is drawn at, if smaller.
+    small: Option<(u32, u32)>,
     /// How much motion the program had when it began the pass.
     odometer: [u32; 2],
     sighting: Option<Sighting>,
@@ -624,6 +643,9 @@ pub(crate) fn candidate(descriptor: &crate::encoder::RenderPassDescriptor) -> Op
             sdl3::wayland::motion::observe(display, arrived, crate::redraw::pressed)
         });
         LISTENING.store(listening, Ordering::Release);
+        if listening {
+            sdl3::claim::listen(on_its_way, crate::redraw::pressed);
+        }
         gpu::report_once(match listening {
             true => "Late warp: reading the mouse as the compositor reports it",
             false => "Late warp: reading the mouse only as often as the program does",
@@ -668,20 +690,29 @@ pub(crate) fn candidate(descriptor: &crate::encoder::RenderPassDescriptor) -> Op
             depth_format: d.format,
             depth_texture: depth.texture as usize,
             samples_depth: d.usage.contains(vk::ImageUsageFlags::SAMPLED),
+            one_sample: (c.samples, d.samples) == (one, one),
             width: c.width,
             height: c.height,
             jitter: [0.0; 2],
         },
+        color_texture: color.texture as usize,
+        small: None,
         odometer: descriptor.odometer,
         sighting: None,
         begins: depth.load_action == LOAD_ACTION_CLEAR,
     })
 }
 
+/// The size of the last picture drawn into a drawable, once there was one.
+pub(crate) fn frame_size() -> Option<(u32, u32)> {
+    state().frame_size
+}
+
 impl Candidate {
     /// Look for the camera in the `bytes` bound at vertex buffer 0. The answer
-    /// is how far to move the pass's viewport, in pixels.
-    pub(crate) fn look(&mut self, bytes: &[u8]) -> [f32; 2] {
+    /// is how far to move the pass's viewport, in pixels, and how much smaller to
+    /// make it.
+    pub(crate) fn look(&mut self, bytes: &[u8]) -> ([f32; 2], [f32; 2]) {
         if self.sighting.is_none() {
             self.sighting = Camera::recognize(bytes).map(|camera| Sighting {
                 camera,
@@ -690,10 +721,27 @@ impl Candidate {
             });
             let size = (self.scene.width, self.scene.height);
             if self.sighting.is_some() && state().frame_size == Some(size) {
-                self.scene.jitter = crate::dlss::next_jitter();
+                self.scene.jitter = crate::photo::offset().unwrap_or_else(crate::dlss::next_jitter);
+                let readable = COLOR_FORMATS.contains(&self.scene.color_format)
+                    && self.scene.one_sample
+                    && self.scene.samples_depth;
+                if crate::world::on() && self.begins && readable {
+                    self.small = Some(crate::world::drawn(size));
+                }
             }
         }
-        self.scene.jitter
+        let scale = self.small.map_or([1.0; 2], |(width, height)| {
+            [
+                width as f32 / self.scene.width as f32,
+                height as f32 / self.scene.height as f32,
+            ]
+        });
+        (self.scene.jitter, scale)
+    }
+
+    /// The size it is drawn at, if smaller than it is to be, and its camera.
+    pub(crate) fn drawn(&self) -> Option<((u32, u32), Camera)> {
+        Some((self.small?, self.sighting?.camera))
     }
 
     /// The scene and its camera, if this was the first of its passes, of the size of
@@ -702,6 +750,11 @@ impl Candidate {
         let size = (self.scene.width, self.scene.height);
         let camera = self.sighting?.camera;
         (self.begins && state().frame_size == Some(size)).then_some((self.scene, camera))
+    }
+
+    /// Whether it is the first of a frame's passes, as far as is known before a draw.
+    pub(crate) fn may_begin_a_frame(&self) -> bool {
+        self.begins && state().frame_size == Some((self.scene.width, self.scene.height))
     }
 
     pub(crate) fn wants_camera(&self) -> bool {
@@ -867,7 +920,7 @@ const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Default)]
 struct State {
     calibration: Calibration,
-    pending: Option<(Scene, Sighting)>,
+    pending: Option<Pending>,
     drawables: Vec<vk::Image>,
     /// The camera behind what each drawable holds, if it was recognized.
     shown: Vec<(vk::Image, Camera)>,
@@ -1001,7 +1054,10 @@ pub(crate) fn take_camera(drawable: vk::Image) -> Option<control::frames::Camera
         .shown
         .iter()
         .position(|(image, _)| *image == drawable)?;
-    Some(state.shown.swap_remove(at).1.described())
+    let camera = state.shown.swap_remove(at).1;
+    drop(state);
+    crate::motion_log::made(drawable, &camera);
+    Some(camera.described())
 }
 
 /// A candidate's pass has ended: it is the scene to warp if it showed a camera.
@@ -1019,7 +1075,49 @@ pub(crate) fn scene_ended(candidate: Candidate) {
     }
     state.status.cameras += 1;
     state.calibration.learn(sighting);
-    state.pending = Some((candidate.scene, sighting));
+    // A later pass may draw more over the same scene at its whole size.
+    let before = state.pending.take();
+    let enlarged = candidate.small.is_some()
+        || before
+            .as_ref()
+            .is_some_and(|last| last.enlarged && last.scene.color == candidate.scene.color);
+    let textures = [candidate.color_texture, candidate.scene.depth_texture];
+    state.pending = Some(Pending {
+        scene: candidate.scene,
+        sighting,
+        enlarged,
+        kept: Kept::new(textures),
+    });
+    // What lets go of a texture may come back here.
+    drop(state);
+    drop(before);
+}
+
+/// Textures that are kept until work that uses them has them.
+struct Kept([usize; 2]);
+
+impl Kept {
+    fn new(textures: [usize; 2]) -> Self {
+        Self(textures.map(|texture| objc::arc::retain(texture as objc::object::Id) as usize))
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        for texture in self.0 {
+            objc::arc::release(texture as objc::object::Id);
+        }
+    }
+}
+
+/// A scene that was drawn, until the pass that lays it over a drawable: that may be in
+/// another command buffer, once the program let go of the first and of its textures.
+struct Pending {
+    scene: Scene,
+    sighting: Sighting,
+    /// It was enlarged, and so went through DLSS.
+    enlarged: bool,
+    kept: Kept,
 }
 
 #[repr(C)]
@@ -1038,8 +1136,8 @@ struct Params {
 }
 
 /// The shader's passes: find the nearest surface to land on each pixel, find
-/// where it came from, and make the picture.
-const STAGES: u32 = 3;
+/// where it came from, fill what the turn uncovered, and make the picture.
+const STAGES: u32 = 4;
 
 struct Target {
     width: u32,
@@ -1047,7 +1145,8 @@ struct Target {
     /// The scene as it was drawn, and its depth.
     source: GpuImage,
     depth: GpuBuffer,
-    /// What landed on each pixel: a depth key and the index it came from.
+    /// What landed on each pixel: a depth key, and one more than the index it
+    /// came from.
     landed: GpuBuffer,
     warped: GpuImage,
     pass: ComputePass<Params>,
@@ -1181,13 +1280,12 @@ impl Warp {
     }
 }
 
-/// Before the pass `descriptor` begins on `cb`: antialias and warp the last
+/// Before the pass `descriptor` begins on `command`: antialias and warp the last
 /// scene if this pass draws a frame of its size into a drawable. The answer is
 /// that frame, if `ROSEMARY_TICK_FPS` is to draw it again, and not this to warp
 /// it: its camera, how far the mouse was then, and the drawable.
 pub(crate) fn before_pass(
-    gpu: &'static Gpu,
-    cb: vk::CommandBuffer,
+    command: &mut crate::encoder::CommandBuffer,
     descriptor: &crate::encoder::RenderPassDescriptor,
 ) -> Option<(Camera, [u32; 2], vk::Image)> {
     let texture = descriptor.colors[0].texture;
@@ -1196,14 +1294,24 @@ pub(crate) fn before_pass(
     }
     // SAFETY: only textures of this crate's are attached.
     let image = &unsafe { object::body_ref::<Texture>(texture) }.image;
-    let (scene, sighting) = {
+    let pending = {
         let mut state = state();
         if !state.drawables.contains(&image.image) {
             return None;
         }
         state.frame_size = Some((image.width, image.height));
-        let (scene, sighting) = state.pending.take()?;
+        state.pending.take()?
+    };
+    let Pending {
+        scene,
+        sighting,
+        enlarged,
+        kept,
+    } = pending;
+    {
+        let mut state = state();
         state.status.drawable_passes += 1;
+        crate::quality::frame();
         if (scene.width, scene.height) != (image.width, image.height) {
             return None;
         }
@@ -1214,13 +1322,44 @@ pub(crate) fn before_pass(
                 .retain(|(shown, _)| *shown != image.image && state.drawables.contains(shown));
             state.shown.push((image.image, sighting.camera));
         }
-        (scene, sighting)
-    };
+    }
+    for texture in kept.0 {
+        command.retain(texture as objc::object::Id);
+    }
+    drop(kept);
+    let frame = finish_scene(command, scene, sighting, enlarged, image.image);
+    if crate::photo::on() {
+        crate::photo::expose(command, &scene, &sighting.camera, image);
+    }
+    frame
+}
+
+/// All that is done to `scene` before it is laid over `drawable`, as [`before_pass`] says.
+fn finish_scene(
+    command: &mut crate::encoder::CommandBuffer,
+    scene: Scene,
+    sighting: Sighting,
+    enlarged: bool,
+    drawable: vk::Image,
+) -> Option<(Camera, [u32; 2], vk::Image)> {
+    let gpu = command.gpu;
     if crate::dlss::requested() {
-        // It carries its picture from frame to frame, so none is drawn twice.
-        crate::dlss::record(gpu, cb, &scene, sighting.camera);
-    } else if crate::redraw::on() {
-        return Some((sighting.camera, sighting.odometer, image.image));
+        // A scene that is enlarged has been through it.
+        if !enlarged {
+            let cb = command.command_buffer;
+            let size = (scene.width, scene.height);
+            let movers = command.movers(&sighting.camera);
+            crate::dlss::record(gpu, cb, &scene, size, sighting.camera, &movers);
+            command.note_dlss();
+        }
+        crate::dlss::paint(command, &scene);
+    }
+    if crate::blur::on() && scene.one_sample {
+        crate::blur::record(command, scene, sighting.camera);
+    }
+    command.forget_movers();
+    if crate::redraw::on() {
+        return Some((sighting.camera, sighting.odometer, drawable));
     }
     if !enabled() || !appkit::screen::pointer_is_captured() {
         return None;
@@ -1271,7 +1410,7 @@ pub(crate) fn before_pass(
         }
     });
     if let Some(warp) = slot.as_mut()
-        && let Err(reason) = warp.record(cb, scene, params)
+        && let Err(reason) = warp.record(command.command_buffer, scene, params)
     {
         gpu::report_once(format!("Late warp off: {reason}"));
         // Trying again would allocate again every frame. Work already
@@ -1444,7 +1583,14 @@ mod tests {
         let picture = scene.run(&colors, &depths, |cb, scene| {
             warp.record(cb, scene, params).unwrap()
         });
-        let (mut kept, mut kept_in_box, mut worst) = (0, 0, 0.0f32);
+        let mut reached = vec![false; picture.len()];
+        for (x, y) in texels() {
+            let at = lands(x, y).map(|v| v.floor() as i32 as u32);
+            if at[0] < width && at[1] < height {
+                reached[(at[1] * width + at[0]) as usize] = true;
+            }
+        }
+        let (mut kept, mut kept_in_box, mut filled, mut worst) = (0, 0, 0, 0.0f32);
         for ((x, y), pixel) in texels().zip(&picture) {
             let from = (pixel[0] as u32, pixel[1] as u32);
             if from == (x, y) {
@@ -1459,13 +1605,128 @@ mod tests {
             let miss = (at[0] - x as f32 - 0.5)
                 .abs()
                 .max((at[1] - y as f32 - 0.5).abs());
+            if miss > 1.51 && !reached[(y * width + x) as usize] {
+                assert!(!boxed(from.0, from.1), "the box shows where it is not");
+                filled += 1;
+                continue;
+            }
             worst = worst.max(miss);
         }
-        eprintln!("kept {kept}, in the box {kept_in_box}, worst miss {worst} px");
+        eprintln!("kept {kept}, in the box {kept_in_box}, filled {filled}, worst miss {worst} px");
         assert!(worst <= 1.51, "a pixel came from {worst} pixels away");
         assert_eq!(kept_in_box, 0, "pinholes opened in a whole surface");
         // The revealed strips and the dither beside them, and no more.
         assert!(kept > 0 && kept < (width * height / 4) as usize, "{kept}");
+    }
+
+    /// A square of its own colour before a far wall, each pixel's other colours
+    /// its coordinates, seen by a camera that orbits the square or just behind it.
+    #[test]
+    fn what_a_turn_uncovers_beside_something_near_shows_the_wall_behind_it() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        let Some(gpu) = crate::compute_pass::testing::gpu() else {
+            return;
+        };
+        let (width, height) = (640u32, 360u32);
+        let (fx, fy) = (0.8, 0.8 * width as f32 / height as f32);
+        let (square, wall) = (10.0, 60.0);
+        let camera = Camera {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            back: [0.0, 0.0, 1.0],
+            position: [0.0; 3],
+            fx,
+            fy,
+            near: 0.1,
+        };
+        let squared = |x: u32, y: u32| (260..380).contains(&x) && (120..240).contains(&y);
+        let texels = || (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let colors: Vec<_> = texels()
+            .map(|(x, y)| [f32::from(u8::from(squared(x, y))), x as f32, y as f32, 1.0])
+            .collect();
+        let depths: Vec<_> = texels()
+            .map(|(x, y)| camera.near / if squared(x, y) { square } else { wall })
+            .collect();
+        let scene = crate::compute_pass::testing::TestScene::new(gpu, width, height);
+        let mut warp = Warp::new(gpu).unwrap();
+        let mut turn = |yaw: f32, pitch: f32, pivot: f32| {
+            let [x, y] = odometer();
+            let params = Params {
+                right: camera.axis(0),
+                up: camera.axis(1),
+                back: camera.axis(2),
+                lens: [fx, fy, camera.near, pivot],
+                gain: [1.0, 1.0, PITCH_LIMIT, 0.0],
+                base: [x, y, width, height],
+                ahead: [yaw, pitch, 0.0, 0.0],
+                stage: [0; 4],
+            };
+            scene.run(&colors, &depths, |cb, scene| {
+                warp.record(cb, scene, params).unwrap()
+            })
+        };
+        assert!(turn(0.0, 0.0, square) == colors, "a still picture changed");
+        for (yaw, pitch) in [(0.07, 0.0), (-0.07, 0.0), (0.0, 0.07), (0.0, -0.07)] {
+            for pivot in [square + 1.5, square] {
+                let picture = turn(yaw, pitch, pivot);
+                let turned = camera.turned(yaw, pitch, pivot);
+                let rows = turned.rows();
+                // Where the square is now, and a pixel around it for rounding.
+                let mut silhouette = vec![false; colors.len()];
+                for (x, y) in texels().filter(|&(x, y)| squared(x, y)) {
+                    let point = [
+                        ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0) / fx * square,
+                        (1.0 - (y as f32 + 0.5) / height as f32 * 2.0) / fy * square,
+                        -square,
+                    ];
+                    let [across, up, away] = rows.map(|r| dot([r[0], r[1], r[2]], point) + r[3]);
+                    let at = [
+                        ((across / away * 0.5 + 0.5) * width as f32) as u32,
+                        ((0.5 - up / away * 0.5) * height as f32) as u32,
+                    ];
+                    for y in at[1] - 1..=at[1] + 1 {
+                        let start = (y * width + at[0] - 1) as usize;
+                        silhouette[start..start + 3].fill(true);
+                    }
+                }
+                let (mut ghosts, mut unturned, mut streaks) = (0, 0, 0);
+                let step = if yaw != 0.0 { 1 } else { width as usize };
+                for ((x, y), at) in texels().zip(0..) {
+                    if silhouette[at] {
+                        continue;
+                    }
+                    let pixel = picture[at];
+                    ghosts += u32::from(pixel[0] != 0.0);
+                    // What was never drawn is at the picture's edge, and keeps it.
+                    if !(160..480).contains(&x) || !(90..270).contains(&y) {
+                        continue;
+                    }
+                    // One alone may be mirrored onto itself, two in a row not.
+                    unturned +=
+                        u32::from(pixel == colors[at] && picture[at - step] == colors[at - step]);
+                    streaks +=
+                        u32::from(pixel == picture[at - step] && pixel == picture[at - 2 * step]);
+                }
+                eprintln!(
+                    "turned {yaw} {pitch} about {pivot}: {ghosts} ghosts, {unturned} left behind, {streaks} in streaks"
+                );
+                assert_eq!(ghosts, 0, "the square shows where it is not");
+                assert_eq!(unturned, 0, "the unturned picture shows beside the square");
+                assert_eq!(streaks, 0, "a texel is drawn out into a streak");
+                let edge = if yaw != 0.0 {
+                    [180 * width, 180 * width + width - 1]
+                } else {
+                    [320, (height - 1) * width + 320]
+                };
+                assert!(
+                    edge.iter()
+                        .any(|&at| picture[at as usize] == colors[at as usize]),
+                    "the picture's edge shows something made up"
+                );
+            }
+        }
     }
 
     #[test]

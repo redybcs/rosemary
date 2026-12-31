@@ -167,7 +167,8 @@ fn allocate() -> u64 {
     words[slot::SELF] = thread;
     // os_unfair_lock records its owner as this port; 0 would read as "unlocked" and exclude nothing.
     words[slot::MACH_THREAD_SELF] =
-        crate::mach::space::borrow_thread(crate::process::host_self(), crate::process::thread_id()) as u64;
+        crate::mach::space::borrow_thread(crate::process::host_self(), crate::process::thread_id())
+            as u64;
     words[slot::ERRNO] = crate::errno::guest_location() as usize as u64;
     words[slot::STACK_GUARD] = STACK_CHK_GUARD;
     words[slot::PTR_MUNGE] = base.rotate_left(17) | 1;

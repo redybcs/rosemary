@@ -59,9 +59,13 @@ impl Encoder {
             capture_constants: Vec::new(),
             capture_buffers: Vec::new(),
             late_warp: None,
+            caught: None,
+            water: false,
+            left_out: false,
+            shadow: None,
             late_warp_buffer: std::ptr::null_mut(),
             lit: None,
-            redraw_buffers: [[std::ptr::null_mut(); 2]; STAGES],
+            redraw_buffers: [[std::ptr::null_mut(); crate::redraw::MOVING_SLOTS.len()]; STAGES],
             overlay_buffers: None,
             visibility: None,
             visibility_run: None,
@@ -122,6 +126,9 @@ impl Encoder {
             } else {
                 // A pass began when the encoder was made.
                 end_pass(command.gpu, command.command_buffer);
+                if let Some(profile) = &command.profile {
+                    profile.end_pass(&command.gpu.device, command.command_buffer);
+                }
             }
             encoder.in_render_pass = false;
             visibility::resolve(encoder);
@@ -189,12 +196,34 @@ impl Encoder {
             encoder.capture_buffers.clear();
             encoder.late_warp_buffer = std::ptr::null_mut();
             encoder.overlay_buffers = None;
+            let caught = encoder.caught.take();
             if let Some(candidate) = encoder.late_warp.take() {
+                let (gpu, cb) = (command.gpu, command.command_buffer);
+                let drawn = candidate.drawn();
                 if crate::shade::on()
                     && let Some((scene, camera)) = candidate.begins_a_frame()
                 {
-                    let (gpu, cb) = (command.gpu, command.command_buffer);
-                    crate::shade::record(gpu, cb, scene, &camera, encoder.lit.take());
+                    let (width, height) =
+                        drawn.map_or((scene.width, scene.height), |(size, _)| size);
+                    let scene = crate::latewarp::Scene {
+                        width,
+                        height,
+                        ..scene
+                    };
+                    let rays = caught.and_then(|caught| caught.build(&gpu.device, cb));
+                    crate::shade::record(gpu, cb, scene, &camera, encoder.lit.take(), rays);
+                }
+                // Which may be in a later pass than all that hides something.
+                if std::mem::take(&mut encoder.water) && drawn.is_none() {
+                    crate::shade::reflect_in_water(cb, candidate.scene);
+                }
+                if let Some((small, camera)) = drawn {
+                    let movers = match crate::dlss::requested() {
+                        true => command.movers(&camera),
+                        false => Vec::new(),
+                    };
+                    crate::world::enlarge(gpu, cb, candidate.scene, small, camera, &movers);
+                    command.note_dlss();
                 }
                 crate::latewarp::scene_ended(candidate);
             }
@@ -276,6 +305,24 @@ impl Encoder {
             Some(label) => profile.span(&command.gpu.device, command.command_buffer, label, body),
             None => body(),
         }
+    }
+
+    /// Record a draw of so many corners in all, and keep them if rays are to meet it.
+    pub(super) fn record_draw(&mut self, corners: u64, draw: impl FnOnce()) {
+        if self.caught.is_none() {
+            return self.record(draw);
+        }
+        let mut caught = self.caught.take();
+        // SAFETY: only pipeline states of this crate's are ever bound.
+        let traced = || unsafe { object::body::<RenderPipeline>(self.render_pipeline) }.is_traced();
+        match &mut caught {
+            Some(caught) if self.render_dynamic.is_some_and(|d| d.is_solid()) && traced() => {
+                let cb = self.command().command_buffer;
+                self.record(|| caught.during(cb, corners, draw));
+            }
+            _ => self.record(draw),
+        }
+        self.caught = caught;
     }
 
     /// Record work timed under a fixed name rather than the bound pipeline's.
@@ -1191,13 +1238,7 @@ impl Encoder {
             (image.format == format && image.depth >= depth).then_some(texture)
         };
         let bound = |index: usize| !self.textures[FRAGMENT][index].is_null();
-        let reads = |index: usize| {
-            state.resources.iter().any(|resource| {
-                resource.stage == metal_translate::ir::Stage::Fragment
-                    && resource.kind == ResourceKind::Texture
-                    && resource.metal_index as usize == index
-            })
-        };
+        let reads = |index: usize| reads_texture(state, index);
         let holds = |index: usize, length: u64| {
             let binding = &self.buffers[FRAGMENT][index];
             (binding.buffer != vk::Buffer::null()
@@ -1229,6 +1270,17 @@ impl Encoder {
         })
     }
 
+    /// Whether a draw with `state` looks Roblox's own ambient occlusion up, which it does by
+    /// window position. Where there is none it is given a texture of a few pixels.
+    fn shaded_by_window(&self, state: &RenderPipeline) -> bool {
+        const OCCLUSION: usize = 10;
+        let texture = self.textures[FRAGMENT][OCCLUSION];
+        // SAFETY: only textures of this crate's are bound.
+        !texture.is_null()
+            && unsafe { object::body_ref::<Texture>(texture) }.image.width > 16
+            && reads_texture(state, OCCLUSION)
+    }
+
     /// Bind the pipeline variant and the resources one draw needs.
     pub(super) fn prepare_draw(
         &mut self,
@@ -1238,14 +1290,34 @@ impl Encoder {
         if self.kind != Kind::Render || self.render_pipeline.is_null() || !self.in_render_pass {
             return None;
         }
+        if let Some(image) = self.shadow.take()
+            && let Some(lazy) = self.lazy.as_mut().filter(|lazy| !lazy.begun)
+            && seen_from(&self.buffers[VERTEX][0])
+                .is_some_and(|from| crate::reuse::shadow(image, &from))
+        {
+            lazy.works_undrawn = false;
+            self.left_out = true;
+        }
+        if self.left_out {
+            return None;
+        }
         // SAFETY: only a render pipeline state of this crate's is ever bound.
         let state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        if state.left_out {
+            return None;
+        }
         self.writes_elsewhere |= state.writes_resources;
+        self.water |= state.water;
         if !state.supports_base_instance(base_instance) {
             gpu::trace_once(
                 "a draw with a vertex step rate greater than one and a non-zero base instance is unsupported by this Vulkan device",
             );
             return None;
+        }
+        if self.late_warp.as_ref().is_some_and(|c| c.drawn().is_some())
+            && self.shaded_by_window(state)
+        {
+            crate::world::refuse();
         }
         if self.lit.is_none_or(|lit| lit.lamps.is_none())
             && self.late_warp.is_some()
@@ -1302,4 +1374,28 @@ impl Encoder {
         stats::count(Counter::Draws);
         Some((device, vk_command))
     }
+}
+
+/// The matrix a shader's constants begin with, as the program wrote it.
+fn seen_from(binding: &BufferBinding) -> Option<[u8; crate::reuse::SEEN_FROM]> {
+    if binding.object.is_null() {
+        return None;
+    }
+    // SAFETY: only a buffer of this crate's is ever bound.
+    let inner = &unsafe { object::body_ref::<Buffer>(binding.object) }.inner;
+    let at = binding.offset.checked_sub(binding.base)?;
+    let end = at.checked_add(crate::reuse::SEEN_FROM as u64)?;
+    (!inner.contents.is_null() && end <= inner.length).then(|| {
+        // SAFETY: the mapping covers `inner.length` bytes.
+        unsafe { inner.contents.add(at as usize).cast::<[u8; 64]>().read() }
+    })
+}
+
+/// Whether the fragment shader of `state` reads the texture at `index`.
+fn reads_texture(state: &RenderPipeline, index: usize) -> bool {
+    state.resources.iter().any(|resource| {
+        resource.stage == metal_translate::ir::Stage::Fragment
+            && resource.kind == ResourceKind::Texture
+            && resource.metal_index as usize == index
+    })
 }

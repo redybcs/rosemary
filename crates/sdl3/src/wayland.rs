@@ -121,7 +121,8 @@ static CURSOR_SHAPE_MANAGER_REQUESTS: [Message; 3] = [
         types: (&raw const CURSOR_SHAPE_DEVICE_TYPES).cast(),
     },
 ];
-static CURSOR_SHAPE_DEVICE_TYPES: Types<2> = Types([&raw const CURSOR_SHAPE_DEVICE_INTERFACE, std::ptr::null()]);
+static CURSOR_SHAPE_DEVICE_TYPES: Types<2> =
+    Types([&raw const CURSOR_SHAPE_DEVICE_INTERFACE, std::ptr::null()]);
 static CURSOR_SHAPE_DEVICE_INTERFACE: Interface = Interface {
     name: c"wp_cursor_shape_device_v1".as_ptr(),
     version: 1,
@@ -364,11 +365,15 @@ fn client() -> Option<&'static Client> {
                     wl_display_read_events: std::mem::transmute::<
                         *mut c_void,
                         unsafe extern "C" fn(*mut c_void) -> c_int,
-                    >(symbol(c"wl_display_read_events")?),
+                    >(symbol(
+                        c"wl_display_read_events",
+                    )?),
                     wl_display_cancel_read: std::mem::transmute::<
                         *mut c_void,
                         unsafe extern "C" fn(*mut c_void),
-                    >(symbol(c"wl_display_cancel_read")?),
+                    >(symbol(
+                        c"wl_display_cancel_read",
+                    )?),
                     wl_display_flush: std::mem::transmute::<
                         *mut c_void,
                         unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -930,7 +935,11 @@ unsafe extern "C" fn enter(
         let showed_band_cursor = with_state(|state| {
             state.band.serials.retain(|(p, _)| *p != pointer as usize);
             state.band.serials.push((pointer as usize, serial));
-            let showed = state.band.shapes.iter().any(|(p, _)| *p == pointer as usize);
+            let showed = state
+                .band
+                .shapes
+                .iter()
+                .any(|(p, _)| *p == pointer as usize);
             state.band.shapes.retain(|(p, _)| *p != pointer as usize);
             showed
         });
@@ -1122,7 +1131,12 @@ unsafe extern "C" fn button(
     if pressed {
         let target = with_state(|state| {
             let &(_, surface, x, y) = state.focus.iter().find(|f| f.0 == pointer as usize)?;
-            let seat = state.band.seats.iter().find(|(p, _)| *p == pointer as usize)?.1;
+            let seat = state
+                .band
+                .seats
+                .iter()
+                .find(|(p, _)| *p == pointer as usize)?
+                .1;
             Some((surface, x, y, seat))
         });
         if let Some((surface, x, y, seat)) = target

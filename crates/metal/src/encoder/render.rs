@@ -224,9 +224,36 @@ impl Encoder {
             return;
         };
         // SAFETY: recording into this command buffer.
-        self.record(|| unsafe {
+        let corners = u64::from(count / 3 * 3) * u64::from(instances);
+        self.record_draw(corners, || unsafe {
             device.cmd_draw(command, count, instances, first, base_instance);
         });
+        if crate::photo::on() {
+            self.finish_photo(corners);
+        }
+    }
+
+    /// `ROSEMARY_PHOTO`: a draw of so many corners was recorded. If it is the first after a
+    /// scene was taken and laid that over the drawable, the picture is taken again from there.
+    fn finish_photo(&mut self, corners: u64) {
+        let shot = self.command().captures.last_mut();
+        let Some(finishing) = shot
+            .and_then(|capture| capture.photo.as_mut())
+            .and_then(|shot| shot.finishing.take())
+        else {
+            return;
+        };
+        let texture = self.textures[FRAGMENT][0];
+        let onto = |(image, _): &(vk::Image, _)| *image == finishing.drawable;
+        if corners == 3
+            && self.lazy.is_some()
+            && self.attachments.iter().any(onto)
+            && !texture.is_null()
+            // SAFETY: only textures of this crate's are bound.
+            && unsafe { object::body_ref::<Texture>(texture) }.image.image == finishing.scene
+        {
+            self.split_pass(|command| crate::photo::retake(command, &finishing));
+        }
     }
 
     /// Tell [`control::overlay`] of a draw that is overlay text. `true` when
@@ -271,7 +298,8 @@ impl Encoder {
             return;
         }
         // SAFETY: recording into this command buffer.
-        self.record(|| unsafe {
+        let corners = u64::from(draw.count / 3 * 3) * u64::from(draw.instances);
+        self.record_draw(corners, || unsafe {
             device.cmd_draw_indexed(
                 command,
                 draw.count,
@@ -281,6 +309,9 @@ impl Encoder {
                 draw.base_instance,
             );
         });
+        if crate::photo::on() {
+            self.finish_photo(corners);
+        }
     }
 
     /// `false`, with nothing bound, where the device has no way to the buffer.

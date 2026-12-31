@@ -401,6 +401,9 @@ fn instance_extensions(
         wanted.push(ash::khr::get_surface_capabilities2::NAME);
         wanted.push(ash::ext::surface_maintenance1::NAME);
     }
+    if crate::swapchain::hdr::peak().is_some() && has(ash::ext::swapchain_colorspace::NAME) {
+        wanted.push(ash::ext::swapchain_colorspace::NAME);
+    }
     (wanted, flags)
 }
 

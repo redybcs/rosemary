@@ -1,0 +1,149 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_GOOGLE_include_directive : require
+// ROSEMARY_OVERDRIVE: evens out what lamps.comp found by a single ray for each part of
+// the picture, over the frames before and over what is beside it.
+
+#include "lamp.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D bounced;
+layout(binding = 1, rgba16f) uniform writeonly image2D even_a;
+layout(binding = 2, rgba16f) uniform writeonly image2D even_b;
+layout(binding = 9) uniform texture2D a_read;
+layout(binding = 10) uniform texture2D b_read;
+// What it was a frame ago, and of how many frames that is; and how far away.
+layout(binding = 3, rgba16f) uniform image2D before;
+layout(binding = 4, r32f) uniform image2D before_away;
+// The constants of the frame before, and how many frames there were.
+layout(binding = 6, std430) buffer Past {
+    vec4 past[62];
+    uint frame;
+};
+
+#ifdef MIRRORED
+// Instead, what is seen in surfaces: that is evened out only as far as they are rough.
+#define GLOSS 11
+#include "gloss.glsl"
+layout(binding = 8) uniform texture2D depth;
+
+float rough_at(ivec2 at) {
+    ivec2 whole = min(at * 2, ivec2(p.size) - 1);
+    return gloss_at(whole, texelFetch(depth, whole, 0).x).x;
+}
+
+float blurred(ivec2 at) {
+    return mix(24.0, 1.0, smoothstep(0.05, 0.4, rough_at(at)));
+}
+#else
+float blurred(ivec2 at) {
+    return 1.0;
+}
+#endif
+
+const uint OVER_TIME = 0u;
+const uint KEEP = 1u;
+const uint LAST = 3u;
+// So many frames count at most: more would lag behind what moves.
+const float MOST = 32.0;
+
+ivec2 half_size() {
+    return ivec2((p.size + 1) / 2);
+}
+
+float alike(float there, float away) {
+    return max(1.0 - abs(there - away) / (0.03 * away + 0.1), 0.0);
+}
+
+void over_time(ivec2 at) {
+    vec4 now = texelFetch(bounced, at, 0);
+    vec4 here = vec4(eye() + ray(vec2(at * 2) + 0.5) * now.a, 1.0);
+    float away = dot(here, past[3]);
+    vec3 sum = vec3(0.0);
+    float frames = 0.0;
+    float weights = 0.0;
+    if (frame > 0u && away > past[2].w) {
+        vec2 ndc = vec2(dot(here, past[0]), dot(here, past[1])) / away;
+        vec2 from = ((ndc * vec2(0.5, -0.5) + 0.5) * vec2(p.size) - 0.5) / 2.0;
+        ivec2 first = ivec2(floor(from));
+        vec2 part = from - vec2(first);
+        for (int i = 0; i < 4; i++) {
+            ivec2 step = ivec2(i & 1, i >> 1);
+            ivec2 beside = first + step;
+            if (any(lessThan(beside, ivec2(0))) || any(greaterThanEqual(beside, half_size()))) {
+                continue;
+            }
+            vec2 near = mix(1.0 - part, part, vec2(step));
+            float weight = near.x * near.y * alike(imageLoad(before_away, beside).x, away);
+            vec4 was = imageLoad(before, beside);
+            sum += was.rgb * weight;
+            frames += was.a * weight;
+            weights += weight;
+        }
+    }
+    if (weights > 0.05) {
+        frames = min(frames / weights + 1.0, MOST);
+        now.rgb = mix(sum / weights, now.rgb, 1.0 / frames);
+    } else {
+        frames = 1.0;
+    }
+    imageStore(even_a, at, vec4(now.rgb, frames));
+}
+
+vec4 beside_at(ivec2 at) {
+    return p.stage == 2u ? texelFetch(b_read, at, 0) : texelFetch(a_read, at, 0);
+}
+
+void over_what_is_beside(ivec2 at) {
+    vec4 middle = beside_at(at);
+    float away = texelFetch(bounced, at, 0).a;
+    // Farther apart each time, as "Edge-Avoiding A-Trous Wavelet Transform for fast Global
+    // Illumination Filtering" (Dammertz et al. 2010) has it.
+    int apart = 1 << (p.stage - 1u) * 2u;
+    float sharp = 0.4 * blurred(at);
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            ivec2 to = clamp(at + ivec2(x, y) * apart, ivec2(0), half_size() - 1);
+            float weight = exp(-sharp * float(x * x + y * y)) * alike(texelFetch(bounced, to, 0).a, away) + 1e-5;
+            sum += beside_at(to).rgb * weight;
+            weights += weight;
+        }
+    }
+    vec4 even = vec4(sum / weights, middle.a);
+#ifdef MIRRORED
+    // Nothing is seen in what is dull, whatever shines beside it.
+    if (rough_at(at) >= DULL) {
+        even.rgb = vec3(0.0);
+    }
+#endif
+    if (p.stage == 2u) {
+        imageStore(even_a, at, even);
+    } else {
+        imageStore(even_b, at, even);
+    }
+    if (p.stage == KEEP) {
+        imageStore(before, at, middle);
+        imageStore(before_away, at, vec4(away));
+    }
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (p.stage == LAST && gl_GlobalInvocationID.xy == uvec2(0)) {
+        for (int i = 0; i < 62; i++) {
+            past[i] = globals[i];
+        }
+        frame++;
+    }
+    if (any(greaterThanEqual(at, half_size()))) {
+        return;
+    }
+    if (p.stage == OVER_TIME) {
+        over_time(at);
+    } else {
+        over_what_is_beside(at);
+    }
+}

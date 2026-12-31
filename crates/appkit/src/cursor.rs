@@ -1743,13 +1743,28 @@ mod tests {
     #[test]
     fn a_rectangles_cursor_goes_up_as_it_is_entered_and_a_programs_own_stays_after() {
         let (rect, own, current) = (1 as Id, 2 as Id, 3 as Id);
-        assert_eq!(chosen_cursor(Some(rect), true, own, current), rect, "entering, or a rebuild");
-        assert_eq!(chosen_cursor(Some(rect), false, own, current), own, "a move inside keeps the program's");
-        assert_eq!(chosen_cursor(Some(rect), false, std::ptr::null_mut(), current), rect);
-        assert_eq!(chosen_cursor(None, true, own, current), current, "outside every rectangle");
+        assert_eq!(
+            chosen_cursor(Some(rect), true, own, current),
+            rect,
+            "entering, or a rebuild"
+        );
+        assert_eq!(
+            chosen_cursor(Some(rect), false, own, current),
+            own,
+            "a move inside keeps the program's"
+        );
+        assert_eq!(
+            chosen_cursor(Some(rect), false, std::ptr::null_mut(), current),
+            rect
+        );
+        assert_eq!(
+            chosen_cursor(None, true, own, current),
+            current,
+            "outside every rectangle"
+        );
     }
 
-#[test]
+    #[test]
     fn releasing_a_view_drops_its_cursor_rectangles() {
         crate::bootstrap();
         let cursor =

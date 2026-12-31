@@ -428,6 +428,9 @@ enum Command {
     Shaders {
         /// .app bundle, directory, .metallib or shader pack
         path: std::path::PathBuf,
+        /// Also say how many of Roblox's shaders each effect made for them still knows
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -459,6 +462,26 @@ struct AotOptions {
     no_progress: bool,
 }
 
+fn check_shaders(path: &std::path::Path) -> ExitCode {
+    let known = match metal::bundle_shaders::check(path) {
+        Ok(known) => known,
+        Err(e) => {
+            eprintln!("rosemary: shaders: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for (effect, count) in &known {
+        println!("{count:6}  {effect}");
+    }
+    match known.iter().all(|(_, count)| *count > 0) {
+        true => ExitCode::SUCCESS,
+        false => {
+            eprintln!("rosemary: shaders: what has 0 does nothing in this version");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Parsed from `args_os`: a process argument is a byte string, and
     // `std::env::args` *panics* on one that is not UTF-8. Some apps spawn
@@ -471,7 +494,8 @@ fn main() -> ExitCode {
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
         Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
         Some(Command::Aot(options)) => aot(options),
-        Some(Command::Shaders { path }) => match metal::bundle_shaders::translate(&path) {
+        Some(Command::Shaders { path, check: true }) => check_shaders(&path),
+        Some(Command::Shaders { path, .. }) => match metal::bundle_shaders::translate(&path) {
             Ok((translated, refused)) => {
                 println!("rosemary: {translated} shader modules ready, {refused} refused");
                 ExitCode::SUCCESS

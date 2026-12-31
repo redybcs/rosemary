@@ -1849,7 +1849,8 @@ fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
 }
 
 fn button_held() -> bool {
-    sdl3::video::mouse_state().is_some_and(|(_, _, buttons)| crate::button::with_delivered(buttons) != 0)
+    sdl3::video::mouse_state()
+        .is_some_and(|(_, _, buttons)| crate::button::with_delivered(buttons) != 0)
 }
 
 /// Note a guest warp to `point`. True when it was taken as a recentring one,

@@ -19,6 +19,15 @@ pub struct Batch {
     pub signals: Vec<EventSignal>,
 }
 
+/// What the device raises between two parts of its work, and what it waits for there: two
+/// timeline semaphores, both to this value.
+pub(crate) struct Between<'a> {
+    pub(crate) raise: vk::Semaphore,
+    pub(crate) wait: vk::Semaphore,
+    pub(crate) value: u64,
+    pub(crate) replay: &'a crate::neural::Replay,
+}
+
 impl Batch {
     pub fn plain(command_buffer: vk::CommandBuffer) -> Self {
         Self {
@@ -43,7 +52,9 @@ pub struct Commit {
     /// they are done: `fence`, or a later commit's submitted with it. Called
     /// with the queue held, so in that order, and so it must not take the
     /// queue itself.
-    pub submitted: Box<dyn FnOnce(u64, Result<(), String>, vk::Fence) + Send>,
+    pub submitted:
+        Box<dyn FnOnce(u64, Result<(), String>, vk::Fence, Vec<crate::neural::Painting>) + Send>,
+    pub(crate) paintings: Vec<crate::neural::Painting>,
     /// Whether this is a frame of the program's: see [`crate::redraw`].
     pub frame: bool,
     /// How many threads of the program wait for it.
@@ -233,7 +244,7 @@ impl Gpu {
         all: bool,
     ) -> MutexGuard<'a, vk::Queue> {
         loop {
-            let commits: Vec<Commit> = {
+            let mut commits: Vec<Commit> = {
                 let mut pending = self.commits.pending.lock().expect("Metal commits");
                 if !pending.is_empty() {
                     if !all && kept_back(&pending) {
@@ -252,12 +263,29 @@ impl Gpu {
             // One fence for all of them: it signals once the last is done,
             // and they retire in order, so it outlives every wait on it.
             let fence = last.fence;
+            if crate::neural::requested() {
+                for commit in &mut commits {
+                    for painting in &mut commit.paintings {
+                        painting.prepare(&mut commit.batches);
+                    }
+                }
+            }
             let batches = commits.iter().flat_map(|commit| &commit.batches);
             let result = crate::stats::timed(crate::stats::Counter::SubmitMicros, || {
                 self.submit_locked(*queue, batches, fence)
             });
             for commit in commits {
-                (commit.submitted)(self.submissions.next_serial(), result.clone(), fence);
+                if !commit.paintings.is_empty() && result.is_ok() {
+                    for painting in &commit.paintings {
+                        painting.submitted();
+                    }
+                }
+                (commit.submitted)(
+                    self.submissions.next_serial(),
+                    result.clone(),
+                    fence,
+                    commit.paintings,
+                );
             }
         }
         queue
@@ -298,21 +326,46 @@ impl Gpu {
     }
 
     /// Submit command buffers that are not pending, whether or not they ran
-    /// before, if `current` says so of their place in the queue.
-    pub(crate) fn submit_again(
+    /// before, if `current` says so of their place in the queue: `first`, then `rest`, which
+    /// waits for what `between` says once it is known that they will be submitted.
+    pub(crate) fn submit_again_in_two<'a>(
         &self,
-        command_buffers: &[vk::CommandBuffer],
+        first: &[vk::CommandBuffer],
+        rest: &[vk::CommandBuffer],
         fence: vk::Fence,
         current: impl FnOnce() -> bool,
+        between: impl FnOnce() -> Option<Between<'a>>,
     ) -> bool {
-        let submit = vk::SubmitInfo::default().command_buffers(command_buffers);
         // Ahead of what is kept back, which `current` answers for.
         let queue = self.queue.lock().expect("Vulkan queue");
         if !current() || self.lost.load(Ordering::Acquire) {
             return false;
         }
         self.flush_deferred_beside_frame(*queue);
-        self.queue_submit_flushed(*queue, &[submit], fence).is_ok()
+        let Some(between) = between() else {
+            let submits = [first, rest].map(|of| vk::SubmitInfo::default().command_buffers(of));
+            return self.queue_submit_flushed(*queue, &submits, fence).is_ok();
+        };
+        let (raised, awaited) = ([between.raise], [between.wait]);
+        let (value, all) = ([between.value], [vk::PipelineStageFlags::ALL_COMMANDS]);
+        let mut raises = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&value);
+        let mut waits = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&value);
+        let submits = [
+            vk::SubmitInfo::default()
+                .command_buffers(first)
+                .signal_semaphores(&raised)
+                .push_next(&mut raises),
+            vk::SubmitInfo::default()
+                .command_buffers(rest)
+                .wait_semaphores(&awaited)
+                .wait_dst_stage_mask(&all)
+                .push_next(&mut waits),
+        ];
+        if self.queue_submit_flushed(*queue, &submits, fence).is_err() {
+            return false;
+        }
+        between.replay.submitted(between.value, false);
+        true
     }
 
     /// [`Self::submit_batches`], with the queue already held.
@@ -659,6 +712,8 @@ impl Gpu {
     pub fn wait_queue_idle(&self) {
         let idle = {
             let queue = self.lock_queue();
+            // It would be drawn again with what the caller is about to destroy.
+            self.submit_kept_back();
             // SAFETY: the queue is held exclusively for the wait.
             unsafe { self.device.queue_wait_idle(*queue) }.is_ok()
         };

@@ -92,6 +92,21 @@ class Rosemary:
         vertical fov in degrees. ControlError if none was recognized."""
         return self.request("camera")
 
+    def bodies(self):
+        """How the camera and characters move and how well that is drawn, as
+        docs/control.md has it; `others` as a list of dictionaries."""
+        told = self.request("bodies")
+        names = ("id", "speed", "turn", "off", "parts", "sent")
+        others = told["others"]
+        if isinstance(others, tuple):  # One alone reads as a place would.
+            others = [others]
+        elif others == "none":
+            others = []
+        else:
+            others = [map(float, other.split(",")) for other in others.split(";")]
+        told["others"] = [dict(zip(names, other)) for other in others]
+        return told
+
     def frame(self, after=None, timeout=1.0):
         """(info, pixels): the first frame presented after `after`, which is
         time.monotonic_ns(), or the next one. BGRA; the view is overwritten by
@@ -100,14 +115,21 @@ class Rosemary:
         info = self.request(f"frame{since} timeout={int(timeout * 1000)}")
         return info, memoryview(self.pixels)[: info["size"]]
 
-    def input(self, *lines):
-        """Send input in order; the time the game had taken all of it."""
-        return self.request("\n".join(lines))["time"]
+    def input(self, *lines, wait=True):
+        """Send input in order; the time the game had taken all of it, or if not
+        to `wait` for that, the time it was sent."""
+        soon = () if wait else ("soon",)
+        return self.request("\n".join(soon + lines))["time"]
 
     def limit(self, fps=None):
         """Hold the game to this many frames a second; None lifts it. Ends on
         release() and when this connection closes, too."""
         self.request(f"limit fps={fps}" if fps else "limit off")
+
+    def clip(self, path=None):
+        """Write every picture shown to this whole path; None ends it. Each is
+        its time.monotonic_ns() in eight bytes, then 800x450 RGBX."""
+        self.request(f"clip {path}" if path else "clip off")
 
     def release(self):
         """Let go of everything, lift the limit and give the window back to the user."""

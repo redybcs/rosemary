@@ -136,6 +136,7 @@ pub(crate) struct Submission {
     /// The parallel render sub-encoders' command buffers this one executed.
     pub(super) secondaries: Vec<gpu::SecondaryContext>,
     pub(super) captures: Vec<crate::capture::Capture>,
+    pub(super) paintings: Vec<crate::neural::Painting>,
     pub(super) completed_handlers: Vec<OwnedBlock>,
     pub(super) presents: Vec<OwnedObjcRef>,
     pub(super) object: OwnedObjcRef,
@@ -199,7 +200,13 @@ impl Submission {
     /// Its work is done: finish it, once its frame is not drawn again.
     pub(crate) fn complete(self) {
         match self.held {
-            Some(_) => crate::redraw::finish_later(self),
+            Some(_) => {
+                // Drawn again, its passes are timed anew.
+                if let Some(profile) = &self.profile {
+                    profile.read_passes(self.gpu);
+                }
+                crate::redraw::finish_later(self)
+            }
             None => self.finish(Ok(())),
         }
     }
@@ -245,6 +252,7 @@ impl Submission {
         if !read {
             return Some((self.scheduled_time.min(end), end));
         }
+        crate::quality::worked(ticks, self.gpu.timestamp_period());
         let elapsed = timestamp_delta(ticks[0], ticks[1], self.gpu.timestamp_valid_bits()) as f64
             * self.gpu.timestamp_period()
             / 1e9;
@@ -279,7 +287,7 @@ impl Submission {
         }
         // The work has completed, so everything the recording referred to and every
         // transient object it created can go.
-        crate::capture::finish(self.gpu, std::mem::take(&mut self.captures));
+        crate::capture::finish(self.gpu, std::mem::take(&mut self.captures), result.is_ok());
         for framebuffer in self.framebuffers.drain(..) {
             // SAFETY: the submission finished before this point.
             unsafe { self.gpu.device.destroy_framebuffer(framebuffer, None) };

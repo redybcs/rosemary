@@ -144,8 +144,14 @@ fn create(gpu: &Gpu, descriptor: &SamplerDescriptor) -> Option<vk::Sampler> {
         2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
         _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
     };
-    let anisotropy = descriptor.max_anisotropy.clamp(1, 16) as f32;
     let address = descriptor.address.map(address_mode);
+    // Those of things are tiled, or seen askew: what is on the screen is neither.
+    let of_things = descriptor.max_anisotropy > 1 || address[0] == vk::SamplerAddressMode::REPEAT;
+    let plain = crate::potato::on() && of_things;
+    let anisotropy = match plain {
+        true => 1.0,
+        false => descriptor.max_anisotropy.clamp(1, 16) as f32,
+    };
     // Mirror-clamp is the one Metal wrap mode Vulkan makes conditional, and
     // no other mode is close enough to stand in for it: clamping instead
     // would mirror nothing and repeating would not clamp.
@@ -181,6 +187,12 @@ fn create(gpu: &Gpu, descriptor: &SamplerDescriptor) -> Option<vk::Sampler> {
         .max_anisotropy(anisotropy)
         .compare_enable(descriptor.compare_function != 0)
         .compare_op(compare_op(descriptor.compare_function))
+        .mip_lod_bias(match descriptor.mip_filter {
+            0 => 0.0,
+            _ if plain => crate::potato::COARSER,
+            _ if of_things => crate::world::finer(),
+            _ => 0.0,
+        })
         .min_lod(min_lod)
         .max_lod(max_lod)
         .border_color(border)

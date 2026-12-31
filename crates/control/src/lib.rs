@@ -3,10 +3,13 @@
 //!
 //! Off unless the variable is set. The protocol is in `docs/control.md`.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod bodies;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod clip;
 pub mod frames;
 #[cfg(target_os = "linux")]
 mod keys;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod limit;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod overlay;

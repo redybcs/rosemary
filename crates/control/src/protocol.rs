@@ -14,6 +14,8 @@ const MAX_INPUTS: usize = 256;
 pub enum Request {
     Status,
     Camera,
+    /// How the camera and characters move, and how well that is drawn.
+    Bodies,
     /// Leave such text out of the frame, or stop.
     OverlayHidden(bool),
     /// The text drawn within these frame pixels: x, y, width and height.
@@ -23,10 +25,13 @@ pub enum Request {
         after: Option<u64>,
         timeout_ms: u64,
     },
-    /// Positions are the frame's pixels until [`crate::socket`] maps them.
-    Input(Vec<Input>),
+    /// Positions are the frame's pixels until [`crate::socket`] maps them. And whether to
+    /// answer only once the program has taken it.
+    Input(Vec<Input>, bool),
     /// Frames a second, or `None` to stop limiting.
     Limit(Option<u32>),
+    /// The file to write every picture shown to, or `None` to stop.
+    Clip(Option<std::path::PathBuf>),
     Release,
 }
 
@@ -69,11 +74,16 @@ pub fn parse(packet: &str) -> Result<Request, String> {
         ["overlay", "show"] => Some(Request::OverlayHidden(false)),
         ["overlay", x, y, width, height] => Some(overlay([x, y, width, height])?),
         ["camera"] => Some(Request::Camera),
+        ["bodies"] => Some(Request::Bodies),
         ["release"] => Some(Request::Release),
         ["limit", option] => Some(limit(option)?),
+        ["clip", "off"] => Some(Request::Clip(None)),
+        // It may have spaces in it.
+        ["clip", ..] => Some(clip(first["clip".len()..].trim())?),
         ["frame", ref options @ ..] => Some(frame(options)?),
         _ => None,
     };
+    let soon = first == &"soon";
     match alone {
         Some(request) if lines.len() == 1 => Ok(request),
         Some(_) => Err(format!("{:?} must be a packet of its own", words[0])),
@@ -82,9 +92,10 @@ pub fn parse(packet: &str) -> Result<Request, String> {
         }
         None => lines
             .into_iter()
+            .skip(usize::from(soon))
             .map(input)
             .collect::<Result<_, _>>()
-            .map(Request::Input),
+            .map(|inputs| Request::Input(inputs, !soon)),
     }
 }
 
@@ -110,6 +121,13 @@ fn limit(option: &str) -> Result<Request, String> {
         .filter(|fps| (SLOWEST..=FASTEST).contains(fps))
         .map(|fps| Request::Limit(Some(fps)))
         .ok_or_else(|| format!("limit takes fps={SLOWEST} to fps={FASTEST}, or off"))
+}
+
+fn clip(path: &str) -> Result<Request, String> {
+    match path.starts_with('/') {
+        true => Ok(Request::Clip(Some(path.into()))),
+        false => Err("clip takes a whole path, or off".to_owned()),
+    }
 }
 
 fn frame(options: &[&str]) -> Result<Request, String> {
@@ -174,17 +192,20 @@ mod tests {
     fn a_packet_of_inputs_keeps_their_order() {
         assert_eq!(
             parse("move 10 20.5\nbutton down left\nbutton up left\n"),
-            Ok(Request::Input(vec![
-                Input::MoveTo(10.0, 20.5),
-                Input::Button {
-                    button: mouse::LEFT,
-                    down: true
-                },
-                Input::Button {
-                    button: mouse::LEFT,
-                    down: false
-                },
-            ]))
+            Ok(Request::Input(
+                vec![
+                    Input::MoveTo(10.0, 20.5),
+                    Input::Button {
+                        button: mouse::LEFT,
+                        down: true
+                    },
+                    Input::Button {
+                        button: mouse::LEFT,
+                        down: false
+                    },
+                ],
+                true
+            ))
         );
     }
 
@@ -258,5 +279,25 @@ mod tests {
             assert_eq!(fps(bad), Err(()), "{bad}");
         }
         assert!(parse("limit fps=60\nkey down w").is_err());
+    }
+
+    #[test]
+    fn input_is_waited_for_unless_told_not_to() {
+        let motion = || vec![Input::MoveBy(3.0, -4.0)];
+        assert_eq!(parse("motion 3 -4"), Ok(Request::Input(motion(), true)));
+        assert_eq!(
+            parse("soon\nmotion 3 -4"),
+            Ok(Request::Input(motion(), false))
+        );
+        assert!(parse("motion 3 -4\nsoon").is_err());
+    }
+
+    #[test]
+    fn a_clip_goes_to_a_whole_path() {
+        let to = |path: &str| Ok(Request::Clip(Some(path.into())));
+        assert_eq!(parse("clip /tmp/a b.raw"), to("/tmp/a b.raw"));
+        assert_eq!(parse("clip off"), Ok(Request::Clip(None)));
+        assert!(parse("clip a.raw").is_err());
+        assert!(parse("clip").is_err());
     }
 }

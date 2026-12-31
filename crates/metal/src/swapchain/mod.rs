@@ -1,6 +1,7 @@
 mod corners;
 mod frame_stats;
-mod overlay;
+pub(crate) mod hdr;
+pub(crate) mod overlay;
 mod present;
 mod scene;
 mod upscale;
@@ -10,6 +11,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::isolate_vulkan_graphical_test;
 
+pub(crate) use overlay::parse_pam;
 use present::*;
 
 use std::collections::HashMap;
@@ -209,7 +211,9 @@ struct Swapchain {
     gpu: &'static Gpu,
     surface: vk::SurfaceKHR,
     handle: vk::SwapchainKHR,
+    /// Of what frames are drawn into: `hdr`'s picture, or else the swapchain's images.
     format: vk::Format,
+    hdr: Option<hdr::Hdr>,
     /// The size the swapchain was actually created at, which is the surface's
     /// answer and not necessarily the one that was asked for.
     extent: vk::Extent2D,
@@ -920,7 +924,7 @@ struct Frame {
     /// Each overlay picture as this slot last copied it. Per slot, so a new
     /// picture replaces a buffer only once this slot's fence has passed,
     /// with no wait for the frames other slots have in flight.
-    overlays: [Option<UploadedOverlay>; overlay::SLOTS.len()],
+    overlays: [Option<UploadedOverlay>; overlay::PICTURES],
 }
 
 /// An overlay picture in a buffer the frames copy from, and what it was made
@@ -4868,7 +4872,7 @@ impl Swapchain {
     /// Present the whole layer accumulator once instead of placing one
     /// WSI entry in the display queue for each Metal layer update.
     fn prepare_composite(&mut self, window: sdl3::Window) -> Result<PreparedComposite, String> {
-        if self.retired {
+        if self.retired || (self.hdr.is_some() && hdr::peak().is_none()) {
             self.rebuild(self.requested)?;
         }
         let direct = self.direct.is_some();
@@ -5249,7 +5253,7 @@ impl Swapchain {
                 source: None,
                 backing: None,
                 scene_reads: Vec::new(),
-                overlays: [const { None }; overlay::SLOTS.len()],
+                overlays: [const { None }; overlay::PICTURES],
             });
         }
         drop(wsi);
@@ -5272,6 +5276,7 @@ impl Swapchain {
             surface: surface.take(),
             handle: vk::SwapchainKHR::null(),
             format: vk::Format::UNDEFINED,
+            hdr: None,
             extent,
             requested: extent,
             pending_rebuild: None,
@@ -5429,6 +5434,8 @@ impl Swapchain {
             "window swapchain: present modes {present_modes:?}, selected {present_mode:?}, images min={} max={} requested={count}",
             capabilities.min_image_count, capabilities.max_image_count
         ));
+        let hdr = hdr::Hdr::wanted(self.gpu, &formats, extent);
+        let chosen = hdr.as_ref().map_or(chosen, |hdr| hdr.surface);
         let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
@@ -5506,6 +5513,9 @@ impl Swapchain {
                 None
             };
             let Some(now) = resized else {
+                if hdr.is_some() {
+                    hdr::refuse(&format!("vkCreateSwapchainKHR failed with {error:?}"));
+                }
                 self.last_wsi_error = Some(error);
                 return Err(format!("vkCreateSwapchainKHR failed with {error:?}"));
             };
@@ -5664,7 +5674,11 @@ impl Swapchain {
         self.composite_shape = None;
         self.known_solid = false;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
-        self.format = chosen.format;
+        if let Some(hdr) = &hdr {
+            hdr.describe(self.gpu, self.handle);
+        }
+        self.format = hdr.as_ref().map_or(chosen.format, |_| hdr::Hdr::PICTURE);
+        self.hdr = hdr;
         // Formats and extent may both change; present reserves what it needs.
         self.display_blit_images.clear();
         self.extent = extent;
@@ -6139,7 +6153,8 @@ impl Swapchain {
         // This semaphore must be consumed by a queue wait even if the
         // subsequent image-copy queue submission fails.
         self.acquired_unsubmitted = Some((prepared.acquired, prepared.done));
-        let target = self.images[index as usize];
+        let shown = self.images[index as usize];
+        let target = self.hdr.as_ref().map_or(shown, hdr::Hdr::picture);
         // Safe to signal: this image has just come back from the
         // presentation engine, so the presentation which last waited on this
         // semaphore is finished.
@@ -6306,10 +6321,14 @@ impl Swapchain {
                     }
                 }
             }
-            for overlay in 0..overlay::SLOTS.len() {
+            for overlay in 0..overlay::PICTURES {
                 self.record_overlay(slot, overlay, command_buffer, target);
             }
-            transition_to_present(device, command_buffer, target);
+            if let Some(hdr) = &self.hdr {
+                let see_through = self.corners.is_some() && !self.known_solid;
+                hdr.record(device, command_buffer, shown, see_through);
+            }
+            transition_to_present(device, command_buffer, shown);
             device
                 .end_command_buffer(command_buffer)
                 .map_err(|error| format!("vkEndCommandBuffer failed with {error:?}"))?;

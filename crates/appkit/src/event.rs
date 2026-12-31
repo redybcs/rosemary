@@ -141,6 +141,18 @@ pub fn pump(app: Id) -> bool {
         let mut typed = false;
         while let Some(event) = sdl3::video::poll() {
             delivered = true;
+            if let sdl3::video::Event::Key {
+                scancode,
+                modifiers,
+                down,
+                repeat,
+                ..
+            } = event
+                && input_map::keeps(scancode, modifiers, down, repeat)
+            {
+                key_withheld(&event);
+                continue;
+            }
             if let Some(event) = hold_same_batch_release(event, &mut pressed) {
                 // As between keystrokes; see `application::dispatch_posted_events`.
                 if std::mem::take(&mut typed) {
@@ -998,8 +1010,7 @@ fn deliver_mapped(event: sdl3::video::Event, from: Typed) {
                 return;
             }
             let off_notch = !wheel_notches(x) || !wheel_notches(y);
-            let precise = TOUCHPAD_SCROLL
-                .fetch_or(off_notch, std::sync::atomic::Ordering::Relaxed)
+            let precise = TOUCHPAD_SCROLL.fetch_or(off_notch, std::sync::atomic::Ordering::Relaxed)
                 || off_notch;
             send(id, Some(at), |window, location| Fields {
                 kind: kind::SCROLL_WHEEL,
@@ -1220,39 +1231,77 @@ fn map_input(event: sdl3::video::Event) -> Option<(sdl3::video::Event, Typed)> {
         return Some((event, Typed::Itself));
     }
     match event {
-        Event::Key { window: id, scancode, key, modifiers, down, repeat } => {
-            match input_map::act(Input::Key(scancode), down, typing(id)) {
-                Input::Key(to) if to == scancode => {
-                    Some((Event::Key { window: id, scancode, key, modifiers, down, repeat }, Typed::Itself))
-                }
-                Input::Key(to) => {
-                    let key = sdl3::video::key_from_scancode(to, 0).unwrap_or(key);
-                    Some((Event::Key { window: id, scancode: to, key, modifiers, down, repeat }, Typed::AsAnother))
-                }
-                to => {
-                    if down {
-                        sdl3::video::take_next_text();
-                    }
-                    if !repeat {
-                        press(id, to, down);
-                    }
-                    None
-                }
+        Event::Key {
+            window: id,
+            scancode,
+            key,
+            modifiers,
+            down,
+            repeat,
+        } => match input_map::act(Input::Key(scancode), down, typing(id)) {
+            Input::Key(to) if to == scancode => Some((
+                Event::Key {
+                    window: id,
+                    scancode,
+                    key,
+                    modifiers,
+                    down,
+                    repeat,
+                },
+                Typed::Itself,
+            )),
+            Input::Key(to) => {
+                let key = sdl3::video::key_from_scancode(to, 0).unwrap_or(key);
+                Some((
+                    Event::Key {
+                        window: id,
+                        scancode: to,
+                        key,
+                        modifiers,
+                        down,
+                        repeat,
+                    },
+                    Typed::AsAnother,
+                ))
             }
-        }
-        // The titlebar's buttons stay what they are.
-        Event::MouseButton { down: true, .. } if crate::cursor::over_chrome() => Some((event, Typed::Itself)),
-        Event::MouseButton { window: id, button, down, clicks, x, y } => {
-            match input_map::act(Input::Mouse(button), down, typing(id)) {
-                Input::Mouse(button) => {
-                    Some((Event::MouseButton { window: id, button, down, clicks, x, y }, Typed::Itself))
+            to => {
+                if down {
+                    sdl3::video::take_next_text();
                 }
-                to => {
+                if !repeat {
                     press(id, to, down);
-                    None
                 }
+                None
             }
+        },
+        // The titlebar's buttons stay what they are.
+        Event::MouseButton { down: true, .. } if crate::cursor::over_chrome() => {
+            Some((event, Typed::Itself))
         }
+        Event::MouseButton {
+            window: id,
+            button,
+            down,
+            clicks,
+            x,
+            y,
+        } => match input_map::act(Input::Mouse(button), down, typing(id)) {
+            Input::Mouse(button) => Some((
+                Event::MouseButton {
+                    window: id,
+                    button,
+                    down,
+                    clicks,
+                    x,
+                    y,
+                },
+                Typed::Itself,
+            )),
+            to => {
+                press(id, to, down);
+                None
+            }
+        },
         event => Some((event, Typed::Itself)),
     }
 }
@@ -1275,7 +1324,17 @@ fn press(id: u32, input: Input, down: bool) {
         Input::Mouse(_) if down && crate::cursor::over_chrome() => {}
         Input::Mouse(button) => {
             let (x, y) = pointer_position();
-            deliver_mapped(Event::MouseButton { window: id, button, down, clicks: 1, x, y }, Typed::Nowhere);
+            deliver_mapped(
+                Event::MouseButton {
+                    window: id,
+                    button,
+                    down,
+                    clicks: 1,
+                    x,
+                    y,
+                },
+                Typed::Nowhere,
+            );
         }
         Input::Pad(code) => input_map::press_pad(code, down),
     }
@@ -1293,9 +1352,9 @@ fn press_for_pads() {
         if down == input_map::is_held(*from) {
             continue;
         }
-        let focused = window::sdl_windows()
-            .into_iter()
-            .find(|window| sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0);
+        let focused = window::sdl_windows().into_iter().find(|window| {
+            sdl3::video::window_flags(*window) & sdl3::video::flags::INPUT_FOCUS != 0
+        });
         let id = focused.map_or(0, sdl3::video::window_id);
         let acts_as = input_map::act(*from, down, typing(id));
         if acts_as != *from {
@@ -3305,13 +3364,30 @@ mod input_map_tests {
 
     #[test]
     fn a_mouse_button_holds_a_key_and_a_key_a_mouse_button() {
-        if !sdl3::isolated::run_here_with_env(&[("SDL_VIDEO_DRIVER", "dummy"), (input_map::ENV, "mouse4:44,8:mouse1")]) {
+        if !sdl3::isolated::run_here_with_env(&[
+            ("SDL_VIDEO_DRIVER", "dummy"),
+            (input_map::ENV, "mouse4:44,8:mouse1"),
+        ]) {
             return;
         }
         let space = || input_map::key_held(scancode::SPACE, |_| false);
         let left = || crate::button::with_delivered(0) & sdl3::mouse::mask(sdl3::mouse::LEFT) != 0;
-        let button = |down| Event::MouseButton { window: 1, button: 4, down, clicks: 1, x: 0.0, y: 0.0 };
-        let key = |down| Event::Key { window: 1, scancode: scancode::E, key: 0, modifiers: 0, down, repeat: false };
+        let button = |down| Event::MouseButton {
+            window: 1,
+            button: 4,
+            down,
+            clicks: 1,
+            x: 0.0,
+            y: 0.0,
+        };
+        let key = |down| Event::Key {
+            window: 1,
+            scancode: scancode::E,
+            key: 0,
+            modifiers: 0,
+            down,
+            repeat: false,
+        };
         deliver_past_modal(button(true));
         assert!(space());
         assert_eq!(input_map::own_buttons(sdl3::mouse::mask(4)), 0);

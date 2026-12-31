@@ -1,5 +1,5 @@
 mod buffer_descriptor;
-mod clusters;
+pub(crate) mod clusters;
 mod compute;
 mod compute_descriptor;
 pub(crate) use compute_descriptor::{

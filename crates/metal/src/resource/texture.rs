@@ -206,6 +206,9 @@ pub(super) unsafe extern "C" fn texture_dealloc(receiver: Id, _sel: Sel) {
     }
     let image = std::mem::replace(&mut texture.image, GpuImage::none());
     if !leaking() {
+        if texture.parent.is_null() {
+            crate::materials::forget(image.image);
+        }
         if texture.parent.is_null() && texture.surface.is_none() {
             texture.gpu.destroy_image(image);
         } else {
@@ -704,6 +707,11 @@ pub(super) unsafe extern "C" fn replace_region(
         shared.write([x, y], [width, height], source, row_bytes as usize);
         return;
     }
+    if crate::materials::on()
+        && let Some(other) = crate::materials::uploaded(texture, &checked, source, row_bytes)
+    {
+        return replace_with(texture, &other);
+    }
     // A buffer offset of a copy into an image must be a whole number of texel
     // blocks, and of four bytes for a depth/stencil one.
     let alignment = lcm(texel.max(1), 16);
@@ -751,6 +759,36 @@ pub(super) unsafe extern "C" fn replace_region(
     });
     if let Err(reason) = result {
         gpu::trace(format!("replaceRegion: copy failed: {reason}"));
+    }
+}
+
+/// Copy a picture of [`crate::materials`] in place of what a program does.
+fn replace_with(texture: &Texture, other: &crate::materials::Upload) {
+    if other.copies.is_empty() {
+        return;
+    }
+    let image = texture.image.image;
+    let heap = texture.image.placement.as_deref();
+    let result = texture.gpu.defer_write(image, |gpu, batch| {
+        let (buffer, offset) = batch.stage(gpu, &other.bytes, 16)?;
+        for copy in &other.copies {
+            let to = copy.image_subresource;
+            batch.touch_subresource(gpu, image, heap, to.mip_level, to.base_array_layer);
+            // SAFETY: as for the program's own copy, from bytes staged for this.
+            unsafe {
+                gpu.device.cmd_copy_buffer_to_image(
+                    batch.command_buffer(),
+                    buffer,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &[copy.buffer_offset(offset + copy.buffer_offset)],
+                )
+            };
+        }
+        Ok(())
+    });
+    if let Err(reason) = result {
+        gpu::trace(format!("replaceRegion: a material's copy failed: {reason}"));
     }
 }
 

@@ -27,7 +27,9 @@ mod depth_stencil;
 mod fills;
 mod geometry;
 mod half_fallback;
+mod materials;
 mod nonshared_events;
+mod photo;
 mod pipeline_buffers;
 mod queue_order;
 mod short_fallback;
@@ -656,6 +658,39 @@ fn releasing_a_layer_frees_its_drawable_ring() {
     let address = layer as usize;
     objc::arc::release(layer);
     assert!(!crate::present::layer_has_ring_for_test(address));
+}
+
+#[test]
+fn a_layer_has_as_many_drawables_out_as_its_maximum() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let layer = sized_layer(device);
+    let pool = objc::arc::pool_push();
+    // SAFETY: the calls the guest makes on a layer of its own.
+    let next = || unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
+    // SAFETY: as above.
+    let set_maximum = |count| unsafe {
+        let (set, sel) =
+            method::<unsafe extern "C" fn(Id, Sel, u64)>(layer, "setMaximumDrawableCount:");
+        set(layer, sel, count);
+    };
+    let maximum = || crate::present::send_u64(layer, "maximumDrawableCount");
+    assert_eq!(maximum(), 3);
+    set_maximum(2);
+    assert_eq!(maximum(), 2);
+    let held = [next(), next()];
+    assert!(held.iter().all(|drawable| !drawable.is_null()));
+    assert!(next().is_null(), "a third while two are out");
+    set_maximum(3);
+    let more = [next(), next(), next()];
+    assert!(more.iter().all(|drawable| !drawable.is_null()));
+    for drawable in held.into_iter().chain(more) {
+        crate::present::complete(drawable);
+    }
+    objc::arc::pool_pop(pool);
+    objc::arc::release(layer);
 }
 
 /// A drawable presented by itself, at a time or not, waits for the committed
@@ -2859,7 +2894,7 @@ fn replaced_texels_wait_while_a_frame_is_drawn_again() {
         unsafe { replace_region(texture, [0, 0, SIZE, SIZE], &bytes, SIZE * 4) };
     };
     let drawn_again = || {
-        assert!(gpu.submit_again(&[commands], fence, || true));
+        assert!(gpu.submit_again_in_two(&[commands], &[], fence, || true, || None));
         gpu.wait(fence).unwrap();
         // SAFETY: a mapped buffer the device is done with.
         unsafe { *target.contents }
@@ -2877,9 +2912,15 @@ fn replaced_texels_wait_while_a_frame_is_drawn_again() {
         let made_image = unsafe { crate::object::body_ref::<crate::resource::Texture>(made) }
             .image
             .image;
-        assert!(!gpu.waits_beside_frame(made_image), "it waits with the others");
+        assert!(
+            !gpu.waits_beside_frame(made_image),
+            "it waits with the others"
+        );
         write(2);
-        assert!(!gpu.waits_beside_frame(made_image), "a later write has it wait");
+        assert!(
+            !gpu.waits_beside_frame(made_image),
+            "a later write has it wait"
+        );
         objc::arc::release(made);
     }
     crate::redraw::hold_for_test(false);

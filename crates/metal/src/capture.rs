@@ -25,6 +25,8 @@ static QUEUE: Queue = Queue {
 pub(crate) struct Capture {
     pub buffer: GpuBuffer,
     pub name: String,
+    /// `ROSEMARY_PHOTO`: what it is of a picture, which is not written as it is.
+    pub photo: Option<crate::photo::Shot>,
 }
 
 // SAFETY: the mapping a `GpuBuffer` holds is valid on any thread, and a
@@ -209,6 +211,7 @@ pub(crate) fn record(
             target.height,
             target.format
         ),
+        photo: None,
     })
 }
 
@@ -270,8 +273,14 @@ pub(crate) fn write_constants(pass: u64, constants: &[Constants]) {
 /// Hand completed capture buffers to the filesystem worker. Retirement must
 /// not wait behind large diagnostic writes, but the batch keeps every mapped
 /// buffer alive until the worker has consumed it.
-pub(crate) fn finish(gpu: &'static Gpu, captures: Vec<Capture>) {
+pub(crate) fn finish(gpu: &'static Gpu, captures: Vec<Capture>, completed: bool) {
     if captures.is_empty() {
+        return;
+    }
+    if !completed {
+        for capture in captures {
+            gpu.destroy_buffer(capture.buffer);
+        }
         return;
     }
     QUEUE.worker.call_once(|| {
@@ -305,19 +314,53 @@ fn worker() {
 
 fn write(batch: Batch) {
     let Batch { gpu, captures } = batch;
-    let Some(directory) = directory() else {
-        for capture in captures {
-            gpu.destroy_buffer(capture.buffer);
-        }
-        return;
-    };
-    let _ = std::fs::create_dir_all(directory);
+    if let Some(directory) = directory() {
+        let _ = std::fs::create_dir_all(directory);
+    }
     for capture in captures {
-        // SAFETY: the submission completed and the mapping covers the buffer.
-        let pixels = unsafe {
+        // SAFETY: called only for a completed copy into this mapping.
+        let pixels = || unsafe {
             std::slice::from_raw_parts(capture.buffer.contents, capture.buffer.length as usize)
         };
-        let _ = std::fs::write(directory.join(&capture.name), pixels);
+        if let Some(shot) = &capture.photo {
+            crate::photo::develop(shot, pixels);
+        } else if let Some(directory) = directory() {
+            let _ = std::fs::write(directory.join(&capture.name), pixels());
+        }
         gpu.destroy_buffer(capture.buffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_completed_copies_reach_the_directory() {
+        let path = std::env::temp_dir().join(format!("rosemary-captures-{}", std::process::id()));
+        if !sdl3::isolated::run_here_with_env(&[("ROSEMARY_PASS_OUT", path.to_str().unwrap())]) {
+            let _ = std::fs::remove_dir_all(path);
+            return;
+        }
+        let Some(gpu) = crate::compute_pass::testing::gpu() else {
+            return;
+        };
+        let capture = |name: &str| Capture {
+            buffer: gpu.create_buffer(4).unwrap(),
+            name: name.into(),
+            photo: None,
+        };
+        finish(gpu, vec![capture("failed")], false);
+        let copied = capture("copied");
+        // SAFETY: the buffer is mapped and nothing else has it.
+        unsafe { copied.buffer.contents.write_bytes(42, 4) };
+        finish(gpu, vec![copied], true);
+        let directory = directory().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::fs::read(directory.join("copied")).ok().as_deref() != Some(&[42; 4]) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!directory.join("failed").exists());
     }
 }

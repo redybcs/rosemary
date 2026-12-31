@@ -52,7 +52,12 @@ struct MetalLayer {
     /// The inverse of `-allowsNextDrawableTimeout`, so that a layer made with
     /// `alloc`/`init` has the default YES.
     no_next_drawable_timeout: u8,
+    /// Set by `-setMaximumDrawableCount:`; zero until then.
+    maximum_drawable_count: u64,
 }
+
+/// How many drawables Core Animation lets a layer have, the most by default.
+const DRAWABLE_COUNTS: std::ops::RangeInclusive<u64> = 2..=3;
 
 pub const METAL_INSTANCE_SIZE: usize = size_of::<MetalLayer>();
 
@@ -749,6 +754,20 @@ unsafe extern "C" fn allows_next_drawable_timeout(receiver: Id, _sel: Sel) -> u8
     u8::from(metal_layer_of(receiver).no_next_drawable_timeout == 0)
 }
 
+unsafe extern "C" fn set_maximum_drawable_count(receiver: Id, _sel: Sel, count: u64) {
+    if !DRAWABLE_COUNTS.contains(&count) {
+        objc::fail!("CAMetalLayerInvalid: maximumDrawableCount must be 2 or 3, not {count}");
+    }
+    metal_layer_of(receiver).maximum_drawable_count = count;
+}
+
+unsafe extern "C" fn maximum_drawable_count(receiver: Id, _sel: Sel) -> u64 {
+    match metal_layer_of(receiver).maximum_drawable_count {
+        0 => *DRAWABLE_COUNTS.end(),
+        count => count,
+    }
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"CALayer").expect("declared before its methods");
     class_methods!(class, {
@@ -814,6 +833,8 @@ pub(crate) fn install() {
         "displaySyncEnabled" => display_sync_enabled, c"c16@0:8";
         "setAllowsNextDrawableTimeout:" => set_allows_next_drawable_timeout, c"v20@0:8c16";
         "allowsNextDrawableTimeout" => allows_next_drawable_timeout, c"c16@0:8";
+        "setMaximumDrawableCount:" => set_maximum_drawable_count, c"v24@0:8Q16";
+        "maximumDrawableCount" => maximum_drawable_count, c"Q16@0:8";
         // FIXME (ACCURACY): presentation never joins a Core Animation
         // transaction; the flag only reads back.
         "presentsWithTransaction" => crate::props::get_bool, c"c16@0:8";

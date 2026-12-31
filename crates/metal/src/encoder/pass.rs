@@ -1282,13 +1282,43 @@ pub(crate) fn begin_render_pass(
         }
     }
     if crate::latewarp::watching() && !secondary {
-        if let Some(frame) = crate::latewarp::before_pass(gpu, command.command_buffer, descriptor) {
+        if let Some(frame) = crate::latewarp::before_pass(command, descriptor) {
             command.drawing.frame = Some(frame);
             CAMERA_SHOWN.store(true, Ordering::Relaxed);
         }
         encoder.late_warp = crate::latewarp::candidate(descriptor);
         encoder.late_warp_buffer = std::ptr::null_mut();
         encoder.lit = None;
+        encoder.water = false;
+        encoder.caught = (gpu::rays::on()
+            && crate::shade::wants_shadows()
+            && !crate::quality::without(crate::quality::Cut::Shadows))
+        .then_some(encoder.late_warp.as_ref())
+        .flatten()
+        .filter(|candidate| candidate.may_begin_a_frame())
+        .and_then(|candidate| {
+            if crate::shade::wants_bounce() {
+                let cb = command.command_buffer;
+                crate::gloss::clear(gpu, cb, candidate.scene.height);
+            }
+            gpu::rays::Caught::begin(gpu)
+        });
+    }
+    encoder.left_out = false;
+    encoder.shadow = None;
+    let mut stays = false;
+    if crate::potato::on() || crate::reuse::on() {
+        let (colors, depth) = drawn_into(descriptor);
+        let frame = crate::latewarp::frame_size();
+        encoder.left_out = crate::potato::on() && crate::potato::is_left_out(&colors, depth, frame);
+        let begins = load_op(descriptor.colors[0].load_action) == vk::AttachmentLoadOp::CLEAR;
+        stays = !secondary && crate::reuse::is_old_reflection(&colors, depth, begins);
+        encoder.left_out |= stays;
+        if !secondary && !encoder.left_out && crate::reuse::is_shadow(&colors, depth) {
+            // SAFETY: only textures of this crate's are attached.
+            let texture = unsafe { object::body_ref::<Texture>(descriptor.depth.texture) };
+            encoder.shadow = Some(texture.image.image);
+        }
     }
     let color = descriptor.colors[0].texture;
     encoder.overlay_buffers = (control::overlay::wanted()
@@ -1376,6 +1406,36 @@ pub(crate) fn begin_render_pass(
         let depth = key.depth.map(|depth| depth.1);
         format!("begins {width}x{height}, colours {loads:?}, depth {depth:?}")
     });
+    let label = command.profile.as_ref().map(|_| {
+        let part = crate::gpu_overlay::Part::of(crate::gpu_overlay::Shape {
+            size: (width, height),
+            frame: crate::latewarp::frame_size(),
+            color: key.colors.first().map(|color| color.0),
+            depth: key.depth.map(|depth| depth.0),
+            shown: !color.is_null()
+                // SAFETY: only textures of this crate's are attached.
+                && crate::latewarp::is_drawable(
+                    unsafe { object::body_ref::<Texture>(color) }.image.image,
+                ),
+        });
+        if !crate::profile::enabled() {
+            return (crate::profile::named(part.name()), part);
+        }
+        let again = match command.drawing.running {
+            true => "again",
+            false => "once",
+        };
+        let label = format!(
+            "{width}x{height} x{} {:?} depth {:?} {again}",
+            key.samples.as_raw(),
+            key.colors
+                .iter()
+                .map(|color| (color.0, color.1))
+                .collect::<Vec<_>>(),
+            key.depth.map(|depth| (depth.0, depth.1)),
+        );
+        (label.into(), part)
+    });
     encoder.capture_pass = crate::capture::claim();
     encoder.resolve_mask = resolve_mask;
     encoder.depth_resolve = key.depth_resolve;
@@ -1392,28 +1452,13 @@ pub(crate) fn begin_render_pass(
             &mut encoder.viewports,
         );
         let is_clear = |op: vk::AttachmentLoadOp| op == vk::AttachmentLoadOp::CLEAR;
-        let works_undrawn = key.colors.iter().any(|color| is_clear(color.1))
-            || key.depth.is_some_and(|depth| is_clear(depth.1))
-            || key.stencil.is_some_and(|stencil| is_clear(stencil.1))
-            || resolve_mask != 0
-            || key.depth_resolve.is_some()
-            || !copies.is_empty();
-        let label = command.profile.as_ref().map(|_| {
-            let again = match command.drawing.running {
-                true => "again",
-                false => "once",
-            };
-            format!(
-                "{width}x{height} x{} {:?} depth {:?} {again}",
-                key.samples.as_raw(),
-                key.colors
-                    .iter()
-                    .map(|color| (color.0, color.1))
-                    .collect::<Vec<_>>(),
-                key.depth.map(|depth| (depth.0, depth.1)),
-            )
-            .into()
-        });
+        let works_undrawn = !stays
+            && (key.colors.iter().any(|color| is_clear(color.1))
+                || key.depth.is_some_and(|depth| is_clear(depth.1))
+                || key.stencil.is_some_and(|stencil| is_clear(stencil.1))
+                || resolve_mask != 0
+                || key.depth_resolve.is_some()
+                || !copies.is_empty());
         encoder.lazy = Some(LazyPass {
             label,
             target,
@@ -1446,6 +1491,13 @@ pub(crate) fn begin_render_pass(
                 command.captures.push(capture);
             }
         }
+    }
+    // A query of what it shades cannot go on in command buffers of its parts.
+    if !crate::profile::enabled()
+        && let (Some(profile), Some(label)) = (&command.profile, &label)
+    {
+        let again = command.drawing.running;
+        profile.begin_pass(&gpu.device, command.command_buffer, label, again);
     }
     target.begin(gpu, command.command_buffer, area, secondary);
     if secondary {
@@ -2027,6 +2079,25 @@ pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, desc
     let mut described = *unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
     described.odometer = crate::latewarp::delivered_odometer();
     EncoderHandle::vend(receiver, Op::BeginRender(Box::new(described)))
+}
+
+type Attached = (vk::Format, u32, u32);
+
+/// What a pass draws into: its colours, and its depth.
+fn drawn_into(descriptor: &RenderPassDescriptor) -> (Vec<Attached>, Option<Attached>) {
+    let what = |attachment: &AttachmentDescriptor| {
+        // SAFETY: only textures of this crate's are attached.
+        let image = &unsafe { object::body_ref::<Texture>(attachment.texture) }.image;
+        (image.format, image.width, image.height)
+    };
+    let colors: Vec<_> = descriptor
+        .colors
+        .iter()
+        .filter(|color| !color.texture.is_null())
+        .map(what)
+        .collect();
+    let depth = (!descriptor.depth.texture.is_null()).then(|| what(&descriptor.depth));
+    (colors, depth)
 }
 
 #[cfg(test)]

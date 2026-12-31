@@ -85,6 +85,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             batches: Vec::new(),
             waits: Vec::new(),
             drawing: Default::default(),
+            paintings: Vec::new(),
             descriptor_pools: Vec::new(),
             written_sets: Default::default(),
             hazards: Hazards::default(),

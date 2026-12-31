@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-const HEADER: usize = 5;
+pub(crate) const HEADER: usize = 5;
 const OP_EXT_INST_IMPORT: u32 = 11;
 const OP_EXT_INST: u32 = 12;
 const OP_TYPE_INT: u32 = 21;
@@ -29,7 +29,7 @@ const S_MIN: u32 = 39;
 const S_MAX: u32 = 42;
 
 /// The instructions of `words`, each by where it starts.
-fn instructions(words: &[u32]) -> impl Iterator<Item = (usize, &[u32])> {
+pub(crate) fn instructions(words: &[u32]) -> impl Iterator<Item = (usize, &[u32])> {
     let mut at = HEADER;
     std::iter::from_fn(move || {
         let length = (*words.get(at)? >> 16) as usize;
@@ -41,7 +41,7 @@ fn instructions(words: &[u32]) -> impl Iterator<Item = (usize, &[u32])> {
 
 /// `words` with blocks looked up in a 3D image of integers kept within it, or
 /// `None` if it looks none up, or not as Roblox does.
-pub(super) fn keep_within(words: &[u32]) -> Option<Vec<u32>> {
+pub(crate) fn keep_within(words: &[u32]) -> Option<Vec<u32>> {
     // What each id is made by; the types and loads that matter; and the size
     // query to make another like.
     let mut made: HashMap<u32, (usize, &[u32])> = HashMap::new();

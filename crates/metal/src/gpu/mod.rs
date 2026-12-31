@@ -7,6 +7,7 @@ mod memory;
 mod pipeline_cache;
 mod placement;
 mod pools;
+pub(crate) mod rays;
 mod submit;
 mod trace;
 
@@ -66,6 +67,7 @@ pub(crate) use guard::{Guard, GuardedVec};
 pub use host::HostPages;
 pub use memory::Fill;
 pub use placement::Placement;
+pub(crate) use submit::Between;
 pub use submit::{Batch, Commit, EventSignal};
 use trace::dump_spirv;
 pub use trace::{milestone, report, report_once, trace, trace_once};
@@ -96,8 +98,9 @@ struct DeviceCapabilities {
     dynamic_raster: bool,
     /// `VK_KHR_present_id`'s feature, which Reflex's markers are keyed by.
     present_id: bool,
-    /// Vulkan 1.2's `bufferDeviceAddress`, which DLSS needs.
+    /// Vulkan 1.2's `bufferDeviceAddress`, which DLSS and ray tracing need.
     buffer_device_address: bool,
+    ray_tracing: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -217,6 +220,8 @@ pub struct Gpu {
     /// pass and framebuffer, so a pipeline is independent of the pass's load,
     /// store and resolve actions.
     pub(crate) dynamic_rendering: bool,
+    /// `ROSEMARY_RAY_TRACING`, where the device can.
+    rays: Option<rays::Api>,
     /// Whether a pass draws to its depth attachment in the layout for one
     /// rather than in `GENERAL`: Mesa's Intel driver gives up hierarchical
     /// depth, which rejects hidden surfaces early, for the latter.
@@ -589,6 +594,17 @@ fn create_device(
     if capabilities.present_id {
         create_info = create_info.push_next(&mut present_id);
     }
+    let mut feedback =
+        vk::PhysicalDeviceTransformFeedbackFeaturesEXT::default().transform_feedback(true);
+    let mut structures =
+        vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+    let mut queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+    if capabilities.ray_tracing {
+        create_info = create_info
+            .push_next(&mut feedback)
+            .push_next(&mut structures)
+            .push_next(&mut queries);
+    }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
     unsafe { instance.create_device(physical, &create_info, None) }
@@ -736,6 +752,10 @@ impl Gpu {
         if swapchain_maintenance1 {
             enabled.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
         }
+        if presents && crate::swapchain::hdr::peak().is_some() && has(ash::ext::hdr_metadata::NAME)
+        {
+            enabled.push(ash::ext::hdr_metadata::NAME.as_ptr());
+        }
         let reflex = crate::latency::requested().filter(|_| {
             presents && has(ash::nv::low_latency2::NAME) && has(ash::khr::present_id::NAME) && {
                 let mut feature = vk::PhysicalDevicePresentIdFeaturesKHR::default();
@@ -808,6 +828,14 @@ impl Gpu {
             && crate::dlss::EXTENSIONS.iter().all(|name| has(name));
         if dlss {
             enabled.extend(crate::dlss::EXTENSIONS.map(|name| name.as_ptr()));
+        }
+        // Whoever has these extensions has what they are for: each requires its feature.
+        let ray_tracing = (cfg!(test) || rays::on())
+            && target.vulkan_version >= (1, 2)
+            && v12.is_some_and(|v12| v12.buffer_device_address == vk::TRUE)
+            && rays::EXTENSIONS.iter().all(|name| has(name));
+        if ray_tracing {
+            enabled.extend(rays::EXTENSIONS.map(|name| name.as_ptr()));
         }
         let (mirror_clamp_feature, mirror_clamp_extension) = mirror_clamp_support(
             mirror_clamp_feature,
@@ -1029,7 +1057,8 @@ impl Gpu {
                 dynamic_rendering,
                 dynamic_raster,
                 present_id: reflex.is_some(),
-                buffer_device_address: dlss,
+                buffer_device_address: dlss || ray_tracing,
+                ray_tracing,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -1111,7 +1140,10 @@ impl Gpu {
             vk::Sampler::null()
         };
 
+        let rays = ray_tracing.then(|| rays::Api::new(instance, &device));
+
         let mut gpu = Self {
+            rays,
             device,
             physical,
             queue_family,

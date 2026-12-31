@@ -4,7 +4,7 @@
 // found it.
 
 layout(binding = 0) uniform texture2D depth;
-layout(binding = 2, rg16f) uniform readonly image2D even;
+layout(binding = 7) uniform texture2D even;
 layout(location = 0) out vec4 factor;
 
 layout(push_constant) uniform Params {
@@ -29,18 +29,18 @@ void main() {
     vec2 from = (vec2(at) - 0.5) / 2.0;
     ivec2 first = ivec2(floor(from));
     vec2 part = from - vec2(first);
-    float sum = 0.0;
+    vec3 sum = vec3(0.0);
     float weights = 1e-6;
     for (int i = 0; i < 4; i++) {
         ivec2 step = ivec2(i & 1, i >> 1);
-        vec2 beside = imageLoad(even, clamp(first + step, ivec2(0), last)).xy;
+        vec4 beside = texelFetch(even, clamp(first + step, ivec2(0), last), 0);
         vec2 near = mix(1.0 - part, part, vec2(step));
-        float alike = max(1.0 - abs(beside.y - away) / (0.03 * away + 0.1), 1e-3);
+        float alike = max(1.0 - abs(beside.a - away) / (0.03 * away + 0.1), 1e-3);
         float weight = near.x * near.y * alike;
-        sum += beside.x * weight;
+        sum += beside.rgb * weight;
         weights += weight;
     }
     float left = (1.0 - smoothstep(FADES, GONE, away));
     // A scene is kept as the square root of its light.
-    factor = vec4(vec3(sqrt(mix(1.0, sum / weights, left))), 1.0);
+    factor = vec4(sqrt(mix(vec3(1.0), sum / weights, left)), 1.0);
 }

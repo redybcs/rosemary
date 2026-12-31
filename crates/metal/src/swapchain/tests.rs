@@ -471,7 +471,10 @@ fn one_guest_layer_does_not_wait_for_a_batch_under_vsync() {
         assert_eq!(layered_batch_delay(mode, 1, wait), Duration::ZERO);
         assert_eq!(layered_batch_delay(mode, 2, wait), wait);
     }
-    assert_eq!(layered_batch_delay(vk::PresentModeKHR::MAILBOX, 1, wait), wait);
+    assert_eq!(
+        layered_batch_delay(vk::PresentModeKHR::MAILBOX, 1, wait),
+        wait
+    );
 }
 
 #[test]
@@ -14323,9 +14326,17 @@ fn a_held_program_begins_a_frame_for_each_click() {
     draw_again(Shape::Clicked);
 }
 
+/// One whose passes are timed for `ROSEMARY_GPU_OVERLAY` still is, and each of its
+/// frames counts as it was drawn first.
+#[test]
+fn a_held_programs_timed_frames_are_drawn_again() {
+    draw_again(Shape::Timed);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
     Clicked,
+    Timed,
     Waited,
     WaitedBeside,
     WaitedElsewhere,
@@ -14338,8 +14349,12 @@ enum Shape {
 fn draw_again(shape: Shape) {
     use objc::object::Id;
     let multisampled = shape == Shape::Multisampled;
+    let timed = if shape == Shape::Timed { "1" } else { "0" };
     if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none()
-        || !sdl3::isolated::run_here_with_env(&[("ROSEMARY_TICK_FPS", "60")])
+        || !sdl3::isolated::run_here_with_env(&[
+            ("ROSEMARY_TICK_FPS", "60"),
+            ("ROSEMARY_GPU_OVERLAY", timed),
+        ])
     {
         return;
     }
@@ -14386,9 +14401,7 @@ fn draw_again(shape: Shape) {
     // MTLPixelFormatBGRA8Unorm and MTLPixelFormatDepth32Float
     let (scene_color, scene_depth) = (texture(80), texture(252));
     let behind = texture(80);
-    let floats = |bytes: u64, options: u64| {
-        send!(device, "newBufferWithLength:options:", bytes => u64, options => u64; Id)
-    };
+    let floats = |bytes: u64, options: u64| send!(device, "newBufferWithLength:options:", bytes => u64, options => u64; Id);
     // As Roblox does: constants in two buffers by turns, and a buffer to count
     // samples into on every pass, whether or not it counts any. One is
     // MTLResourceStorageModeManaged, which the device may read a copy of.
@@ -14568,9 +14581,25 @@ fn draw_again(shape: Shape) {
         "{own:.1} own, {more:.1} drawn again, on a {display:.1} Hz display, \
          in {scene:.3} ms and {rest:.3} ms"
     );
-    assert!(scene > 0.0 && scene + rest < 1000.0 / 60.0, "{scene} {rest}");
+    assert!(
+        scene > 0.0 && scene + rest < 1000.0 / 60.0,
+        "{scene} {rest}"
+    );
+    let parts = *crate::gpu_overlay::LAST.lock().unwrap();
+    assert_eq!(crate::gpu_overlay::panel().is_some(), shape == Shape::Timed);
+    if shape == Shape::Timed {
+        use crate::gpu_overlay::Part;
+        eprintln!("parts of a frame, in ms: {parts:?}");
+        assert!(parts[Part::Scene as usize] > 0.0 && parts[Part::Hud as usize] > 0.0);
+        assert_eq!(parts[Part::Other as usize], 0.0);
+        assert!(parts.iter().sum::<f64>() < 1000.0 / 60.0);
+    }
     // Several begin early for each, but no more than twenty a second.
-    let own_expected = if shape == Shape::Clicked { 64.0..=81.0 } else { 55.0..=61.0 };
+    let own_expected = if shape == Shape::Clicked {
+        64.0..=81.0
+    } else {
+        55.0..=61.0
+    };
     assert!(own_expected.contains(&own), "{own}");
     if display > 100.0 {
         assert!(own + more > display * 0.6, "{more}");
@@ -20114,4 +20143,69 @@ fn a_metal_layer_takes_over_a_window_shown_with_opengl() {
         }
         assert!(!shown_by_opengl());
     }
+}
+
+/// A real window, wherever the desktop takes HDR: a layer by itself, several put together,
+/// a swapchain made again, and back to one that is not in HDR.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_window_in_hdr_is_drawn_by_way_of_a_picture_in_srgb() {
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none()
+        || !sdl3::isolated::run_here_with_env(&[("ROSEMARY_HDR", "1000")])
+    {
+        return;
+    }
+    let Some((window, gpu, mut state, image, frame)) = v10_fifo_fixture() else {
+        return;
+    };
+    if state.hdr.is_none() {
+        return;
+    }
+    const COLOR: [f32; 4] = [0.2, 0.4, 1.0, 1.0];
+    gpu.one_shot(|device, cb| {
+        // SAFETY: a live image in the general layout, outside a render pass.
+        unsafe {
+            device.cmd_clear_color_image(
+                cb,
+                image.image,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue { float32: COLOR },
+                &[crate::compute_pass::WHOLE_COLOR],
+            )
+        }
+    })
+    .unwrap();
+    let check = |state: &Swapchain, what: &str| {
+        let picture = state.hdr.as_ref().expect("HDR").picture();
+        let pixels = read_scene_image(gpu, picture, 160, 120);
+        assert_eq!(pixels[..3], [255, 102, 51], "{what}");
+    };
+    state.layers.push(8);
+    for _ in 0..FRAMES_IN_FLIGHT * 2 {
+        let source = PresentSource::from(&image);
+        state.queue_direct(8, &frame, source, &mut SourceOwner(None), None);
+        state.flush_composite(window).expect("a layer by itself");
+    }
+    check(&state, "by itself");
+    state.layers.push(9);
+    assert_eq!(state.stage_direct_snapshot(false), Ok(Some(true)));
+    let stage = |state: &mut Swapchain| {
+        let staged = state.stage_composite(&frame, &image, None, &mut SourceOwner(None), false);
+        assert_eq!(staged, Ok(Some(true)));
+    };
+    stage(&mut state);
+    state.flush_composite(window).expect("layers put together");
+    check(&state, "put together");
+    state.rebuild(state.requested).expect("made again");
+    state.flush_composite(window).expect("what was there");
+    check(&state, "made again");
+    let surface = state.hdr.as_ref().expect("HDR").surface;
+    hdr::refuse("a test");
+    stage(&mut state);
+    state.flush_composite(window).expect("without HDR");
+    assert!(state.hdr.is_none());
+    println!("shown in {surface:?}, and then as {:?}", state.format);
+    drop(state);
+    gpu.destroy_image(image);
+    sdl3::video::destroy_window(window);
 }

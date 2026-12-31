@@ -101,8 +101,8 @@ impl Gpu {
             .map_err(|e| format!("no Vulkan devices: {e:?}"))?
             .find(|physical| physical.render_node().ok().flatten() == Some(node))
             .ok_or_else(|| format!("Vulkan has no device for {node}"))?;
-        let allocator = Allocator::new(&physical)
-            .map_err(|e| format!("no Vulkan allocator: {e}"))?;
+        let allocator =
+            Allocator::new(&physical).map_err(|e| format!("no Vulkan allocator: {e}"))?;
         let mut modifiers: Vec<Modifier> = renderer
             .egl_context()
             .dmabuf_render_formats()
@@ -303,10 +303,7 @@ impl Gpu {
             planes,
             surface: None,
         });
-        pool.targets.push(Target {
-            image,
-            shared,
-        });
+        pool.targets.push(Target { image, shared });
         pool.targets.last_mut()
     }
 }

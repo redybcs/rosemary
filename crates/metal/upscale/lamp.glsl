@@ -22,6 +22,9 @@ layout(push_constant) uniform Params {
     // How strong: shadows of lamps and of the sun, shine, and the glow of lamps.
     vec4 strength;
     uvec2 size;
+    // And that of the light surfaces give one another; and which part of bounce.comp.
+    float bounce;
+    uint stage;
 } p;
 
 const vec3 BRIGHT = vec3(0.2126, 0.7152, 0.0722);
@@ -45,6 +48,17 @@ vec3 ray(vec2 pixel) {
     vec2 ndc = pixel / vec2(p.size) * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
     vec2 beside = ndc / lens();
     return globals[8].xyz * beside.x + globals[9].xyz * beside.y - globals[10].xyz;
+}
+
+// Where `at`, from the camera, is in the picture; how far away, last.
+vec3 seen(vec3 at) {
+    float away = -dot(at, globals[10].xyz);
+    return vec3(vec2(dot(at, globals[8].xyz), dot(at, globals[9].xyz)) * lens() / max(away, 1e-3), away);
+}
+
+// Where rays have it, which go through the picture.
+vec3 in_picture(vec4 at) {
+    return vec3(dot(at, globals[0]), dot(at, globals[1]), dot(at, globals[3]));
 }
 
 // Where Roblox goes over to lighting by the light of each four studs instead.

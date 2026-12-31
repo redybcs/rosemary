@@ -1,40 +1,56 @@
 #![allow(non_snake_case)]
 
 mod argument;
+mod blur;
 pub mod bundle_shaders;
 mod capture;
+mod clouds;
 mod compile;
 mod completion;
 mod compute_pass;
 mod constants;
+mod crisp;
 mod device;
 mod dlss;
 mod encoder;
 mod event;
 mod exports;
+mod gloss;
 mod gpu;
+mod gpu_overlay;
 mod graveyard;
 mod hash;
 mod heap;
 mod latency;
 mod latewarp;
 mod library;
+mod materials;
+mod memory;
+mod motion_clip;
+mod motion_log;
 #[cfg(target_os = "macos")]
 mod native;
+mod neural;
 mod object;
 mod overlay;
 mod overlay_text;
+mod photo;
 mod pipeline;
+mod potato;
 mod present;
 mod profile;
+mod quality;
 mod readout;
 mod redraw;
 mod resource;
+mod reuse;
 pub mod shade;
 mod stats;
+mod stereo;
 mod submission;
 mod swapchain;
 mod vulkan;
+mod world;
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;

@@ -124,18 +124,26 @@ fn guest_path(path: Id) -> Option<String> {
     }
     // SAFETY: an `NSString`.
     let bytes = unsafe { foundation::string::bytes(path) };
-    String::from_utf8(bytes).ok().filter(|path| !path.is_empty())
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|path| !path.is_empty())
 }
 
 unsafe extern "C" fn open_file(_receiver: Id, _sel: Sel, path: Id) -> u8 {
-    guest_path(path).is_some_and(|guest| open_guest_path(&guest)).into()
+    guest_path(path)
+        .is_some_and(|guest| open_guest_path(&guest))
+        .into()
 }
 
 /// `-[NSWorkspace selectFile:inFileViewerRootedAtPath:]`: the desktop's file manager
 /// opens the file's folder, or the root when no file is given.
 unsafe extern "C" fn select_file(_receiver: Id, _sel: Sel, path: Id, root: Id) -> u8 {
     let folder = guest_path(path)
-        .map(|file| std::path::Path::new(&file).parent().map_or(file.clone(), |p| p.to_string_lossy().into_owned()))
+        .map(|file| {
+            std::path::Path::new(&file)
+                .parent()
+                .map_or(file.clone(), |p| p.to_string_lossy().into_owned())
+        })
         .or_else(|| guest_path(root));
     folder.is_some_and(|folder| open_guest_path(&folder)).into()
 }
@@ -848,7 +856,11 @@ mod tests {
         crate::bootstrap();
         let class = objc::class::lookup(c"NSWorkspace").unwrap();
         assert!(class.method(objc::sel::get("openURL:")).is_some());
-        assert!(class.method(objc::sel::get("selectFile:inFileViewerRootedAtPath:")).is_some());
+        assert!(
+            class
+                .method(objc::sel::get("selectFile:inFileViewerRootedAtPath:"))
+                .is_some()
+        );
 
         let web = corefoundation::url::new("https://example.com/a?b=c");
         let contents = unsafe { corefoundation::url::as_url(web) }.unwrap();

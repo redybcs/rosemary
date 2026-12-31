@@ -1179,7 +1179,10 @@ impl State {
             return;
         };
         if let Some(name) = cursor_name(cursor) {
-            lock(&self.shared.events).push(Event::Cursor { surface, name: Some(name) });
+            lock(&self.shared.events).push(Event::Cursor {
+                surface,
+                name: Some(name),
+            });
         }
     }
 }
@@ -1318,7 +1321,11 @@ impl XdgShellHandler for State {
         &mut self.xdg
     }
 
-    fn ack_configure(&mut self, surface: WlSurface, configure: smithay::wayland::shell::xdg::Configure) {
+    fn ack_configure(
+        &mut self,
+        surface: WlSurface,
+        configure: smithay::wayland::shell::xdg::Configure,
+    ) {
         use smithay::wayland::shell::xdg::Configure as Acked;
         let Some((window, awaited)) = self.activating else {
             return;

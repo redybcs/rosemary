@@ -381,6 +381,49 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
     unsafe { publish(state, out) }
 }
 
+/// `OSStatus CMVideoFormatDescriptionCreateFromHEVCParameterSets(CFAllocatorRef
+/// allocator, size_t parameterSetCount, const uint8_t *const
+/// *parameterSetPointers, const size_t *parameterSetSizes, int
+/// NALUnitHeaderLength, CFDictionaryRef extensions, CMFormatDescriptionRef
+/// *formatDescriptionOut)`
+///
+/// FIXME (ACCURACY): every set is refused. VideoToolbox here has no HEVC
+/// decoder, so a caller told now can fall back to another codec.
+pub extern "C" fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+    _allocator: CFAllocatorRef,
+    _count: usize,
+    _pointers: *const *const u8,
+    _sizes: *const usize,
+    _nal_length: i32,
+    _extensions: CFTypeRef,
+    _out: *mut CFTypeRef,
+) -> i32 {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("rosemary: CoreMedia: HEVC video is not supported; refused"));
+    BRIDGE_INVALID_PARAMETER
+}
+
+/// `OSStatus CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+/// CMFormatDescriptionRef videoDesc, size_t parameterSetIndex, const uint8_t
+/// **parameterSetPointerOut, size_t *parameterSetSizeOut, size_t
+/// *parameterSetCountOut, int *NALUnitHeaderLengthOut)`
+///
+/// FIXME (ACCURACY): an `hvcC` atom handed to `CMVideoFormatDescriptionCreate`
+/// is not read, so no description has HEVC sets to give.
+pub extern "C" fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+    description: CFTypeRef,
+    _index: usize,
+    _pointer_out: *mut *const u8,
+    _size_out: *mut usize,
+    _count_out: *mut usize,
+    _nal_length_out: *mut i32,
+) -> i32 {
+    match state(description) {
+        Some(_) => INCOMPATIBLE,
+        None => INVALID_PARAMETER,
+    }
+}
+
 /// Box `state` as a description and hand it to the caller.
 ///
 /// # Safety
@@ -584,6 +627,8 @@ exports::exports! {
         "CMVideoFormatDescriptionCreate" => CMVideoFormatDescriptionCreate,
         "CMVideoFormatDescriptionCreateFromH264ParameterSets" => CMVideoFormatDescriptionCreateFromH264ParameterSets,
         "CMVideoFormatDescriptionGetH264ParameterSetAtIndex" => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        "CMVideoFormatDescriptionCreateFromHEVCParameterSets" => CMVideoFormatDescriptionCreateFromHEVCParameterSets,
+        "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex" => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
         "CMVideoFormatDescriptionGetDimensions" => CMVideoFormatDescriptionGetDimensions,
         "CMFormatDescriptionGetTypeID" => CMFormatDescriptionGetTypeID,
         "CMFormatDescriptionGetMediaType" => CMFormatDescriptionGetMediaType,
@@ -642,6 +687,21 @@ mod tests {
             );
             corefoundation::api::CFRelease(d);
         }
+    }
+
+    #[test]
+    fn refuses_hevc_parameter_sets() {
+        let mut out = std::ptr::null();
+        let status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            4,
+            std::ptr::null(),
+            &mut out,
+        );
+        assert_eq!((status, out.is_null()), (BRIDGE_INVALID_PARAMETER, true));
     }
 
     #[test]

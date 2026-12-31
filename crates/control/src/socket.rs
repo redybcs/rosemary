@@ -17,6 +17,7 @@ use crate::frames::{self, Frame};
 use crate::limit;
 use crate::overlay;
 use crate::protocol::{self, Request};
+use crate::{bodies, clip};
 
 const VERSION: u32 = 1;
 const MAX_CLIENTS: usize = 8;
@@ -436,10 +437,17 @@ impl Client {
             }
             Request::Overlay(area) => overlay_text(self.id, area).map(Reply::from),
             Request::Camera => camera().map(Reply::from),
+            Request::Bodies => bodies::last()
+                .map(|bodies| format!("ok {}", bodies.described()).into())
+                .ok_or_else(|| "no frame has been drawn again yet".to_owned()),
             Request::Frame { after, timeout_ms } => self.frame(after, timeout_ms),
-            Request::Input(inputs) => self.input(inputs).map(Reply::from),
+            Request::Input(inputs, wait) => self.input(inputs, wait).map(Reply::from),
             Request::Limit(fps) => {
                 limit::set(self.id, fps);
+                Ok("ok".to_owned().into())
+            }
+            Request::Clip(path) => {
+                clip::set(self.id, path);
                 Ok("ok".to_owned().into())
             }
             Request::Release => {
@@ -546,7 +554,7 @@ impl Client {
         })
     }
 
-    fn input(&self, inputs: Vec<Input>) -> Result<String, String> {
+    fn input(&self, inputs: Vec<Input>, wait: bool) -> Result<String, String> {
         if sdl3::desktop::active() {
             return Err("input is not supported on the virtual desktop".to_owned());
         }
@@ -570,6 +578,9 @@ impl Client {
             .collect();
         let (taken, answer) = mpsc::channel();
         claim::send(inputs, taken);
+        if !wait {
+            return Ok(format!("ok time={}", crate::now()));
+        }
         match answer.recv_timeout(INPUT_TIMEOUT) {
             Ok(()) => Ok(format!("ok time={}", crate::now())),
             Err(_) => Err("timeout: queued, but the program is not reading input".to_owned()),
@@ -578,6 +589,7 @@ impl Client {
 
     fn release(&self) {
         limit::set(self.id, None);
+        clip::set(self.id, None);
         overlay::hide(self.id, false);
         if INPUT_OWNER.load(Ordering::Acquire) == self.id {
             // Queued before the next client's claim can be.

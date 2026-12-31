@@ -333,9 +333,9 @@ impl Encoder {
             self.late_warp_buffer = buffer;
             self.look_for_camera(offset);
         }
-        if index < 2 && crate::redraw::on() {
-            self.redraw_buffers[stage][index] = buffer;
-            self.note_moving(stage, index, offset);
+        if let Some(slot) = moving_slot(index) {
+            self.redraw_buffers[stage][slot] = buffer;
+            self.note_moving(stage, slot, offset);
         }
         if self.captures_constants() {
             self.capture_buffers
@@ -377,8 +377,8 @@ impl Encoder {
         if self.late_warp.is_some() && (stage, index) == (VERTEX, 0) {
             self.look_for_camera(offset);
         }
-        if index < 2 && crate::redraw::on() {
-            self.note_moving(stage, index, offset);
+        if let Some(slot) = moving_slot(index) {
+            self.note_moving(stage, slot, offset);
         }
         if self.captures_constants()
             && let Some(&(_, buffer)) = self
@@ -457,15 +457,16 @@ impl Encoder {
         let bytes = unsafe {
             std::slice::from_raw_parts(inner.contents.add(offset as usize), length as usize)
         };
-        let jitter = candidate.look(bytes);
-        self.viewports.set_jitter(jitter);
+        let (jitter, scale) = candidate.look(bytes);
+        self.viewports.set_moved(jitter, scale);
     }
 
     /// `ROSEMARY_TICK_FPS`: remember what may be a camera at `offset` of the
-    /// buffer at slot 0 of `stage`, or bodies' places at vertex slot 1.
-    fn note_moving(&mut self, stage: usize, index: usize, offset: u64) {
-        let buffer = self.redraw_buffers[stage][index];
-        if buffer.is_null() || !(index == 0 || stage == VERTEX) || self.kind != Kind::Render {
+    /// buffer at slot 0 of `stage`, or bodies' places or bones at their vertex slots:
+    /// `slot` of [`crate::redraw::MOVING_SLOTS`].
+    fn note_moving(&mut self, stage: usize, slot: usize, offset: u64) {
+        let buffer = self.redraw_buffers[stage][slot];
+        if buffer.is_null() || !(slot == 0 || stage == VERTEX) || self.kind != Kind::Render {
             return;
         }
         // SAFETY: only a buffer of this crate's is ever bound.
@@ -490,13 +491,16 @@ impl Encoder {
         };
         let drawing = &mut self.command().drawing;
         // SAFETY: as above.
-        match index {
+        match slot {
             0 => unsafe { crate::redraw::Block::camera_at(at, length, device, copied) }
                 .into_iter()
                 .for_each(|block| drawing.note_camera(block)),
-            _ => unsafe { crate::redraw::Block::bodies_at(at, length, device, copied) }
+            1 => unsafe { crate::redraw::Block::bodies_at(at, length, device, copied) }
                 .into_iter()
                 .for_each(|block| drawing.note_bodies(block)),
+            _ => unsafe { crate::redraw::Block::bones_at(at, length, device, copied) }
+                .into_iter()
+                .for_each(|block| drawing.note_bones(block)),
         }
     }
 
@@ -620,4 +624,13 @@ impl Encoder {
             );
         };
     }
+}
+
+/// Which of the slots that tell how things move `index` is, if any is to be noted.
+#[inline]
+fn moving_slot(index: usize) -> Option<usize> {
+    let slot = crate::redraw::MOVING_SLOTS
+        .iter()
+        .position(|slot| *slot == index)?;
+    crate::redraw::tracks().then_some(slot)
 }

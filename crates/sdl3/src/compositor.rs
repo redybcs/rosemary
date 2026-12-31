@@ -46,9 +46,7 @@ pub fn guard() -> Guard {
         depth.set(depth.get() + 1);
         outer
     });
-    let held = outer.then(|| {
-        COMMITS.lock().unwrap_or_else(|e| e.into_inner())
-    });
+    let held = outer.then(|| COMMITS.lock().unwrap_or_else(|e| e.into_inner()));
     Guard { _held: held }
 }
 
