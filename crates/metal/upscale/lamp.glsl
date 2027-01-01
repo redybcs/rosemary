@@ -27,6 +27,12 @@ layout(push_constant) uniform Params {
     uint stage;
 } p;
 
+// How many times as bright the light surfaces give one another makes a part at most, and
+// how much of what lit it stays where something is in the way: Roblox may have it in
+// shadow already.
+const float MOST_LIT = 12.0;
+const float LEAST_LEFT = 0.4;
+
 const vec3 BRIGHT = vec3(0.2126, 0.7152, 0.0722);
 
 // The camera, from the constants: a frame that is drawn again is by a newer one.

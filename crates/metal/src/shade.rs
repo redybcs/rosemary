@@ -978,6 +978,59 @@ pub(crate) fn over_all(
     }
 }
 
+/// At high graphics qualities Roblox draws the depth of a scene first, for its own ambient
+/// occlusion, and lights it in the next pass over that.
+struct Unlit {
+    on: (vk::Image, vk::Image),
+    /// Whether scenes turned out to be lit so late. It is known from the second on.
+    late: bool,
+    /// What rays are to meet of it, until it is lit.
+    owed: Option<Option<gpu::rays::Caught>>,
+}
+
+static UNLIT: Mutex<Option<Unlit>> = Mutex::new(None);
+
+/// A pass that begins a frame has ended: what rays are to meet, or `None` if another pass
+/// is to light it first, and be shaded.
+pub(crate) fn owe_until_lit(
+    scene: &Scene,
+    lit: bool,
+    caught: Option<gpu::rays::Caught>,
+) -> Option<Option<gpu::rays::Caught>> {
+    let mut unlit = UNLIT.lock().unwrap_or_else(|e| e.into_inner());
+    if lit {
+        return Some(caught);
+    }
+    let on = (scene.color, scene.depth);
+    // One still owed was never lit.
+    let late = unlit
+        .take()
+        .is_some_and(|last| last.late && last.owed.is_none());
+    let (owed, now) = match late {
+        true => (Some(caught), None),
+        false => (None, Some(caught)),
+    };
+    *unlit = Some(Unlit { on, late, owed });
+    now
+}
+
+/// A pass of a scene that has light has ended.
+pub(crate) fn is_lit(scene: &Scene, begins: bool) {
+    let mut unlit = UNLIT.lock().unwrap_or_else(|e| e.into_inner());
+    let on = (scene.color, scene.depth);
+    if let Some(last) = unlit.as_mut().filter(|last| last.on == on) {
+        last.late |= !begins;
+    }
+}
+
+/// What is owed to a pass that goes on from one without light.
+pub(crate) fn owed(scene: &Scene, begins: bool) -> Option<Option<gpu::rays::Caught>> {
+    let mut unlit = UNLIT.lock().unwrap_or_else(|e| e.into_inner());
+    let on = (scene.color, scene.depth);
+    let last = unlit.as_mut()?;
+    (last.on == on && !begins).then(|| last.owed.take())?
+}
+
 /// `None` once it failed.
 static SHADE: Mutex<Option<Option<Shade>>> = Mutex::new(None);
 
@@ -1124,6 +1177,39 @@ mod tests {
     use super::*;
 
     /// A striped wall whose top is a little aslant, before the sky.
+    #[test]
+    fn a_scene_whose_depth_is_drawn_first_is_shaded_once_it_is_lit() {
+        use ash::vk::Handle;
+        let scene = |color: u64| Scene {
+            color: vk::Image::from_raw(color),
+            color_view: vk::ImageView::null(),
+            color_format: vk::Format::A2B10G10R10_UNORM_PACK32,
+            depth: vk::Image::from_raw(9),
+            depth_format: vk::Format::D32_SFLOAT,
+            depth_texture: 0,
+            samples_depth: true,
+            one_sample: true,
+            width: 1,
+            height: 1,
+            jitter: [0.0; 2],
+        };
+        let (here, elsewhere) = (scene(1), scene(2));
+        let shaded = |lit| super::owe_until_lit(&here, lit, None).is_some();
+        // The first is not known to be lit later, and one that has light never waits.
+        assert!(shaded(false));
+        assert!(super::owed(&here, false).is_none());
+        super::is_lit(&here, false);
+        assert!(shaded(true));
+        // From then on it waits, for a pass over the same, and only one.
+        assert!(!shaded(false));
+        assert!(super::owed(&elsewhere, false).is_none() && super::owed(&here, true).is_none());
+        assert!(super::owed(&here, false).is_some());
+        assert!(super::owed(&here, false).is_none());
+        // Where nothing came to light it, the next is shaded at once.
+        assert!(!shaded(false));
+        assert!(shaded(false));
+    }
+
     #[test]
     fn an_edge_is_smooth_and_what_is_drawn_on_a_surface_as_it_was() {
         if !sdl3::isolated::run_here() {

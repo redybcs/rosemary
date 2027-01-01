@@ -200,8 +200,13 @@ impl Encoder {
             if let Some(candidate) = encoder.late_warp.take() {
                 let (gpu, cb) = (command.gpu, command.command_buffer);
                 let drawn = candidate.drawn();
+                if encoder.lit.is_some() {
+                    crate::shade::is_lit(&candidate.scene, candidate.begins());
+                }
                 if crate::shade::on()
                     && let Some((scene, camera)) = candidate.begins_a_frame()
+                    && let Some(caught) =
+                        crate::shade::owe_until_lit(&scene, encoder.lit.is_some(), caught)
                 {
                     let (width, height) =
                         drawn.map_or((scene.width, scene.height), |(size, _)| size);

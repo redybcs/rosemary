@@ -611,6 +611,8 @@ pub(crate) struct Candidate {
     sighting: Option<Sighting>,
     /// Whether its depth was cleared, so nothing of the scene came before it.
     begins: bool,
+    /// Whether it lights what one before it only drew the depth of.
+    lit_late: bool,
 }
 
 /// `MTLLoadActionClear`.
@@ -702,6 +704,7 @@ pub(crate) fn candidate(descriptor: &crate::encoder::RenderPassDescriptor) -> Op
         odometer: descriptor.odometer,
         sighting: None,
         begins: depth.load_action == LOAD_ACTION_CLEAR,
+        lit_late: false,
     })
 }
 
@@ -723,7 +726,19 @@ impl Candidate {
             });
             let size = (self.scene.width, self.scene.height);
             if self.sighting.is_some() && state().frame_size == Some(size) {
-                self.scene.jitter = crate::photo::offset().unwrap_or_else(crate::dlss::next_jitter);
+                // One for all that is drawn over one depth: moved apart, what tests against
+                // it would miss.
+                let drawn_on = (self.scene.color, self.scene.depth);
+                let mut state = state();
+                let before = state
+                    .jitter
+                    .filter(|(on, _)| !self.begins && *on == drawn_on);
+                self.scene.jitter = match before {
+                    Some((_, jitter)) => jitter,
+                    None => crate::photo::offset().unwrap_or_else(crate::dlss::next_jitter),
+                };
+                state.jitter = Some((drawn_on, self.scene.jitter));
+                drop(state);
                 let readable = COLOR_FORMATS.contains(&self.scene.color_format)
                     && self.scene.one_sample
                     && self.scene.samples_depth;
@@ -751,12 +766,21 @@ impl Candidate {
     pub(crate) fn begins_a_frame(&self) -> Option<(Scene, Camera)> {
         let size = (self.scene.width, self.scene.height);
         let camera = self.sighting?.camera;
-        (self.begins && state().frame_size == Some(size)).then_some((self.scene, camera))
+        let first = self.begins || self.lit_late;
+        (first && state().frame_size == Some(size)).then_some((self.scene, camera))
     }
 
     /// Whether it is the first of a frame's passes, as far as is known before a draw.
     pub(crate) fn may_begin_a_frame(&self) -> bool {
         self.begins && state().frame_size == Some((self.scene.width, self.scene.height))
+    }
+
+    pub(crate) fn begins(&self) -> bool {
+        self.begins
+    }
+
+    pub(crate) fn is_lit_late(&mut self) {
+        self.lit_late = true;
     }
 
     pub(crate) fn wants_camera(&self) -> bool {
@@ -923,6 +947,8 @@ const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 struct State {
     calibration: Calibration,
     pending: Option<Pending>,
+    /// Where the last pass of a scene drew, and how far it was moved.
+    jitter: Option<((vk::Image, vk::Image), [f32; 2])>,
     drawables: Vec<vk::Image>,
     /// The camera behind what each drawable holds, if it was recognized.
     shown: Vec<(vk::Image, Camera)>,
@@ -993,6 +1019,7 @@ static STATE: Mutex<State> = Mutex::new(State {
         announced: false,
     },
     pending: None,
+    jitter: None,
     drawables: Vec::new(),
     shown: Vec::new(),
     frame_size: None,

@@ -12,9 +12,8 @@ layout(binding = 7) uniform texture2D scene;
 layout(binding = 8) uniform texture2D depth;
 layout(location = 0) out vec4 color;
 
-// No part gets darker or brighter than this many times.
+// No part gets darker than this many times.
 const float LEAST = 0.2;
-const float MOST = 3.0;
 
 void main() {
     ivec2 at = ivec2(gl_FragCoord.xy);
@@ -43,7 +42,7 @@ void main() {
     color = vec4(sqrt(clamp(was * was + p.bounce * globals[20].y * sum / weights, 0.0, 1.0)), 1.0);
     return;
 #endif
-    vec3 more = clamp(1.0 + p.bounce * sum / weights, LEAST, MOST);
+    vec3 more = clamp(1.0 + p.bounce * sum / weights, LEAST, MOST_LIT);
     // A scene is kept as the square root of its light.
     color = vec4(min(was * sqrt(more), 1.0), 1.0);
 }

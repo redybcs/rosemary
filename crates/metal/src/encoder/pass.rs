@@ -1303,6 +1303,12 @@ pub(crate) fn begin_render_pass(
             }
             gpu::rays::Caught::begin(gpu, command.command_buffer)
         });
+        if let Some(candidate) = &mut encoder.late_warp
+            && let Some(caught) = crate::shade::owed(&candidate.scene, candidate.begins())
+        {
+            candidate.is_lit_late();
+            encoder.caught = caught;
+        }
     }
     encoder.left_out = false;
     encoder.shadow = None;

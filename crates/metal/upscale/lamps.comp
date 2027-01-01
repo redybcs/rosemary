@@ -155,6 +155,13 @@ vec3 around_with(float sky) {
     return around;
 }
 
+// The light of the sky itself, beside that: Roblox leaves it to who makes a game, and many
+// have next to none. A clear one gives about so much of what the sun does.
+const float SKY_OF_SUN = 0.25;
+vec3 from_sky(float sky) {
+    return around_with(sky) + globals[15].xyz * (SKY_OF_SUN * sky);
+}
+
 // Which lamps reach this place, that is to be seen: how many, and the first of the list.
 ivec3 lamps_at(vec3 here) {
     vec4 whole = vec4(here, 1.0);
@@ -209,7 +216,11 @@ float blocked(vec3 here, vec3 normal, vec3 way, float far, float longest, int st
 const float FAR = 400.0;
 const float WHITEST = 0.9;
 // How much of the light from all sides that Roblox makes up stays at least.
-const float EVENLY = 0.4;
+const float EVENLY = 0.7;
+// How many times as strong it is where it is dark: leaves let light through and paths end
+// early, so less comes than would. What is this bright as drawn gets it as it is.
+const float IN_SHADE = 4.0;
+const vec2 SHADE = vec2(0.01, 0.1);
 // Where what is seen here was a frame ago: by a ray to it, which triangle that is, and where
 // that one's corners were.
 vec4 came_from(vec3 way, float away) {
@@ -691,11 +702,12 @@ void main() {
     if (suns > 0.0 && dot(sun, BRIGHT) > 0.03 * everything) {
         lost += sun * (suns * blocked(here, normal, to_sun, 1e4, TO_SUN, SUN_STEPS, turn));
     }
+    vec3 left = max(1.0 - lost / max(total, 1e-6), p.bounce > 0.0 ? LEAST_LEFT : 0.05);
 #ifndef RECONSTRUCT
     vec4 found = imageLoad(open, at);
     float sky = clamp(dot(around, BRIGHT) / everything, 0.0, 1.0);
     float corners = mix(1.0, found.x, mix(IN_LIGHT, 1.0, sky));
-    found.rgb = corners * max(1.0 - lost / max(total, 1e-6), 0.05);
+    found.rgb = corners * left;
     imageStore(open, at, found);
 #endif
 #ifdef RAYS
@@ -703,9 +715,12 @@ void main() {
         vec4 then = came_from(way, away);
         // Of each colour: a surface in blue light has little of any other to lose.
         vec3 all_there_is = max(total, max(0.1 * everything, 0.02));
+        vec3 sky = from_sky(outside.x);
+        vec3 light = paths() > 0u ? by_paths(at, here, normal, sky) : from_about(at, here, normal, sky);
         // One way in many may meet a lamp itself, which is no light to have all of.
-        vec3 light = paths() > 0u ? by_paths(at, here, normal, around) : from_about(at, here, normal, around);
-        light = min(light, 6.0 * all_there_is);
+        vec3 as_drawn = texelFetch(drawn, min(at * STEP, ivec2(p.size) - 1), 0).rgb;
+        light *= mix(IN_SHADE, 1.0, smoothstep(SHADE.x, SHADE.y, dot(as_drawn * as_drawn, BRIGHT)));
+        light = min(light, 6.0 * all_there_is + 0.5 * globals[15].xyz);
         if (paths() > 0u) {
             // What a game lights evenly it wants seen, though no light could get there.
             light = max(light, EVENLY * around);
@@ -723,10 +738,9 @@ void main() {
         }
 #ifdef RECONSTRUCT
         // As shade.frag and bounce.frag, without averaging neighbouring paths.
-        vec3 left = max(1.0 - lost / max(total, 1e-6), 0.05);
         left = mix(left, vec3(1.0), smoothstep(120.0, 300.0, away));
         vec3 kept = was_drawn.rgb * was_drawn.rgb;
-        vec3 lit = min(kept * left * clamp(1.0 + p.bounce * extra, 0.2, 3.0), 1.0);
+        vec3 lit = min(kept * clamp(left + p.bounce * extra, 0.2 * left, vec3(MOST_LIT)), 1.0);
         lit += p.bounce * globals[20].y * more;
         imageStore(noisy, at, vec4(sqrt(clamp(lit, 0.0, 1.0)), was_drawn.a));
         vec3 albedo = kept / max(globals[20].y, 1e-3) / max(total, 1e-3);
@@ -739,7 +753,8 @@ void main() {
         }
         then.z = stored;
 #else
-        imageStore(bounced, at, vec4(extra, away));
+        // Shadows are multiplied by first, and this light is none of what they take.
+        imageStore(bounced, at, vec4(extra / left, away));
         if (finish.x < DULL) {
             imageStore(mirrored, at, vec4(more, away));
         }
